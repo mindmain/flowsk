@@ -18,7 +18,7 @@
 #      and domain services via `internal/adapter/db/postgres`.
 # ==============================================================================
 
-name: flowsk
+name: ${FLOWSK_STACK_PREFIX:-flowsk}
 
 services:
   # ----------------------------------------------------------------------------
@@ -31,10 +31,20 @@ services:
       context: .
       dockerfile: Dockerfile
     image: flowsk:local
-    container_name: flowsk-server
+    container_name: ${FLOWSK_STACK_PREFIX:-flowsk}-server
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
     ports:
       - "${FLOWSK_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
     environment:
       # Transport, embedded Web UI & observability settings
       FLOWSK_LISTEN: ":8080"
@@ -77,7 +87,7 @@ services:
   # ----------------------------------------------------------------------------
   postgres:
     image: postgres:17-alpine
-    container_name: flowsk-postgres
+    container_name: ${FLOWSK_STACK_PREFIX:-flowsk}-postgres
     profiles:
       - postgres
     restart: unless-stopped
@@ -102,8 +112,8 @@ volumes:
   # Persistent shared volume for SQLite database files, WAL journals, lockfiles,
   # and point-in-time snapshots (`/data/flowsk`).
   flowsk_data:
-    name: flowsk_data
+    name: ${FLOWSK_STACK_PREFIX:-flowsk}_data
 
   # Persistent storage for the optional `--profile postgres` PostgreSQL instance.
   postgres_data:
-    name: flowsk_postgres_data
+    name: ${FLOWSK_STACK_PREFIX:-flowsk}_postgres_data

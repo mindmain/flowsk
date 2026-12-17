@@ -23,7 +23,7 @@ vars:
 
 env:
   CGO_ENABLED: '0'
-  GOTOOLCHAIN: '{{.GOTOOLCHAIN | default "go1.26.11"}}'
+  GOTOOLCHAIN: '{{.GOTOOLCHAIN | default "go1.26.12"}}'
 
 tasks:
   default:
@@ -114,6 +114,11 @@ tasks:
     desc: Run all Go unit and integration tests with the race detector enabled and caching disabled.
     cmds:
       - go test -race -count=1 ./...
+
+  test:e2e:postgres:
+    desc: Run automated Docker Compose E2E suite against PostgreSQL 17 (`scripts/e2e-postgres.sh`).
+    cmds:
+      - ./scripts/e2e-postgres.sh
 
   lint:
     desc: Run static analysis and Go style/security linters via `golangci-lint`.
