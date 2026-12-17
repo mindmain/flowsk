@@ -8,34 +8,72 @@
 
 ---
 
+## Installation
+
+### Option A — Local CLI Binary (Recommended for Solo / Local-First)
+
+Install the single static `flowsk` binary (`CGO_ENABLED=0`) on macOS, Linux, or Windows:
+
+```sh
+# 1. Install via Go toolchain (requires Go 1.26+)
+go install github.com/mindmain/flowsk/cmd/flowsk@latest
+
+# OR build & install from a local clone using Task
+git clone https://github.com/mindmain/flowsk.git && cd flowsk
+task install   # installs into GOBIN / GOPATH/bin (or 'task build' -> ./bin/flowsk)
+
+# OR download a prebuilt archive from GitHub Releases (linux/darwin/windows x amd64/arm64)
+```
+
+Then register the 3 embedded AI operational skills (`flowsk-plan`, `flowsk-dev`, `flowsk-review`) and the `flowsk` stdio MCP server (defaults to Universal `~/.agents`):
+
+```sh
+flowsk install
+```
+
+### Option B — Docker / Docker Compose (Shared Server or Team Deployment)
+
+Run Flowsk as a hardened non-root container serving ConnectRPC, SSE (`/api/events`), and the embedded Web UI on `:8080`:
+
+```sh
+git clone https://github.com/mindmain/flowsk.git && cd flowsk
+cp .env.example .env   # set FLOWSK_AUTH_TOKEN when exposing beyond localhost
+
+# Standalone SQLite WAL persisted in the 'flowsk_data' volume (/data/flowsk)
+docker compose up -d --build
+
+# OR PostgreSQL 17 profile for multi-node / team deployments
+FLOWSK_DB_DRIVER=postgres \
+FLOWSK_DB_DSN="postgres://flowsk:flowsk@postgres:5432/flowsk?sslmode=disable" \
+docker compose --profile postgres up -d --build
+```
+
+Verify container readiness via `GET /healthz` (`http://localhost:8080/healthz`) and access the Web UI at `http://localhost:8080`.
+
+---
+
 ## Quickstart
 
 ```sh
-# Build the unified binary (embeds the Angular 21 Web UI + Goose SQL migrations + 3 AI skills)
-task build
-
-# Install flowsk-{plan,dev,review} skills + MCP server (defaults to Universal ~/.agents; use 'flowsk uninstall' to remove)
-./bin/flowsk install
-
 # Bind the current Git repository/worktree to a logical project in ~/.flowsk
-./bin/flowsk init CORE --name "Core Platform"
+flowsk init CORE --name "Core Platform"
 
 # Inspect status, watch the live TTY board (SIGWINCH + lease countdowns), or open the Web UI (http://127.0.0.1:1616)
-./bin/flowsk status
-./bin/flowsk board --watch
-./bin/flowsk ui
+flowsk status
+flowsk board --watch
+flowsk ui
 
 # Compose full Goal or Project Markdown blueprints (charter, criteria, DAG, task .md specs, and questions)
-./bin/flowsk goal bundle <goal-slug>
-./bin/flowsk project bundle
+flowsk goal bundle <goal-slug>
+flowsk project bundle
 
 # Create, verify, and restore online SQLite WAL snapshots (~/.flowsk/snapshots)
-./bin/flowsk db snapshot create --label pre-release
-./bin/flowsk db snapshot list
+flowsk db snapshot create --label pre-release
+flowsk db snapshot list
 
 # Verify ~/.flowsk storage, DB migrations, orphan .md hygiene, MCP config, and skill SHA-256 hashes
-./bin/flowsk doctor
-./bin/flowsk update
+flowsk doctor
+flowsk update
 ```
 
 ---
@@ -162,25 +200,49 @@ return { snapshotId: snap.id, nextTask: next };
 
 ---
 
-## Shared Network Server & Containers (`Dockerfile`, `docker-compose.yml`)
+## Shared Network Server, Docker & Coexisting with Local CLI (`Dockerfile`, `docker-compose.yml`)
 
-Flowsk ships a hardened 3-stage non-root [Dockerfile](./Dockerfile) (with [.dockerignore](./.dockerignore)) and [docker-compose.yml](./docker-compose.yml) exposing `/healthz`, ConnectRPC, SSE (`/api/events`), and the embedded Angular Web UI on `:8080`:
+Flowsk ships a hardened 3-stage non-root [Dockerfile](./Dockerfile) (with [.dockerignore](./.dockerignore)) and [docker-compose.yml](./docker-compose.yml) exposing `/healthz`, ConnectRPC, SSE (`/api/events`), and the embedded Angular Web UI on `:8080`. Set `FLOWSK_AUTH_TOKEN` in `.env` when exposing Flowsk beyond trusted localhost networks (enforced across ConnectRPC, HTTP MCP, SSE, and `/api/ui-auth`).
+
+### How Flowsk Distinguishes Local CLI vs Docker / Remote Server
+
+If you have **both** the local CLI installed on your machine (`~/.flowsk/flowsk.db`, `flowsk ui` on `:1616`) **and** a Docker/remote server running (`:8080`), they remain **two completely independent stores**. Flowsk never auto-discovers ports or merges local and containerized databases automatically.
+
+Every `flowsk` CLI and `flowsk mcp serve` invocation decides which backend to target using **`server-url`** in strict precedence order:
+
+1. **`--server-url` CLI flag** (highest precedence — pass `--server-url ""` to force Local Mode for a single command)
+2. **`FLOWSK_SERVER_URL` environment variable**
+3. **`server-url:` in `~/.flowsk/config.yaml`** (or `--config <path>` / `FLOWSK_CONFIG`)
+4. **Empty (default)** → **Local Embedded Mode** (`~/.flowsk/flowsk.db`, zero daemon needed)
+
+You can check which mode and backend are active at any time with:
 
 ```sh
-# Option 1: Shared SQLite WAL volume (/data/flowsk)
-cp .env.example .env
-docker compose up -d --build
-
-# Option 2: PostgreSQL 17 profile for multi-node / office deployments
-FLOWSK_DB_DRIVER=postgres \
-FLOWSK_DB_DSN="postgres://flowsk:flowsk@postgres:5432/flowsk?sslmode=disable" \
-docker compose --profile postgres up -d --build
-
-# Point any workstation CLI or MCP server at the shared instance:
-FLOWSK_SERVER_URL="http://192.168.1.50:8080" flowsk status
+flowsk config show   # prints Mode: local | remote, DBPath, and ServerURL
+flowsk doctor        # verifies the resolved local DB or remote ConnectRPC endpoint
 ```
 
-Set `FLOWSK_AUTH_TOKEN` in `.env` when exposing Flowsk beyond trusted localhost networks (enforced across ConnectRPC, HTTP MCP, SSE, and `/api/ui-auth`).
+### Practical Patterns When Using Both Together
+
+```sh
+# 1. Default stays local (~/.flowsk/flowsk.db), opt into Docker per command:
+flowsk status
+FLOWSK_SERVER_URL="http://127.0.0.1:8080" flowsk status
+
+# 2. Or set server-url in ~/.flowsk/config.yaml for Docker, and override to local when needed:
+flowsk --server-url "" status
+
+# 3. Or keep separate client config files (e.g. ~/.flowsk/docker.yaml with server-url: "http://127.0.0.1:8080"):
+flowsk --config ~/.flowsk/docker.yaml status
+```
+
+- **MCP servers**: By default `flowsk install` registers local stdio MCP (targeting `~/.flowsk/flowsk.db`). To point an AI client at your Docker container instead, add `"--server-url", "http://127.0.0.1:8080"` to `args` (or set `FLOWSK_SERVER_URL` / `FLOWSK_AUTH_TOKEN` in the MCP server `env` block).
+- **Host repository bindings stay private**: `~/.flowsk/local_paths.json` is strictly client-local in both modes—your working directory still resolves the logical project key locally without ever sending host paths to Docker.
+- **Database admin & snapshots**: `flowsk db migrate|ping|snapshot` operates on local DB files directly; to snapshot or migrate SQLite inside the Docker volume, run inside the container:
+
+```sh
+docker compose exec flowsk flowsk db snapshot create --label pre-upgrade
+```
 
 ---
 
