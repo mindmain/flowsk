@@ -30,7 +30,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: flowsk:local
+      args:
+        VERSION: ${FLOWSK_VERSION:-dev}
+        COMMIT: ${FLOWSK_COMMIT:-dev}
+        BUILD_DATE: ${FLOWSK_BUILD_DATE:-unknown}
+    image: ${FLOWSK_IMAGE:-flowsk:local}
     container_name: ${FLOWSK_STACK_PREFIX:-flowsk}-server
     restart: unless-stopped
     depends_on:
