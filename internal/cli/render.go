@@ -762,6 +762,26 @@ func renderCompactAt(w io.Writer, payload any, now time.Time) error {
 		return renderCompactSyncDiff(w, v)
 	case SyncImportView:
 		return renderCompactSyncImport(w, v)
+	case IntegrationConnectionView:
+		return renderCompactIntegrationConnection(w, v)
+	case IntegrationTestView:
+		return renderCompactIntegrationTest(w, v)
+	case IntegrationHierarchyView:
+		return renderCompactIntegrationHierarchy(w, v)
+	case IntegrationBindingView:
+		return renderCompactIntegrationBinding(w, v)
+	case IntegrationUnbindView:
+		_, err := fmt.Fprintf(w, "integration_unbind provider=%s binding=%s list=%s removed=%t\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+			firstNonEmptyCLI(v.BindingID, "-"),
+			firstNonEmptyCLI(v.ExternalListID, "-"),
+			v.Removed,
+		)
+		return err
+	case IntegrationStatusView:
+		return renderCompactIntegrationStatus(w, v)
+	case IntegrationTriggerSyncView:
+		return renderCompactIntegrationTriggerSync(w, v)
 	default:
 		data, err := json.Marshal(payload)
 		if err != nil {
@@ -1143,6 +1163,123 @@ func renderTSV(w io.Writer, payload any) error {
 			v.TargetFingerprintAfterSHA256,
 		)
 		return err
+	case IntegrationConnectionView:
+		_, err := fmt.Fprintf(w, "%s\t%t\t%s\t%t\t%d\t%s\t%s\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+			v.Enabled,
+			firstNonEmptyCLI(v.APITokenHint, "-"),
+			v.HasAPIToken,
+			v.PollIntervalSeconds,
+			firstNonEmptyCLI(v.DefaultTeamName, v.DefaultTeamID, "-"),
+			firstNonEmptyCLI(v.APIBaseURL, "-"),
+		)
+		return err
+	case IntegrationTestView:
+		_, err := fmt.Fprintf(w, "%s\t%t\t%s\t%s\t%d\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+			v.OK,
+			firstNonEmptyCLI(v.User.Username, "-"),
+			firstNonEmptyCLI(v.User.ID, "-"),
+			len(v.Teams),
+		)
+		return err
+	case IntegrationHierarchyView:
+		prov := firstNonEmptyCLI(v.Provider, clickupProviderSlug)
+		for _, tm := range v.Teams {
+			for _, sp := range tm.Spaces {
+				for _, fl := range sp.Folders {
+					for _, l := range fl.Lists {
+						_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+							prov,
+							firstNonEmptyCLI(tm.ID, "-"),
+							singleLine(firstNonEmptyCLI(tm.Name, "-")),
+							firstNonEmptyCLI(sp.ID, "-"),
+							singleLine(firstNonEmptyCLI(sp.Name, "-")),
+							firstNonEmptyCLI(fl.ID, "-"),
+							singleLine(firstNonEmptyCLI(fl.Name, "-")),
+							firstNonEmptyCLI(l.ID, "-"),
+							singleLine(firstNonEmptyCLI(l.Name, "-")),
+							singleLine(joinIntegrationStatusNames(l.Statuses)),
+						)
+					}
+				}
+				for _, l := range sp.FolderlessLists {
+					_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t-\t-\t%s\t%s\t%s\n",
+						prov,
+						firstNonEmptyCLI(tm.ID, "-"),
+						singleLine(firstNonEmptyCLI(tm.Name, "-")),
+						firstNonEmptyCLI(sp.ID, "-"),
+						singleLine(firstNonEmptyCLI(sp.Name, "-")),
+						firstNonEmptyCLI(l.ID, "-"),
+						singleLine(firstNonEmptyCLI(l.Name, "-")),
+						singleLine(joinIntegrationStatusNames(l.Statuses)),
+					)
+				}
+			}
+		}
+		return nil
+	case IntegrationBindingView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%t\n",
+			v.ID,
+			v.ProjectID,
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+			v.ExternalListID,
+			firstNonEmptyCLI(v.ExternalListName, "-"),
+			firstNonEmptyCLI(v.SyncDirection, "two_way_status"),
+			v.Enabled,
+		)
+		return err
+	case IntegrationUnbindView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%s\t%t\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+			firstNonEmptyCLI(v.BindingID, "-"),
+			firstNonEmptyCLI(v.ExternalListID, "-"),
+			v.Removed,
+		)
+		return err
+	case IntegrationStatusView:
+		prov := firstNonEmptyCLI(v.Provider, clickupProviderSlug)
+		if v.Connection == nil {
+			_, _ = fmt.Fprintf(w, "connection\t%s\tfalse\t-\tfalse\t0\t-\t-\t%d\n", prov, len(v.Bindings))
+		} else {
+			_, _ = fmt.Fprintf(w, "connection\t%s\t%t\t%s\t%t\t%d\t%s\t%s\t%d\n",
+				firstNonEmptyCLI(v.Connection.Provider, prov),
+				v.Connection.Enabled,
+				firstNonEmptyCLI(v.Connection.APITokenHint, "-"),
+				v.Connection.HasAPIToken,
+				v.Connection.PollIntervalSeconds,
+				singleLine(firstNonEmptyCLI(v.Connection.DefaultTeamName, v.Connection.DefaultTeamID, "-")),
+				firstNonEmptyCLI(v.Connection.APIBaseURL, "-"),
+				len(v.Bindings),
+			)
+		}
+		for _, b := range v.Bindings {
+			_, _ = fmt.Fprintf(w, "binding\t%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
+				b.ID,
+				b.ProjectID,
+				firstNonEmptyCLI(b.Provider, prov),
+				b.ExternalListID,
+				singleLine(firstNonEmptyCLI(b.ExternalListName, "-")),
+				firstNonEmptyCLI(b.SyncDirection, "two_way_status"),
+				b.Enabled,
+				firstNonEmptyCLI(b.LastSyncStatus, "idle"),
+			)
+		}
+		return nil
+	case IntegrationTriggerSyncView:
+		s := v.Summary
+		_, err := fmt.Fprintf(w, "%s\t%t\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+			firstNonEmptyCLI(v.Provider, s.Provider, clickupProviderSlug),
+			s.DryRun,
+			s.Fetched,
+			s.Created,
+			s.Updated,
+			s.Pushed,
+			s.Drifted,
+			s.Skipped,
+			s.Errors,
+		)
+		return err
 	default:
 		return renderCompact(w, payload)
 	}
@@ -1245,6 +1382,26 @@ func renderMarkdownAt(w io.Writer, payload any, now time.Time) error {
 		return renderMarkdownSyncDiff(w, v)
 	case SyncImportView:
 		return renderMarkdownSyncImport(w, v)
+	case IntegrationConnectionView:
+		return renderMarkdownIntegrationConnection(w, v)
+	case IntegrationTestView:
+		return renderMarkdownIntegrationTest(w, v)
+	case IntegrationHierarchyView:
+		return renderMarkdownIntegrationHierarchy(w, v)
+	case IntegrationBindingView:
+		return renderMarkdownIntegrationBinding(w, v)
+	case IntegrationUnbindView:
+		_, err := fmt.Fprintf(w, "- **Unbound**: `%s` list `%s` (`%s`, removed=%t)\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+			firstNonEmptyCLI(v.ExternalListID, "-"),
+			firstNonEmptyCLI(v.BindingID, "-"),
+			v.Removed,
+		)
+		return err
+	case IntegrationStatusView:
+		return renderMarkdownIntegrationStatus(w, v)
+	case IntegrationTriggerSyncView:
+		return renderMarkdownIntegrationTriggerSync(w, v)
 	default:
 		return renderHumanAt(w, payload, now)
 	}
@@ -1949,6 +2106,26 @@ func renderHumanAdminAndSystem(w io.Writer, payload any) error {
 		return renderHumanSyncDiff(w, v)
 	case SyncImportView:
 		return renderHumanSyncImport(w, v)
+	case IntegrationConnectionView:
+		return renderHumanIntegrationConnection(w, v)
+	case IntegrationTestView:
+		return renderHumanIntegrationTest(w, v)
+	case IntegrationHierarchyView:
+		return renderHumanIntegrationHierarchy(w, v)
+	case IntegrationBindingView:
+		return renderHumanIntegrationBinding(w, v)
+	case IntegrationUnbindView:
+		_, err := fmt.Fprintf(w, "Detached %s binding %s (list=%s removed=%t)\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+			firstNonEmptyCLI(v.BindingID, "-"),
+			firstNonEmptyCLI(v.ExternalListID, "-"),
+			v.Removed,
+		)
+		return err
+	case IntegrationStatusView:
+		return renderHumanIntegrationStatus(w, v)
+	case IntegrationTriggerSyncView:
+		return renderHumanIntegrationTriggerSync(w, v)
 	default:
 		return renderJSON(w, payload)
 	}
@@ -2555,6 +2732,300 @@ func renderMarkdownSyncDiffTable(w io.Writer, d SyncDiffSummaryView) error {
 		}
 	}
 	return nil
+}
+
+func renderCompactIntegrationConnection(w io.Writer, v IntegrationConnectionView) error {
+	_, err := fmt.Fprintf(w, "integration_connection provider=%s enabled=%t has_token=%t hint=%s poll_s=%d team=%s base_url=%s\n",
+		firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+		v.Enabled,
+		v.HasAPIToken,
+		firstNonEmptyCLI(v.APITokenHint, "-"),
+		v.PollIntervalSeconds,
+		firstNonEmptyCLI(v.DefaultTeamName, v.DefaultTeamID, "-"),
+		firstNonEmptyCLI(v.APIBaseURL, "default"),
+	)
+	return err
+}
+
+func renderCompactIntegrationTest(w io.Writer, v IntegrationTestView) error {
+	_, err := fmt.Fprintf(w, "integration_test provider=%s ok=%t user=%s user_id=%s teams=%d\n",
+		firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+		v.OK,
+		firstNonEmptyCLI(v.User.Username, "-"),
+		firstNonEmptyCLI(v.User.ID, "-"),
+		len(v.Teams),
+	)
+	return err
+}
+
+func renderCompactIntegrationHierarchy(w io.Writer, v IntegrationHierarchyView) error {
+	_, _ = fmt.Fprintf(w, "integration_hierarchy provider=%s user=%s teams=%d\n",
+		firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+		firstNonEmptyCLI(v.User.Username, "-"),
+		len(v.Teams),
+	)
+	for _, tm := range v.Teams {
+		for _, sp := range tm.Spaces {
+			for _, fl := range sp.Folders {
+				for _, l := range fl.Lists {
+					_, _ = fmt.Fprintf(w, "list team=%s space=%s folder=%s id=%s name=%q statuses=%d\n",
+						tm.ID, sp.ID, fl.ID, l.ID, l.Name, len(l.Statuses))
+				}
+			}
+			for _, l := range sp.FolderlessLists {
+				_, _ = fmt.Fprintf(w, "list team=%s space=%s folder=- id=%s name=%q statuses=%d\n",
+					tm.ID, sp.ID, l.ID, l.Name, len(l.Statuses))
+			}
+		}
+	}
+	return nil
+}
+
+func renderCompactIntegrationBinding(w io.Writer, v IntegrationBindingView) error {
+	_, err := fmt.Fprintf(w, "integration_binding id=%s project=%s provider=%s list=%s name=%q dir=%s enabled=%t status=%s cursor=%d\n",
+		v.ID,
+		v.ProjectID,
+		firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+		v.ExternalListID,
+		firstNonEmptyCLI(v.ExternalListName, v.ExternalListID),
+		firstNonEmptyCLI(v.SyncDirection, "pull_only"),
+		v.Enabled,
+		firstNonEmptyCLI(v.LastSyncStatus, "idle"),
+		v.LastCursorMS,
+	)
+	return err
+}
+
+func renderCompactIntegrationStatus(w io.Writer, v IntegrationStatusView) error {
+	if v.Connection == nil {
+		_, _ = fmt.Fprintf(w, "integration_status provider=%s configured=false bindings=%d\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug), len(v.Bindings))
+	} else {
+		_, _ = fmt.Fprintf(w, "integration_status provider=%s configured=true enabled=%t has_token=%t hint=%s poll_s=%d bindings=%d\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug),
+			v.Connection.Enabled,
+			v.Connection.HasAPIToken,
+			firstNonEmptyCLI(v.Connection.APITokenHint, "-"),
+			v.Connection.PollIntervalSeconds,
+			len(v.Bindings),
+		)
+	}
+	for _, b := range v.Bindings {
+		if err := renderCompactIntegrationBinding(w, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func renderCompactIntegrationTriggerSync(w io.Writer, v IntegrationTriggerSyncView) error {
+	s := v.Summary
+	_, _ = fmt.Fprintf(w, "integration_sync provider=%s dry_run=%t fetched=%d created=%d updated=%d pushed=%d drifted=%d skipped=%d errors=%d bindings=%d\n",
+		firstNonEmptyCLI(v.Provider, s.Provider, clickupProviderSlug),
+		s.DryRun, s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors, len(v.Bindings),
+	)
+	for _, it := range s.Items {
+		_, _ = fmt.Fprintf(w, "sync_item action=%s key=%s ext=%s url=%s reason=%q\n",
+			it.Action, firstNonEmptyCLI(it.TaskKey, "-"), firstNonEmptyCLI(it.ExternalID, "-"),
+			firstNonEmptyCLI(it.ExternalURL, "-"), singleLine(it.Reason))
+	}
+	return nil
+}
+
+func renderHumanIntegrationConnection(w io.Writer, v IntegrationConnectionView) error {
+	_, _ = fmt.Fprintf(w, "Integration Connection: %s (%s)\n", firstNonEmptyCLI(v.Provider, clickupProviderSlug), v.ID)
+	_, _ = fmt.Fprintf(w, "  Enabled:      %t\n", v.Enabled)
+	_, _ = fmt.Fprintf(w, "  API Token:    configured=%t (%s)\n", v.HasAPIToken, firstNonEmptyCLI(v.APITokenHint, "not set"))
+	_, _ = fmt.Fprintf(w, "  Poll Every:   %ds\n", v.PollIntervalSeconds)
+	if strings.TrimSpace(v.APIBaseURL) != "" {
+		_, _ = fmt.Fprintf(w, "  API Base URL: %s\n", v.APIBaseURL)
+	}
+	if strings.TrimSpace(v.DefaultTeamID) != "" || strings.TrimSpace(v.DefaultTeamName) != "" {
+		_, _ = fmt.Fprintf(w, "  Default Team: %s (%s)\n", firstNonEmptyCLI(v.DefaultTeamName, "-"), firstNonEmptyCLI(v.DefaultTeamID, "-"))
+	}
+	if v.LastTestedAt != nil {
+		_, _ = fmt.Fprintf(w, "  Last Tested:  %s\n", v.LastTestedAt.UTC().Format(time.RFC3339))
+	}
+	if strings.TrimSpace(v.LastError) != "" {
+		_, _ = fmt.Fprintf(w, "  Last Error:   %s\n", singleLine(v.LastError))
+	}
+	return nil
+}
+
+func renderHumanIntegrationTest(w io.Writer, v IntegrationTestView) error {
+	_, _ = fmt.Fprintf(w, "Integration Test (%s): ok=%t\n", firstNonEmptyCLI(v.Provider, clickupProviderSlug), v.OK)
+	_, _ = fmt.Fprintf(w, "  User:  %s (id=%s)\n", firstNonEmptyCLI(v.User.Username, "-"), firstNonEmptyCLI(v.User.ID, "-"))
+	for _, tm := range v.Teams {
+		_, _ = fmt.Fprintf(w, "  Team:  %s (id=%s)\n", tm.Name, tm.ID)
+	}
+	if v.Connection != nil {
+		_, _ = fmt.Fprintf(w, "  Token: configured=%t (%s)\n", v.Connection.HasAPIToken, firstNonEmptyCLI(v.Connection.APITokenHint, "not set"))
+	}
+	return nil
+}
+
+func renderHumanIntegrationHierarchy(w io.Writer, v IntegrationHierarchyView) error {
+	_, _ = fmt.Fprintf(w, "ClickUp Hierarchy (user: %s <%s>)\n", firstNonEmptyCLI(v.User.Username, "-"), firstNonEmptyCLI(v.User.Email, "-"))
+	for _, tm := range v.Teams {
+		_, _ = fmt.Fprintf(w, "Team: %s (id=%s)\n", tm.Name, tm.ID)
+		for _, sp := range tm.Spaces {
+			_, _ = fmt.Fprintf(w, "  Space: %s (id=%s)\n", sp.Name, sp.ID)
+			for _, fl := range sp.Folders {
+				_, _ = fmt.Fprintf(w, "    Folder: %s (id=%s)\n", fl.Name, fl.ID)
+				for _, l := range fl.Lists {
+					_, _ = fmt.Fprintf(w, "      List: %s (id=%s statuses=%s)\n", l.Name, l.ID, joinIntegrationStatusNames(l.Statuses))
+				}
+			}
+			for _, l := range sp.FolderlessLists {
+				_, _ = fmt.Fprintf(w, "    List (folderless): %s (id=%s statuses=%s)\n", l.Name, l.ID, joinIntegrationStatusNames(l.Statuses))
+			}
+		}
+	}
+	return nil
+}
+
+func renderHumanIntegrationBinding(w io.Writer, v IntegrationBindingView) error {
+	_, _ = fmt.Fprintf(w, "Project Binding %s (%s)\n", v.ID, firstNonEmptyCLI(v.Provider, clickupProviderSlug))
+	_, _ = fmt.Fprintf(w, "  Project:        %s\n", v.ProjectID)
+	_, _ = fmt.Fprintf(w, "  External List:  %s (id=%s)\n", firstNonEmptyCLI(v.ExternalListName, "-"), v.ExternalListID)
+	_, _ = fmt.Fprintf(w, "  Sync Direction: %s | Enabled: %t\n", firstNonEmptyCLI(v.SyncDirection, "pull_only"), v.Enabled)
+	_, _ = fmt.Fprintf(w, "  Filters:        only_mine=%t include_closed=%t\n", v.OnlyAssignedToMe, v.IncludeClosed)
+	_, _ = fmt.Fprintf(w, "  Sync Health:    status=%s cursor=%d\n", firstNonEmptyCLI(v.LastSyncStatus, "idle"), v.LastCursorMS)
+	if strings.TrimSpace(v.LastSyncError) != "" {
+		_, _ = fmt.Fprintf(w, "  Last Error:     %s\n", singleLine(v.LastSyncError))
+	}
+	return nil
+}
+
+func renderHumanIntegrationStatus(w io.Writer, v IntegrationStatusView) error {
+	if v.Connection == nil {
+		_, _ = fmt.Fprintf(w, "Integration Status (%s): not configured\n", firstNonEmptyCLI(v.Provider, clickupProviderSlug))
+	} else {
+		if err := renderHumanIntegrationConnection(w, *v.Connection); err != nil {
+			return err
+		}
+	}
+	_, _ = fmt.Fprintf(w, "\nProject Bindings (%d):\n", len(v.Bindings))
+	if len(v.Bindings) == 0 {
+		_, _ = fmt.Fprintln(w, "  (none)")
+		return nil
+	}
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "BINDING\tPROJECT\tLIST\tDIRECTION\tENABLED\tSTATUS\tLAST SYNC")
+	for _, b := range v.Bindings {
+		lastSync := "-"
+		if b.LastSyncedAt != nil && !b.LastSyncedAt.IsZero() {
+			lastSync = b.LastSyncedAt.UTC().Format(time.RFC3339)
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s (%s)\t%s\t%t\t%s\t%s\n",
+			b.ID, b.ProjectID, firstNonEmptyCLI(b.ExternalListName, "-"), b.ExternalListID,
+			firstNonEmptyCLI(b.SyncDirection, "pull_only"), b.Enabled, firstNonEmptyCLI(b.LastSyncStatus, "idle"), lastSync)
+	}
+	return tw.Flush()
+}
+
+func renderHumanIntegrationTriggerSync(w io.Writer, v IntegrationTriggerSyncView) error {
+	s := v.Summary
+	mode := "LIVE"
+	if s.DryRun {
+		mode = "DRY-RUN"
+	}
+	_, _ = fmt.Fprintf(w, "ClickUp Sync [%s]: fetched=%d created=%d updated=%d pushed=%d drifted=%d skipped=%d errors=%d\n",
+		mode, s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors)
+	if len(s.Items) > 0 {
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "ACTION\tTASK\tEXT ID\tURL\tREASON")
+		for _, it := range s.Items {
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				it.Action, firstNonEmptyCLI(it.TaskKey, "-"), firstNonEmptyCLI(it.ExternalID, "-"),
+				firstNonEmptyCLI(it.ExternalURL, "-"), singleLine(it.Reason))
+		}
+		return tw.Flush()
+	}
+	return nil
+}
+
+func renderMarkdownIntegrationConnection(w io.Writer, v IntegrationConnectionView) error {
+	_, _ = fmt.Fprintf(w, "## Integration Connection: `%s`\n\n", escapeCLITableCell(firstNonEmptyCLI(v.Provider, clickupProviderSlug)))
+	_, _ = fmt.Fprintf(w, "- **Enabled**: `%t` | **Token Saved**: `%t` (`%s`) | **Poll Interval**: `%ds`\n",
+		v.Enabled, v.HasAPIToken, escapeCLITableCell(firstNonEmptyCLI(v.APITokenHint, "none")), v.PollIntervalSeconds)
+	if strings.TrimSpace(v.DefaultTeamID) != "" {
+		_, _ = fmt.Fprintf(w, "- **Default Team**: `%s` (`%s`)\n", escapeCLITableCell(firstNonEmptyCLI(v.DefaultTeamName, "-")), escapeCLITableCell(v.DefaultTeamID))
+	}
+	if strings.TrimSpace(v.APIBaseURL) != "" {
+		_, _ = fmt.Fprintf(w, "- **API Base URL**: `%s`\n", escapeCLITableCell(v.APIBaseURL))
+	}
+	return nil
+}
+
+func renderMarkdownIntegrationTest(w io.Writer, v IntegrationTestView) error {
+	_, _ = fmt.Fprintf(w, "## Integration Test (`%s`): `ok=%t`\n\n", escapeCLITableCell(firstNonEmptyCLI(v.Provider, clickupProviderSlug)), v.OK)
+	_, _ = fmt.Fprintf(w, "- **User**: `%s` (`%s`)\n- **Teams**: %d\n", escapeCLITableCell(v.User.Username), escapeCLITableCell(v.User.ID), len(v.Teams))
+	return nil
+}
+
+func renderMarkdownIntegrationHierarchy(w io.Writer, v IntegrationHierarchyView) error {
+	_, _ = fmt.Fprintf(w, "## ClickUp Hierarchy (`%s`)\n\n", escapeCLITableCell(v.User.Username))
+	_, _ = fmt.Fprintln(w, "| Team | Space | Folder | List ID | List Name | Statuses |")
+	_, _ = fmt.Fprintln(w, "| :--- | :--- | :--- | :--- | :--- | :--- |")
+	for _, tm := range v.Teams {
+		for _, sp := range tm.Spaces {
+			for _, fl := range sp.Folders {
+				for _, l := range fl.Lists {
+					_, _ = fmt.Fprintf(w, "| %s | %s | %s | `%s` | %s | %s |\n",
+						escapeCLITableCell(tm.Name), escapeCLITableCell(sp.Name), escapeCLITableCell(fl.Name),
+						escapeCLITableCell(l.ID), escapeCLITableCell(l.Name), escapeCLITableCell(joinIntegrationStatusNames(l.Statuses)))
+				}
+			}
+			for _, l := range sp.FolderlessLists {
+				_, _ = fmt.Fprintf(w, "| %s | %s | _-_ | `%s` | %s | %s |\n",
+					escapeCLITableCell(tm.Name), escapeCLITableCell(sp.Name),
+					escapeCLITableCell(l.ID), escapeCLITableCell(l.Name), escapeCLITableCell(joinIntegrationStatusNames(l.Statuses)))
+			}
+		}
+	}
+	return nil
+}
+
+func renderMarkdownIntegrationBinding(w io.Writer, v IntegrationBindingView) error {
+	_, _ = fmt.Fprintf(w, "- **Binding** `%s`: project `%s` <-> list `%s` (`%s`, `%s`, enabled=`%t`, status=`%s`)\n",
+		escapeCLITableCell(v.ID), escapeCLITableCell(v.ProjectID), escapeCLITableCell(v.ExternalListName),
+		escapeCLITableCell(v.ExternalListID), escapeCLITableCell(v.SyncDirection), v.Enabled, escapeCLITableCell(v.LastSyncStatus))
+	return nil
+}
+
+func renderMarkdownIntegrationStatus(w io.Writer, v IntegrationStatusView) error {
+	if v.Connection == nil {
+		_, _ = fmt.Fprintf(w, "## Integration Status (`%s`)\n\n_Not configured._\n\n", escapeCLITableCell(firstNonEmptyCLI(v.Provider, clickupProviderSlug)))
+	} else if err := renderMarkdownIntegrationConnection(w, *v.Connection); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(w, "\n### Bindings (%d)\n", len(v.Bindings))
+	for _, b := range v.Bindings {
+		if err := renderMarkdownIntegrationBinding(w, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func renderMarkdownIntegrationTriggerSync(w io.Writer, v IntegrationTriggerSyncView) error {
+	s := v.Summary
+	_, _ = fmt.Fprintf(w, "## ClickUp Sync (`dry_run=%t`)\n\n", s.DryRun)
+	_, _ = fmt.Fprintf(w, "- **Fetched**: %d | **Created**: %d | **Updated**: %d | **Pushed**: %d | **Drifted**: %d | **Skipped**: %d | **Errors**: %d\n",
+		s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors)
+	return nil
+}
+
+func joinIntegrationStatusNames(opts []IntegrationStatusOptionView) string {
+	if len(opts) == 0 {
+		return "-"
+	}
+	names := make([]string, 0, len(opts))
+	for _, o := range opts {
+		names = append(names, o.Name)
+	}
+	return strings.Join(names, ", ")
 }
 
 func singleLine(s string) string {

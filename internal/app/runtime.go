@@ -215,6 +215,7 @@ func (d *runtimeDeps) DatabaseAdmin() cli.DatabaseAdmin         { return &dbAdmi
 func (d *runtimeDeps) SnapshotAdmin() cli.SnapshotAdmin         { return &snapshotAdminBridge{rt: d.rt} }
 func (d *runtimeDeps) DockerManager() cli.DockerManager         { return &dockerManagerBridge{rt: d.rt} }
 func (d *runtimeDeps) SyncClient() cli.SyncClient               { return &syncBridge{rt: d.rt} }
+func (d *runtimeDeps) IntegrationClient() cli.IntegrationClient { return &dualModeClient{rt: d.rt} }
 func (d *runtimeDeps) OutputFormatter() cli.OutputFormatter     { return nil }
 
 // localPathBridge adapts `internal/adapter/localpath.FileRegistry` to `cli.LocalPathRegistry`.
@@ -793,6 +794,7 @@ func (b *dockerManagerBridge) Upgrade(ctx context.Context, in cli.DockerUpgradeI
 		Port:                   in.Port,
 		AuthToken:              in.AuthToken,
 		TakePreUpgradeSnapshot: in.TakePreUpgradeSnapshot,
+		Force:                  in.Force,
 		LocalImage:             in.LocalImage,
 		DryRun:                 in.DryRun,
 	})

@@ -278,6 +278,9 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       title: string;
       project?: string;
       externalId?: string;
+      externalProvider?: string;
+      externalUrl?: string;
+      externalStatus?: string;
       kind?: "epic" | "feature" | "bug" | "chore" | "research";
       description?: string;
       markdown?: string; // Extended .md specification saved in ~/.flowsk/tasks/
@@ -291,6 +294,10 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
     }): TaskDetail;
     upsertExternal(in: {
       externalId: string;
+      externalProvider?: string;
+      externalUrl?: string;
+      externalStatus?: string;
+      acknowledgeExternalDrift?: boolean;
       project?: string;
       kind?: "epic" | "feature" | "bug" | "chore" | "research";
       title: string;
@@ -304,7 +311,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       dependsOn?: string[];
       acceptance?: string | string[];
     }): TaskDetail;
-    update(keyOrId: string, patch: { title?: string; kind?: string; externalId?: string; description?: string; markdown?: string; objective?: string; parent?: string; priority?: number | string; tags?: string[]; acceptance?: string | string[] }): TaskDetail;
+    update(keyOrId: string, patch: { title?: string; kind?: string; externalId?: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; acknowledgeExternalDrift?: boolean; description?: string; markdown?: string; objective?: string; parent?: string; priority?: number | string; tags?: string[]; acceptance?: string | string[] }): TaskDetail;
     claim(keyOrId: string, ttlSeconds?: number): TaskDetail;
     release(keyOrId: string, opts?: { state?: string; note?: string }): TaskDetail;
     move(keyOrId: string, state: string, note?: string): TaskDetail;
@@ -354,6 +361,10 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
     dismiss(idOrKey: string, reason?: string): Question;
     delete(idOrKey: string): { id: string; key: string; identifier: string; deleted: boolean };
   };
+  integrations: {
+    status(opts?: { provider?: "clickup"; project?: string }): { provider: string; connection: TrackerConnection | null; bindings: TrackerProjectBinding[] };
+    sync(opts?: { provider?: "clickup"; project?: string; bindingId?: string; dryRun?: boolean }): { provider: string; summary: TrackerSyncRunSummary; bindings: TrackerSyncRunSummary[] };
+  };
   snapshots: {
     create(label?: string): Snapshot;
     list(): Snapshot[];
@@ -362,7 +373,8 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
     prune(keepLatest?: number): { kept: number; removed: number; dryRun: boolean };
   };
 };
-// TaskDetail exposes inline markdown: string (populated automatically when hasMarkdownDoc is true) and lastSignalAt: string | null.
+// Task & TaskDetail expose externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, externalUpstreamDrifted, markdown (when hasMarkdownDoc is true), and lastSignalAt.
+// TrackerConnection returns redacted metadata only (hasApiToken, apiTokenHint) and NEVER exposes raw API tokens; outer dry_run: true forces flowsk.integrations.sync({ dryRun: true }).
 // Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, title, context, status ("open" | "answered" | "dismissed"), priority (0..4), answer, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
 // Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).` + "\n```\n\n---\n\n## 3. Multi-Step Atomic JavaScript Recipes & Examples\n\n### Plan a Goal with Self-Contained Task `.md` Specifications (`flowsk-plan`)\n```js\nconst goal = flowsk.goals.create({\n  title: \"Ship Storage & MCP v1\",\n  slug: \"storage-mcp-v1\",\n  priority: \"urgent\",\n  targetDate: \"2026-12-31\",\n  successCriteria: [\"Zero lock contention under -race\", \"Cross-tenant isolation verified\"]\n});\nconst t1 = flowsk.tasks.create({\n  title: \"Implement SQLite WAL pool & Goose runner\",\n  objective: goal.slug,\n  priority: \"urgent\",\n  tags: [\"db\", \"golang\"],\n  markdown: \"# SQLite WAL & Goose\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/sqlite/...`\"\n});\nconst t2 = flowsk.tasks.create({\n  title: \"Add cross-tenant isolation integration tests\",\n  objective: goal.slug,\n  priority: \"high\",\n  dependsOn: [t1.key],\n  markdown: \"# Cross-Tenant Isolation Tests\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter_test.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/...`\"\n});\nreturn flowsk.goals.bundle(goal.slug).markdown;\n```\n\n### Validate Goal Blueprint, Claim Ready Task & Complete (`flowsk-dev`)\n```js\n// 1. Download composed Goal blueprint (charter + criteria + DAG + all task .md specs) before coding:\nconst blueprint = flowsk.goals.bundle(\"storage-mcp-v1\");\n// 2. Claim ready task (returns TaskDetail with inline `markdown`):\nconst active = flowsk.tasks.claim(\"FLW-1\", 1800);\nreturn { blueprintMarkdown: blueprint.markdown, taskSpec: active.markdown };\n```\n\n### Ask, Inspect & Resolve Clarification Questions (`flowsk.questions.*`)\n```js\nconst q = flowsk.questions.ask({\n  title: \"Clarify refresh token grace window\",\n  context: \"Spec does not specify whether old refresh tokens expire immediately on rotation.\",\n  objective: \"storage-mcp-v1\",\n  task: \"FLW-1\",\n  priority: \"urgent\"\n});\nconst open = flowsk.questions.list({ objective: \"storage-mcp-v1\", status: \"open\" });\nflowsk.questions.answer(q.key, \"Expire previous refresh tokens after a 60s clock-skew grace window.\");\nreturn { askedKey: q.key, openBeforeAnswer: open.length, blueprint: flowsk.goals.bundle(\"storage-mcp-v1\").markdown };\n```\n"
 

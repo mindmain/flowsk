@@ -1,3 +1,7 @@
+// File handler.go implements the ConnectRPC LanguageServiceHandler transport
+// adapter for validating, documenting, and executing sandboxed ES6 JavaScript
+// scripts against Flowsk's Code Mode runtime.
+
 // Package languagehandler implements the Buf ConnectRPC `LanguageServiceHandler`
 // transport adapter for executing, validating, and documenting Cloudflare Code
 // Mode ES6 JavaScript scripts (`flowsk.*`) inside a single ACID transaction.
@@ -19,6 +23,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/task"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/language"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc"
@@ -56,6 +61,14 @@ type ServicesDependencies interface {
 	GuideProvider() language.GuideProvider
 }
 
+type trackerRepoProvider interface {
+	TrackerRepository() tracker.Repository
+}
+
+type trackerRegistryProvider interface {
+	TrackerRegistry() *tracker.Registry
+}
+
 // Handler implements `flowsk_language_pbconnect.LanguageServiceHandler` with
 // pre-resolved Code Mode dependencies and zero stored provider wrappers.
 type Handler struct {
@@ -74,29 +87,49 @@ var _ flowsk_language_pbconnect.LanguageServiceHandler = (*Handler)(nil)
 // and returns an immutable `LanguageService` ConnectRPC handler.
 func New(dataDeps DataDependencies, svcDeps ServicesDependencies) *Handler {
 	var (
-		txMgr         tx.Manager
-		projectRepo   project.Repository
-		objectiveRepo objective.Repository
-		taskRepo      task.Repository
-		executor      CodeExecutor
-		guide         language.GuideProvider
+		txMgr           tx.Manager
+		projectRepo     project.Repository
+		objectiveRepo   objective.Repository
+		taskRepo        task.Repository
+		trackerRepo     tracker.Repository
+		trackerRegistry *tracker.Registry
+		executor        CodeExecutor
+		guide           language.GuideProvider
 	)
 	if dataDeps != nil {
 		txMgr = dataDeps.TxManager()
 		projectRepo = dataDeps.ProjectRepository()
 		objectiveRepo = dataDeps.ObjectiveRepository()
 		taskRepo = dataDeps.TaskRepository()
+		if p, ok := dataDeps.(trackerRepoProvider); ok {
+			trackerRepo = p.TrackerRepository()
+		}
+		if p, ok := dataDeps.(trackerRegistryProvider); ok {
+			trackerRegistry = p.TrackerRegistry()
+		}
 	}
 	if svcDeps != nil {
 		executor = svcDeps.CodeExecutor()
 		guide = svcDeps.GuideProvider()
+		if trackerRepo == nil {
+			if p, ok := svcDeps.(trackerRepoProvider); ok {
+				trackerRepo = p.TrackerRepository()
+			}
+		}
+		if trackerRegistry == nil {
+			if p, ok := svcDeps.(trackerRegistryProvider); ok {
+				trackerRegistry = p.TrackerRegistry()
+			}
+		}
 	}
 	if executor == nil {
 		executor = codemode.NewEngine(codemode.Dependencies{
-			TxManager:     txMgr,
-			ProjectRepo:   projectRepo,
-			ObjectiveRepo: objectiveRepo,
-			TaskRepo:      taskRepo,
+			TxManager:       txMgr,
+			ProjectRepo:     projectRepo,
+			ObjectiveRepo:   objectiveRepo,
+			TaskRepo:        taskRepo,
+			TrackerRepo:     trackerRepo,
+			TrackerRegistry: trackerRegistry,
 		})
 	}
 	if guide == nil {

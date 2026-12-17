@@ -36,9 +36,23 @@ func TestStaticGuideProvider(t *testing.T) {
 		"verify(snapshotId: string): SnapshotVerification;",
 		"restore(snapshotId: string): SnapshotRestore;",
 		"prune(keepLatest?: number):",
+		"integrations: {",
+		`status(opts?: { provider?: "clickup"; project?: string }):`,
+		`sync(opts?: { provider?: "clickup"; project?: string; bindingId?: string; dryRun?: boolean }):`,
+		"flowsk.integrations.sync",
+		"externalProvider",
+		"externalUrl",
+		"externalStatus",
+		"externalUpdatedAt",
+		"lastSyncedAt",
+		"externalUpstreamDrifted",
+		"acknowledgeExternalDrift",
 	} {
 		if !strings.Contains(spec, want) {
 			t.Fatalf("expected MarkdownSpec to contain %q", want)
+		}
+		if !strings.Contains(language.DefaultLanguageGuideMarkdown, want) {
+			t.Fatalf("expected DefaultLanguageGuideMarkdown to contain %q", want)
 		}
 	}
 

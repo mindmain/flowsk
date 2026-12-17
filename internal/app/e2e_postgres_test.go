@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"os"
@@ -29,7 +30,9 @@ import (
 	flowsk_project_pb "github.com/mindmain/flowsk/gen/go/flowsk/project/v1"
 	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
 	flowsk_task_pb "github.com/mindmain/flowsk/gen/go/flowsk/task/v1"
+	flowsk_tracker_pb "github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
+	"github.com/mindmain/flowsk/internal/adapter/clickup/clickuptest"
 	"github.com/mindmain/flowsk/internal/adapter/client"
 	"github.com/mindmain/flowsk/internal/app"
 	"github.com/mindmain/flowsk/internal/cli"
@@ -600,7 +603,12 @@ func TestDockerComposePostgresE2E(t *testing.T) {
 	verifyDockerMCPStdio(t, ctx, prov, serverURL, authToken, wsID, actorID, parentProj.GetKeyPrefix(), isolatedHome, tmpDir)
 
 	// -------------------------------------------------------------------------
-	// 6. Bidirectional Sync (Local SQLite <-> Docker Postgres 17) & Instance Identity
+	// 6. ClickUp Integration & Secret Hygiene over PostgreSQL 17
+	// -------------------------------------------------------------------------
+	verifyDockerClickUpIntegration(t, ctx, prov, wsID, parentProj.GetId(), authToken, tmpDir)
+
+	// -------------------------------------------------------------------------
+	// 7. Bidirectional Sync (Local SQLite <-> Docker Postgres 17) & Instance Identity
 	// -------------------------------------------------------------------------
 	verifyDockerV12SyncAndIdentity(t, ctx, serverURL, authToken, dockerInstanceID, tmpDir)
 }
@@ -1341,4 +1349,191 @@ func verifyDockerV12SyncAndIdentity(
 	if !strings.Contains(freshTaskDoc, "Markdown synced cleanly.") {
 		t.Fatalf("missing reverse-synced task doc in fresh-local SQLite: %s", freshTaskDoc)
 	}
+}
+
+func verifyDockerClickUpIntegration(
+	t *testing.T,
+	ctx context.Context,
+	dockerProv *client.Provider,
+	wsID, projID, authToken, tmpDir string,
+) {
+	t.Helper()
+
+	// 1. Exercise Dockerized TrackerService RPCs over PostgreSQL 17 (write-only token + binding lifecycle).
+	const testToken = clickuptest.DefaultToken
+	upResp, err := dockerProv.TrackerClient().UpsertConnection(ctx, connect.NewRequest(&flowsk_tracker_pb.UpsertConnectionRequest{
+		WorkspaceId:         wsID,
+		Provider:            flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_CLICKUP,
+		DisplayName:         "Docker PG17 ClickUp",
+		ApiToken:            testToken,
+		ApiBaseUrl:          "https://api.clickup.com/api/v2",
+		Enabled:             true,
+		PollIntervalSeconds: 60,
+	}))
+	if err != nil {
+		t.Fatalf("docker UpsertConnection: %v", err)
+	}
+	if upBytes, _ := json.Marshal(upResp.Msg); strings.Contains(string(upBytes), testToken) {
+		t.Fatalf("raw token leaked in docker UpsertConnection: %s", string(upBytes))
+	}
+
+	getResp, err := dockerProv.TrackerClient().GetConnection(ctx, connect.NewRequest(&flowsk_tracker_pb.GetConnectionRequest{
+		WorkspaceId: wsID,
+		Provider:    flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_CLICKUP,
+	}))
+	if err != nil {
+		t.Fatalf("docker GetConnection: %v", err)
+	}
+	if !getResp.Msg.GetConnection().GetHasApiToken() || getResp.Msg.GetConnection().GetApiTokenHint() != "pk_...EF99" {
+		t.Fatalf("unexpected docker GetConnection summary: %+v", getResp.Msg.GetConnection())
+	}
+
+	bindResp, err := dockerProv.TrackerClient().UpsertProjectBinding(ctx, connect.NewRequest(&flowsk_tracker_pb.UpsertProjectBindingRequest{
+		WorkspaceId:      wsID,
+		ProjectId:        projID,
+		Provider:         flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_CLICKUP,
+		ExternalListId:   "pg-list-1",
+		ExternalListName: "PG List",
+		SyncDirection:    flowsk_tracker_pb.TrackerSyncDirection_TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS,
+		Enabled:          true,
+	}))
+	if err != nil {
+		t.Fatalf("docker UpsertProjectBinding: %v", err)
+	}
+	if _, err := dockerProv.TrackerClient().DeleteProjectBinding(ctx, connect.NewRequest(&flowsk_tracker_pb.DeleteProjectBindingRequest{
+		WorkspaceId: wsID,
+		BindingId:   bindResp.Msg.GetBinding().GetId(),
+	})); err != nil {
+		t.Fatalf("docker DeleteProjectBinding: %v", err)
+	}
+	if _, err := dockerProv.TrackerClient().DeleteConnection(ctx, connect.NewRequest(&flowsk_tracker_pb.DeleteConnectionRequest{
+		WorkspaceId: wsID,
+		Provider:    flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_CLICKUP,
+	})); err != nil {
+		t.Fatalf("docker DeleteConnection: %v", err)
+	}
+
+	// 2. When FLOWSK_E2E_POSTGRES_DSN is provided, execute full mocked-ClickUp HTTP round-trip against live Postgres 17.
+	pgDSN := strings.TrimSpace(os.Getenv("FLOWSK_E2E_POSTGRES_DSN"))
+	if pgDSN == "" {
+		return
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen postgres ClickUp E2E port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	srvRT := app.NewRuntime()
+	t.Cleanup(func() { _ = srvRT.Close() })
+
+	srvCtx, stopSrv := context.WithCancel(context.Background())
+	srvErrCh := make(chan error, 1)
+	pgVolDir := filepath.Join(tmpDir, "pg-clickup-vol")
+	go func() {
+		cmd := cli.NewRootCommand(srvRT.CLIDependencies())
+		cmd.SetArgs([]string{
+			"--auth-token", authToken,
+			"serve",
+			"--listen", addr,
+			"--db-driver", "postgres",
+			"--db-dsn", pgDSN,
+			"--volume-dir", pgVolDir,
+			"--auto-migrate=true",
+		})
+		srvErrCh <- cmd.ExecuteContext(srvCtx)
+	}()
+	t.Cleanup(func() {
+		stopSrv()
+		select {
+		case <-srvErrCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	pgServerURL := "http://" + addr
+	deadline := time.Now().Add(10 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, reqErr := http.Get(pgServerURL + "/healthz")
+		if reqErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("postgres ClickUp E2E server %s did not become healthy in time", pgServerURL)
+	}
+
+	cuBootProv, err := client.NewValidatedProvider(client.Config{
+		BaseURL:   pgServerURL,
+		AuthToken: authToken,
+		Timeout:   15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewValidatedProvider(pg-clickup): %v", err)
+	}
+	cuSuffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	cuWsResp, err := cuBootProv.WorkspaceClient().CreateWorkspace(ctx, connect.NewRequest(&flowsk_workspace_pb.CreateWorkspaceRequest{
+		Slug: "cu-pg-" + cuSuffix,
+		Name: "ClickUp PG E2E " + cuSuffix,
+	}))
+	if err != nil {
+		t.Fatalf("CreateWorkspace(cu-pg): %v", err)
+	}
+	cuWsID := cuWsResp.Msg.GetWorkspace().GetId()
+
+	cuRegProv, err := client.NewValidatedProvider(client.Config{
+		BaseURL:     pgServerURL,
+		AuthToken:   authToken,
+		WorkspaceID: cuWsID,
+		ActorHandle: "cu-pg-op",
+		ActorKind:   "human",
+		Timeout:     15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewValidatedProvider(cu-reg): %v", err)
+	}
+	cuActorResp, err := cuRegProv.WorkspaceClient().RegisterActor(ctx, connect.NewRequest(&flowsk_workspace_pb.RegisterActorRequest{
+		WorkspaceId: cuWsID,
+		Kind:        flowsk_workspace_pb.ActorKind_ACTOR_KIND_HUMAN,
+		Handle:      "cu-pg-op",
+		DisplayName: "ClickUp PG Operator",
+		RoleTitle:   "member",
+	}))
+	if err != nil {
+		t.Fatalf("RegisterActor(cu-pg-op): %v", err)
+	}
+	cuActorID := cuActorResp.Msg.GetActor().GetId()
+
+	cuProv, err := client.NewValidatedProvider(client.Config{
+		BaseURL:     pgServerURL,
+		AuthToken:   authToken,
+		WorkspaceID: cuWsID,
+		ActorID:     cuActorID,
+		ActorHandle: "cu-pg-op",
+		ActorKind:   "human",
+		Timeout:     15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewValidatedProvider(cu-op): %v", err)
+	}
+	cuProjResp, err := cuProv.ProjectClient().CreateProject(ctx, connect.NewRequest(&flowsk_project_pb.CreateProjectRequest{
+		WorkspaceId:                cuWsID,
+		ActorId:                    cuActorID,
+		KeyPrefix:                  "CUPG",
+		Slug:                       "cupg-" + cuSuffix,
+		Name:                       "ClickUp Postgres E2E",
+		SeedDefaultWorkflowStates: true,
+	}))
+	if err != nil {
+		t.Fatalf("CreateProject(CUPG): %v", err)
+	}
+	runClickUpConnectRPCRoundTrip(t, ctx, cuProv, cuWsID, cuActorID, cuProjResp.Msg.GetProject().GetId(), clickuptest.DefaultToken)
 }

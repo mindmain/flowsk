@@ -2,7 +2,7 @@
 // persistent flags, and mounts all local/remote subcommands (`init`, `install`,
 // `doctor`, `update`, `board`/`status`, `ui`/`web`, `prune`, `search`, `code`,
 // `serve`, `mcp`, `workspace`, `project`, `objective`/`goal`, `task`,
-// `question`, `audit`, `db`, `config`, `docker`, and `sync`).
+// `question`, `audit`, `db`, `config`, `docker`, `integration`, and `sync`).
 package cli
 
 import (
@@ -89,6 +89,7 @@ Core Capabilities:
 		newDBCommand(v, opts, deps),
 		newConfigCommand(v, opts, deps),
 		newDockerCommand(v, opts, deps),
+		newIntegrationCommand(opts, deps),
 		newSyncCommand(opts, deps),
 	)
 

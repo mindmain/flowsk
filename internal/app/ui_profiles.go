@@ -30,6 +30,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1/flowsk_tracker_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/updatecheck"
 	"github.com/mindmain/flowsk/internal/adapter/volume"
@@ -55,6 +56,7 @@ var allConnectServicePrefixes = []string{
 	flowsk_language_pbconnect.LanguageServiceName,
 	flowsk_audit_pbconnect.AuditServiceName,
 	flowsk_sync_pbconnect.SyncServiceName,
+	flowsk_tracker_pbconnect.TrackerServiceName,
 }
 
 // uiProfileSummary represents a single sanitized profile descriptor returned by
@@ -116,6 +118,7 @@ type localProfileBackend struct {
 	bootCfg       webui.RuntimeBootstrap
 	backendCtx    context.Context
 	cancelBackend context.CancelFunc
+	stopRelay     context.CancelFunc
 	relayWG       *sync.WaitGroup
 	inflightWG    sync.WaitGroup
 }
@@ -124,11 +127,14 @@ func (b *localProfileBackend) close() error {
 	if b == nil {
 		return nil
 	}
+	if b.stopRelay != nil {
+		b.stopRelay()
+	}
 	if b.cancelBackend != nil {
 		b.cancelBackend()
 	}
 	if b.relayWG != nil {
-		b.relayWG.Wait()
+		_ = waitGroupWithTimeout(b.relayWG, 5*time.Second)
 	}
 	b.inflightWG.Wait()
 	if b.engine != nil && b.engine.adapter != nil {
@@ -165,11 +171,12 @@ type uiProfileRouter struct {
 	openLocalFn      func(ctx context.Context, target *uiProfileTarget) (*localProfileBackend, error)
 	rootCtx          context.Context
 
-	mu          sync.RWMutex
-	profiles    map[string]*uiProfileTarget
-	order       []string
-	activeName  string
-	activeLocal *localProfileBackend
+	mu            sync.RWMutex
+	profiles      map[string]*uiProfileTarget
+	order         []string
+	activeName    string
+	activeLocal   *localProfileBackend
+	sessionTokens map[string]string
 }
 
 func newUIProfileRouter(rc uiProfileRouterConfig) (*uiProfileRouter, error) {
@@ -214,6 +221,7 @@ func newUIProfileRouter(rc uiProfileRouterConfig) (*uiProfileRouter, error) {
 		probeClient:      probeClient,
 		rootCtx:          rootCtx,
 		profiles:         map[string]*uiProfileTarget{},
+		sessionTokens:    map[string]string{},
 	}
 	if rc.OpenLocalFn != nil {
 		router.openLocalFn = rc.OpenLocalFn
@@ -375,6 +383,20 @@ func (r *uiProfileRouter) applyStoreLocked(store config.ProfileStore, preferredA
 		}
 	}
 
+	for name := range r.sessionTokens {
+		nextTarget, exists := nextProfiles[name]
+		if !exists || nextTarget == nil || nextTarget.Kind == config.ProfileKindLocal {
+			delete(r.sessionTokens, name)
+			continue
+		}
+		prevTarget := r.profiles[name]
+		if prevTarget != nil && (prevTarget.Kind != nextTarget.Kind ||
+			prevTarget.AuthToken != nextTarget.AuthToken ||
+			!sameServerTarget(prevTarget.ServerURL, nextTarget.ServerURL)) {
+			delete(r.sessionTokens, name)
+		}
+	}
+
 	r.profiles = nextProfiles
 	r.order = names
 
@@ -445,7 +467,11 @@ func (r *uiProfileRouter) buildProfileTarget(name string, prof config.ProfileCon
 	}
 	target.targetURL = parsedURL
 	target.ServerURL = sanitizePublicServerURL(parsedURL)
-	target.proxy = buildProfileReverseProxy(parsedURL, target.AuthToken)
+	targetName := target.Name
+	staticToken := target.AuthToken
+	target.proxy = buildProfileReverseProxy(parsedURL, func() string {
+		return firstNonEmpty(r.sessionTokenFor(targetName), staticToken)
+	})
 	return target, nil
 }
 
@@ -507,7 +533,17 @@ func expandHomePath(raw string) string {
 	return trimmed
 }
 
-func buildProfileReverseProxy(targetURL *url.URL, authToken string) *httputil.ReverseProxy {
+func (r *uiProfileRouter) sessionTokenFor(name string) string {
+	if r == nil || name == "" {
+		return ""
+	}
+	r.mu.RLock()
+	tok := r.sessionTokens[name]
+	r.mu.RUnlock()
+	return tok
+}
+
+func buildProfileReverseProxy(targetURL *url.URL, tokenFn func() string) *httputil.ReverseProxy {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -525,6 +561,10 @@ func buildProfileReverseProxy(targetURL *url.URL, authToken string) *httputil.Re
 			pr.Out.Host = targetURL.Host
 			pr.Out.Header.Del("Origin")
 			pr.Out.Header.Del("Cookie")
+			var authToken string
+			if tokenFn != nil {
+				authToken = strings.TrimSpace(tokenFn())
+			}
 			if authToken != "" && strings.TrimSpace(pr.In.Header.Get("Authorization")) == "" {
 				pr.Out.Header.Set("Authorization", "Bearer "+authToken)
 			}
@@ -573,7 +613,7 @@ func (r *uiProfileRouter) defaultOpenLocalBackend(rootCtx context.Context, targe
 	mountSSEOnMux(mux, eng, broker, r.inboundToken, r.sessionSecret)
 
 	backendCtx, cancelBackend := context.WithCancel(rootCtx)
-	_, relayWG := startEngineAuditRelay(backendCtx, eng, broker)
+	stopRelay, relayWG := startEngineAuditRelay(backendCtx, eng, broker)
 
 	bootCfg := buildEngineUIBootstrap(backendCtx, eng, r.cfg, cli.GlobalOptions{
 		Workspace: target.Workspace,
@@ -589,6 +629,7 @@ func (r *uiProfileRouter) defaultOpenLocalBackend(rootCtx context.Context, targe
 		bootCfg:       bootCfg,
 		backendCtx:    backendCtx,
 		cancelBackend: cancelBackend,
+		stopRelay:     stopRelay,
 		relayWG:       relayWG,
 	}, nil
 }
@@ -605,12 +646,14 @@ func (r *uiProfileRouter) syncProfilesFromDiskLocked() {
 }
 
 func (r *uiProfileRouter) buildProfileSummaryLocked(target *uiProfileTarget, activeName string, includeSensitiveMeta bool) uiProfileSummary {
+	hasAuth := target.Kind != config.ProfileKindLocal &&
+		(target.AuthToken != "" || r.sessionTokens[target.Name] != "")
 	summary := uiProfileSummary{
 		Name:      target.Name,
 		Kind:      string(target.Kind),
 		Workspace: target.Workspace,
 		Active:    target.Name == activeName,
-		HasAuth:   target.Kind != config.ProfileKindLocal && target.AuthToken != "",
+		HasAuth:   hasAuth,
 	}
 	if includeSensitiveMeta {
 		summary.ServerURL = target.ServerURL
@@ -857,6 +900,118 @@ func (r *uiProfileRouter) maybePersistActiveProfile(persist bool, targetName str
 	return true, nil
 }
 
+// HandleUIAuth serves `POST` and `DELETE /api/ui-auth` for loopback `flowsk ui`,
+// delegating local/inbound-token authentication to session cookies while supporting
+// strictly in-memory per-profile bearer token unlock for remote/Docker profiles.
+func (r *uiProfileRouter) HandleUIAuth(w http.ResponseWriter, req *http.Request) {
+	applyUIUpdateSecurityHeaders(w)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+
+	r.mu.RLock()
+	active := r.profiles[r.activeName]
+	r.mu.RUnlock()
+
+	if r.inboundToken != "" || active == nil || active.Kind == config.ProfileKindLocal {
+		newUIAuthHandler(r.inboundToken, r.sessionSecret)(w, req)
+		return
+	}
+
+	switch req.Method {
+	case http.MethodPost:
+		limited := http.MaxBytesReader(w, req.Body, uiProfileSelectMaxBodySize)
+		defer func() { _ = limited.Close() }()
+		raw, err := io.ReadAll(limited)
+		if err != nil {
+			writeJSONResponse(w, http.StatusBadRequest, uiAuthResponse{
+				Authenticated: false,
+				Error:         "request body exceeds limit or is unreadable",
+			})
+			return
+		}
+		var payload struct {
+			Token string `json:"token"`
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if uErr := json.Unmarshal(raw, &payload); uErr != nil {
+				writeJSONResponse(w, http.StatusBadRequest, uiAuthResponse{
+					Authenticated: false,
+					Error:         "invalid JSON payload",
+				})
+				return
+			}
+		}
+		token := strings.TrimSpace(payload.Token)
+		if token == "" {
+			writeJSONResponse(w, http.StatusUnauthorized, uiAuthResponse{
+				Authenticated: false,
+				Error:         "invalid authentication token",
+			})
+			return
+		}
+
+		probeCtx, cancel := context.WithTimeout(req.Context(), uiProfileProbeTimeout)
+		remoteCfg, statusCode, probeErr := r.fetchRemoteUIConfigWithToken(probeCtx, active.targetURL, token)
+		cancel()
+
+		if probeErr != nil {
+			writeJSONResponse(w, http.StatusBadGateway, uiAuthResponse{
+				Authenticated: false,
+				Error:         fmt.Sprintf("upstream profile %q is unreachable (%v)", active.Name, probeErr),
+			})
+			return
+		}
+		if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+			writeJSONResponse(w, http.StatusUnauthorized, uiAuthResponse{
+				Authenticated: false,
+				Error:         "invalid authentication token",
+			})
+			return
+		}
+		if statusCode != http.StatusOK {
+			writeJSONResponse(w, http.StatusBadGateway, uiAuthResponse{
+				Authenticated: false,
+				Error:         fmt.Sprintf("upstream profile %q returned HTTP %d during auth probe", active.Name, statusCode),
+			})
+			return
+		}
+		if !remoteCfg.Authenticated {
+			writeJSONResponse(w, http.StatusUnauthorized, uiAuthResponse{
+				Authenticated: false,
+				Error:         "invalid authentication token",
+			})
+			return
+		}
+
+		r.mu.Lock()
+		if current := r.profiles[active.Name]; current != nil && current.Kind != config.ProfileKindLocal && sameServerTarget(current.ServerURL, active.ServerURL) {
+			if r.sessionTokens == nil {
+				r.sessionTokens = map[string]string{}
+			}
+			r.sessionTokens[active.Name] = token
+			if remoteCfg.InstanceID != "" && current.InstanceID == "" {
+				current.InstanceID = remoteCfg.InstanceID
+			}
+		}
+		r.mu.Unlock()
+
+		writeJSONResponse(w, http.StatusOK, uiAuthResponse{Authenticated: true})
+
+	case http.MethodDelete:
+		r.mu.Lock()
+		delete(r.sessionTokens, active.Name)
+		r.mu.Unlock()
+		writeJSONResponse(w, http.StatusOK, uiAuthResponse{Authenticated: false})
+
+	default:
+		w.Header().Set("Allow", "POST, DELETE")
+		writeJSONResponse(w, http.StatusMethodNotAllowed, uiAuthResponse{
+			Authenticated: false,
+			Error:         "method not allowed",
+		})
+	}
+}
+
 // HandleUIConfig serves `GET /api/ui-config` reflecting the currently active
 // profile's instance ID, workspace, project, actor, server version, and auth state.
 func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Request) {
@@ -871,6 +1026,10 @@ func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Reques
 	r.mu.RLock()
 	active := r.profiles[r.activeName]
 	local := r.activeLocal
+	activeInstanceID := ""
+	if active != nil {
+		activeInstanceID = active.InstanceID
+	}
 	r.mu.RUnlock()
 
 	wsSlug := "default"
@@ -920,12 +1079,14 @@ func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Reques
 		return
 	}
 
+	usedToken := firstNonEmpty(r.sessionTokenFor(active.Name), active.AuthToken)
 	probeCtx, cancel := context.WithTimeout(req.Context(), uiProfileProbeTimeout)
-	defer cancel()
-	remoteCfg, ok := r.fetchRemoteUIConfig(probeCtx, active)
+	remoteCfg, statusCode, probeErr := r.fetchRemoteUIConfigWithToken(probeCtx, active.targetURL, usedToken)
+	cancel()
+	ok := probeErr == nil && statusCode == http.StatusOK
 
 	resp := uiConfigAuthenticatedResponse{
-		InstanceID:    active.InstanceID,
+		InstanceID:    activeInstanceID,
 		ServerVersion: version.NormalizedTag(),
 		WorkspaceSlug: wsSlug,
 		ProjectSlug:   firstNonEmpty(active.Project, r.cfg.UIProject, r.opts.Project),
@@ -937,7 +1098,9 @@ func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Reques
 		if remoteCfg.InstanceID != "" {
 			resp.InstanceID = remoteCfg.InstanceID
 			r.mu.Lock()
-			active.InstanceID = remoteCfg.InstanceID
+			if current := r.profiles[active.Name]; current == active {
+				current.InstanceID = remoteCfg.InstanceID
+			}
 			r.mu.Unlock()
 		}
 		resp.ServerVersion = firstNonEmpty(remoteCfg.ServerVersion, resp.ServerVersion)
@@ -954,11 +1117,38 @@ func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Reques
 		} else if strings.EqualFold(resp.ActorHandle, remoteCfg.ActorHandle) {
 			resp.ActorID = remoteCfg.ActorID
 		}
-		if r.inboundToken == "" && remoteCfg.AuthRequired && !remoteCfg.Authenticated {
+		if r.inboundToken == "" && remoteCfg.AuthRequired {
 			resp.AuthRequired = true
-			resp.Authenticated = false
-			resp.WorkspaceID = ""
-			resp.ActorID = ""
+			if !remoteCfg.Authenticated {
+				resp.Authenticated = false
+				resp.InstanceID = ""
+				resp.ServerVersion = ""
+				resp.ProjectSlug = ""
+				resp.WorkspaceID = ""
+				resp.ActorID = ""
+				if usedToken != "" {
+					r.mu.Lock()
+					if r.sessionTokens[active.Name] == usedToken {
+						delete(r.sessionTokens, active.Name)
+					}
+					r.mu.Unlock()
+				}
+			}
+		}
+	} else if r.inboundToken == "" && probeErr == nil && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
+		resp.AuthRequired = true
+		resp.Authenticated = false
+		resp.InstanceID = ""
+		resp.ServerVersion = ""
+		resp.ProjectSlug = ""
+		resp.WorkspaceID = ""
+		resp.ActorID = ""
+		if usedToken != "" {
+			r.mu.Lock()
+			if r.sessionTokens[active.Name] == usedToken {
+				delete(r.sessionTokens, active.Name)
+			}
+			r.mu.Unlock()
 		}
 	}
 
@@ -1084,32 +1274,49 @@ func (r *uiProfileRouter) fetchRemoteUIConfig(ctx context.Context, target *uiPro
 	if target == nil || target.targetURL == nil {
 		return uiConfigAuthenticatedResponse{}, false
 	}
-	cfgURL := *target.targetURL
+	token := firstNonEmpty(r.sessionTokenFor(target.Name), target.AuthToken)
+	out, status, err := r.fetchRemoteUIConfigWithToken(ctx, target.targetURL, token)
+	if err != nil || status != http.StatusOK {
+		return uiConfigAuthenticatedResponse{}, false
+	}
+	return out, true
+}
+
+func (r *uiProfileRouter) fetchRemoteUIConfigWithToken(
+	ctx context.Context,
+	targetURL *url.URL,
+	token string,
+) (uiConfigAuthenticatedResponse, int, error) {
+	if targetURL == nil {
+		return uiConfigAuthenticatedResponse{}, 0, errors.New("missing target URL")
+	}
+	cfgURL := *targetURL
 	cfgURL.Path = strings.TrimRight(cfgURL.Path, "/") + "/api/ui-config"
 	cfgURL.RawQuery = ""
 	cfgURL.Fragment = ""
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfgURL.String(), nil)
 	if err != nil {
-		return uiConfigAuthenticatedResponse{}, false
+		return uiConfigAuthenticatedResponse{}, 0, err
 	}
 	req.Header.Set("Accept", "application/json")
-	if target.AuthToken != "" {
-		req.Header.Set("Authorization", "Bearer "+target.AuthToken)
+	if tok := strings.TrimSpace(token); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := r.probeClient.Do(req)
 	if err != nil {
-		return uiConfigAuthenticatedResponse{}, false
+		return uiConfigAuthenticatedResponse{}, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return uiConfigAuthenticatedResponse{}, false
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return uiConfigAuthenticatedResponse{}, resp.StatusCode, nil
 	}
 	var out uiConfigAuthenticatedResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out); err != nil {
-		return uiConfigAuthenticatedResponse{}, false
+		return uiConfigAuthenticatedResponse{}, resp.StatusCode, err
 	}
-	return out, true
+	return out, resp.StatusCode, nil
 }
 
 func writeJSONResponse(w http.ResponseWriter, status int, v any) {

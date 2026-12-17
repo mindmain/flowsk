@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/mindmain/flowsk/internal/adapter/clickup"
+	"github.com/mindmain/flowsk/internal/adapter/clickup/clickuptest"
 	"github.com/mindmain/flowsk/internal/adapter/codemode"
 	"github.com/mindmain/flowsk/internal/adapter/db/sqlite"
 	"github.com/mindmain/flowsk/internal/adapter/mdstore"
@@ -25,6 +27,8 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
+	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 )
 
@@ -1577,5 +1581,284 @@ func TestCodeModeEngine_SnapshotsCreateListVerifyRestorePruneAndDryRun(t *testin
 	}
 	if !strings.Contains(postRestoreCheck.Summary, "CORE-1") || strings.Contains(postRestoreCheck.Summary, "CORE-2") {
 		t.Fatalf("expected only CORE-1 after snapshot restore, got: %s", postRestoreCheck.Summary)
+	}
+}
+
+func TestCodeModeEngine_ExternalMetadataAndIntegrations(t *testing.T) {
+	t.Parallel()
+	eng, adapter, ctx, wsID, projID := setupCodeModeTestEnv(t)
+
+	// 1. Test external metadata round-trip on create, update, upsertExternal, list, search.
+	metaOut, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script: `
+			const created = flowsk.tasks.create({
+				title: "Manual External Link",
+				externalId: "CU-MANUAL-1",
+				externalProvider: "clickup",
+				externalUrl: "https://app.clickup.com/t/manual1",
+				externalStatus: "to do",
+				priority: "high"
+			});
+			const upserted = flowsk.tasks.upsertExternal({
+				externalId: "CU-MANUAL-1",
+				title: "Manual External Link",
+				externalStatus: "in progress",
+				acknowledgeExternalDrift: true
+			});
+			const list = flowsk.tasks.list();
+			const search = flowsk.search("ext:CU-MANUAL-1").tasks;
+			return { created, upserted, listItem: list[0], searchItem: search[0] };
+		`,
+	})
+	if err != nil {
+		t.Fatalf("external metadata script failed: %v", err)
+	}
+	metaJSON, _ := json.Marshal(metaOut.Value)
+	for _, want := range []string{
+		`"externalProvider":"clickup"`,
+		`"externalUrl":"https://app.clickup.com/t/manual1"`,
+		`"externalStatus":"in progress"`,
+		`"externalUpstreamDrifted":false`,
+	} {
+		if !strings.Contains(string(metaJSON), want) {
+			t.Fatalf("expected %s in Code Mode task output, got: %s", want, string(metaJSON))
+		}
+	}
+
+	// 2. Wire mock ClickUp server & tracker deps into Code Mode Engine.
+	cuSrv := clickuptest.NewServer()
+	t.Cleanup(cuSrv.Close)
+
+	txMgr := adapter.TxManager()
+	projRepo := adapter.ProjectRepository()
+	taskRepo := adapter.TaskRepository()
+	trkRepo := adapter.TrackerRepository()
+	keyAlloc := task.KeyAllocatorFunc(func(allocCtx context.Context, scope tx.Scope, wID, pID uuid.UUID) (string, error) {
+		prefix, seq, seqErr := projRepo.WithScope(scope).NextTaskSequence(allocCtx, wID, pID)
+		if seqErr != nil {
+			return "", seqErr
+		}
+		return fmt.Sprintf("%s-%d", prefix, seq), nil
+	})
+	projSvc := project.NewService(projRepo, txMgr)
+	taskSvc := task.NewServiceWithKeyAllocator(taskRepo, txMgr, keyAlloc)
+	reg := tracker.NewRegistry(clickup.NewClient(clickup.Config{
+		Sleep: func(_ context.Context, _ time.Duration) error { return nil },
+	}))
+	trkSvc := tracker.NewService(trkRepo, taskSvc, projSvc, txMgr, reg)
+
+	if _, err := trkSvc.UpsertConnection(ctx, tracker.UpsertConnectionInput{
+		WorkspaceID: wsID,
+		Provider:    tracker.ProviderClickUp,
+		DisplayName: "Mock ClickUp",
+		APIToken:    clickuptest.DefaultToken,
+		APIBaseURL:  cuSrv.BaseURL(),
+		Enabled:     true,
+	}); err != nil {
+		t.Fatalf("UpsertConnection: %v", err)
+	}
+	if _, err := trkSvc.UpsertProjectBinding(ctx, tracker.UpsertProjectBindingInput{
+		WorkspaceID:    wsID,
+		ProjectID:      projID,
+		Provider:       tracker.ProviderClickUp,
+		ExternalListID: "list-core",
+		SyncDirection:  tracker.SyncDirectionTwoWayStatus,
+		Enabled:        true,
+	}); err != nil {
+		t.Fatalf("UpsertProjectBinding: %v", err)
+	}
+
+	trkEng := codemode.NewEngine(codemode.Dependencies{
+		TxManager:       txMgr,
+		ProjectRepo:     projRepo,
+		ObjectiveRepo:   adapter.ObjectiveRepository(),
+		TaskRepo:        taskRepo,
+		QuestionRepo:    adapter.QuestionRepository(),
+		TrackerRepo:     trkRepo,
+		TrackerRegistry: reg,
+	})
+
+	// 3. flowsk.integrations.status() must redact API token completely.
+	statusOut, err := trkEng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script:           `return flowsk.integrations.status({ project: "core" });`,
+	})
+	if err != nil {
+		t.Fatalf("integrations.status failed: %v", err)
+	}
+	statusBytes, _ := json.Marshal(statusOut.Value)
+	if strings.Contains(string(statusBytes), clickuptest.DefaultToken) {
+		t.Fatalf("raw API token leaked in integrations.status: %s", string(statusBytes))
+	}
+	if !strings.Contains(string(statusBytes), `"hasApiToken":true`) || !strings.Contains(string(statusBytes), `"apiTokenHint":"pk_...EF99"`) {
+		t.Fatalf("expected redacted hint in integrations.status, got: %s", string(statusBytes))
+	}
+
+	// 4. Outer DryRun: true must force dryRun: true even when script passes { dryRun: false }.
+	dryOut, err := trkEng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		DryRun:           true,
+		Script:           `return flowsk.integrations.sync({ project: "core", dryRun: false });`,
+	})
+	if err != nil {
+		t.Fatalf("dry-run integrations.sync failed: %v", err)
+	}
+	dryJSON, _ := json.Marshal(dryOut.Value)
+	if !strings.Contains(string(dryJSON), `"dryRun":true`) || !strings.Contains(string(dryJSON), `"created":2`) {
+		t.Fatalf("expected forced dryRun preview created=2, got: %s", string(dryJSON))
+	}
+	if dryOut.Committed {
+		t.Fatal("expected Committed=false for outer DryRun execution")
+	}
+	if got := cuSrv.PutCalls(); len(got) != 0 {
+		t.Fatalf("dry-run sync unexpectedly sent upstream PUTs: %+v", got)
+	}
+	existingCheck, err := taskSvc.GetTaskByExternalID(ctx, wsID, projID, "CU-869abc1")
+	if !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("expected CU-869abc1 absent after dry-run, got task=%+v err=%v", existingCheck, err)
+	}
+
+	// 5. Live integrations.sync() imports ClickUp tasks and exposes metadata in tasks.get / search.
+	liveOut, err := trkEng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script: `
+			const res = flowsk.integrations.sync({ project: "core" });
+			const t1 = flowsk.tasks.getByExternal("CU-869abc1", "core");
+			return { summary: res.summary, t1 };
+		`,
+	})
+	if err != nil {
+		t.Fatalf("live integrations.sync failed: %v", err)
+	}
+	if !liveOut.Committed || liveOut.Mutations == 0 {
+		t.Fatalf("expected committed=true mutations>0, got committed=%t mutations=%d", liveOut.Committed, liveOut.Mutations)
+	}
+	liveJSON, _ := json.Marshal(liveOut.Value)
+	for _, want := range []string{
+		`"created":2`,
+		`"externalId":"CU-869abc1"`,
+		`"externalProvider":"clickup"`,
+		`"externalUrl":"https://app.clickup.com/t/869abc1"`,
+		`"externalStatus":"to do"`,
+	} {
+		if !strings.Contains(string(liveJSON), want) {
+			t.Fatalf("expected %s in live sync result, got: %s", want, string(liveJSON))
+		}
+	}
+}
+
+// TestCodeModeIntegrationsSync_SharedBindingLockConflict verifies that Code Mode
+// shares tracker.BindingLocks with external sync services and uses non-blocking TryLock
+// so concurrent sync attempts immediately return errs.ErrConflict instead of stalling
+// inside an active SQLite single-writer transaction.
+func TestCodeModeIntegrationsSync_SharedBindingLockConflict(t *testing.T) {
+	t.Parallel()
+	_, adapter, ctx, wsID, projID := setupCodeModeTestEnv(t)
+
+	cuSrv := clickuptest.NewServer()
+	t.Cleanup(cuSrv.Close)
+
+	txMgr := adapter.TxManager()
+	projRepo := adapter.ProjectRepository()
+	taskRepo := adapter.TaskRepository()
+	trkRepo := adapter.TrackerRepository()
+	keyAlloc := task.KeyAllocatorFunc(func(allocCtx context.Context, scope tx.Scope, wID, pID uuid.UUID) (string, error) {
+		prefix, seq, seqErr := projRepo.WithScope(scope).NextTaskSequence(allocCtx, wID, pID)
+		if seqErr != nil {
+			return "", seqErr
+		}
+		return fmt.Sprintf("%s-%d", prefix, seq), nil
+	})
+	projSvc := project.NewService(projRepo, txMgr)
+	taskSvc := task.NewServiceWithKeyAllocator(taskRepo, txMgr, keyAlloc)
+	reg := tracker.NewRegistry(clickup.NewClient(clickup.Config{
+		Sleep: func(_ context.Context, _ time.Duration) error { return nil },
+	}))
+
+	sharedLocks := tracker.NewBindingLocks()
+	trkSvc := tracker.NewService(trkRepo, taskSvc, projSvc, txMgr, reg).WithBindingLocks(sharedLocks)
+
+	if _, err := trkSvc.UpsertConnection(ctx, tracker.UpsertConnectionInput{
+		WorkspaceID: wsID,
+		Provider:    tracker.ProviderClickUp,
+		DisplayName: "Mock ClickUp",
+		APIToken:    clickuptest.DefaultToken,
+		APIBaseURL:  cuSrv.BaseURL(),
+		Enabled:     true,
+	}); err != nil {
+		t.Fatalf("UpsertConnection: %v", err)
+	}
+	binding, err := trkSvc.UpsertProjectBinding(ctx, tracker.UpsertProjectBindingInput{
+		WorkspaceID:    wsID,
+		ProjectID:      projID,
+		Provider:       tracker.ProviderClickUp,
+		ExternalListID: "list-core",
+		SyncDirection:  tracker.SyncDirectionTwoWayStatus,
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertProjectBinding: %v", err)
+	}
+
+	trkEng := codemode.NewEngine(codemode.Dependencies{
+		TxManager:       txMgr,
+		ProjectRepo:     projRepo,
+		ObjectiveRepo:   adapter.ObjectiveRepository(),
+		TaskRepo:        taskRepo,
+		QuestionRepo:    adapter.QuestionRepository(),
+		TrackerRepo:     trkRepo,
+		TrackerRegistry: reg,
+		TrackerLocks:    sharedLocks,
+	})
+
+	// Simulate an active background poller / RPC sync holding the shared binding lock.
+	unlock, ok := sharedLocks.TryLock(binding.ID)
+	if !ok {
+		t.Fatal("expected initial sharedLocks.TryLock to succeed")
+	}
+
+	start := time.Now()
+	_, conflictErr := trkEng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Timeout:          2 * time.Second,
+		Script:           `return flowsk.integrations.sync({ project: "core" });`,
+	})
+	elapsed := time.Since(start)
+	if !errors.Is(conflictErr, errs.ErrConflict) {
+		unlock()
+		t.Fatalf("expected errs.ErrConflict when binding lock is held, got err=%v", conflictErr)
+	}
+	if !strings.Contains(conflictErr.Error(), "tracker binding sync already in progress") {
+		unlock()
+		t.Fatalf("expected conflict message 'tracker binding sync already in progress', got: %v", conflictErr)
+	}
+	if elapsed >= 500*time.Millisecond {
+		unlock()
+		t.Fatalf("expected non-blocking immediate TryLock rejection, took %v", elapsed)
+	}
+	if _, getErr := taskSvc.GetTaskByExternalID(ctx, wsID, projID, "CU-869abc1"); !errors.Is(getErr, errs.ErrNotFound) {
+		unlock()
+		t.Fatalf("expected no imported tasks during conflict rejection, got err=%v", getErr)
+	}
+
+	// Releasing the shared binding lock allows subsequent Code Mode sync to succeed.
+	unlock()
+
+	okOut, err := trkEng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script:           `return flowsk.integrations.sync({ project: "core" });`,
+	})
+	if err != nil {
+		t.Fatalf("integrations.sync after lock release failed: %v", err)
+	}
+	if !okOut.Committed || okOut.Mutations == 0 {
+		t.Fatalf("expected committed=true mutations>0 after lock release, got committed=%t mutations=%d", okOut.Committed, okOut.Mutations)
 	}
 }

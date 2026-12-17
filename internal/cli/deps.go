@@ -3061,6 +3061,9 @@ type DockerUpgradeInput struct {
 	// TakePreUpgradeSnapshot requests a pre-upgrade SQLite snapshot before upgrading.
 	TakePreUpgradeSnapshot bool `json:"take_pre_upgrade_snapshot,omitempty"`
 
+	// Force runs the upgrade even when PreviousTag already matches the resolved target tag.
+	Force bool `json:"force,omitempty"`
+
 	// LocalImage skips GHCR tag checks and `docker compose pull` when true.
 	LocalImage bool `json:"local_image,omitempty"`
 
@@ -3833,6 +3836,554 @@ type SyncDependency interface {
 	SyncClient() SyncClient
 }
 
+// IntegrationConnectionView renders redacted workspace external tracker
+// connection metadata across CLI formats without ever including raw API tokens.
+type IntegrationConnectionView struct {
+	// ID identifies the connection UUID.
+	ID string `json:"id"`
+
+	// WorkspaceID identifies the owning workspace UUID.
+	WorkspaceID string `json:"workspace_id"`
+
+	// Provider identifies the canonical external tracker slug (for example, "clickup").
+	Provider string `json:"provider"`
+
+	// DisplayName holds the optional human-friendly label shown in Settings.
+	DisplayName string `json:"display_name,omitempty"`
+
+	// HasAPIToken reports whether a Personal API Token is saved without disclosing it.
+	HasAPIToken bool `json:"has_api_token"`
+
+	// APITokenHint renders the heavily masked token hint (for example, "pk_...EF99").
+	APITokenHint string `json:"api_token_hint,omitempty"`
+
+	// APIBaseURL holds the optional custom endpoint URL override.
+	APIBaseURL string `json:"api_base_url,omitempty"`
+
+	// DefaultTeamID caches the default upstream team/workspace identifier.
+	DefaultTeamID string `json:"default_team_id,omitempty"`
+
+	// DefaultTeamName caches the display name of the default upstream team/workspace.
+	DefaultTeamName string `json:"default_team_name,omitempty"`
+
+	// Enabled reports whether synchronization and background polling are active.
+	Enabled bool `json:"enabled"`
+
+	// PollIntervalSeconds configures background poll cadence (0 = manual; >= 60 = active).
+	PollIntervalSeconds int32 `json:"poll_interval_seconds"`
+
+	// LastTestedAt holds the UTC timestamp of the last upstream credential test.
+	LastTestedAt *time.Time `json:"last_tested_at,omitempty"`
+
+	// LastError holds the redacted failure summary from the latest failed credential check.
+	LastError string `json:"last_error,omitempty"`
+
+	// CreatedAt holds the UTC creation timestamp.
+	CreatedAt time.Time `json:"created_at"`
+
+	// UpdatedAt holds the UTC last-modification timestamp.
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// IntegrationUserView describes an authenticated external tracker account.
+type IntegrationUserView struct {
+	// ID holds the provider-native user identifier.
+	ID string `json:"id"`
+
+	// Username holds the upstream account username or display handle.
+	Username string `json:"username"`
+
+	// Email holds the optional account email address reported upstream.
+	Email string `json:"email,omitempty"`
+
+	// Color holds an optional hex avatar accent color.
+	Color string `json:"color,omitempty"`
+}
+
+// IntegrationStatusOptionView describes an upstream list status option.
+type IntegrationStatusOptionView struct {
+	// Name holds the upstream workflow status name.
+	Name string `json:"name"`
+
+	// Type classifies the status semantic type ("open", "custom", "closed", "done").
+	Type string `json:"type"`
+
+	// Color holds an optional hex badge color.
+	Color string `json:"color,omitempty"`
+
+	// OrderIndex reflects upstream status ordering.
+	OrderIndex int32 `json:"order_index"`
+}
+
+// IntegrationListView describes a selectable external tracker list and its statuses.
+type IntegrationListView struct {
+	// ID holds the upstream list identifier.
+	ID string `json:"id"`
+
+	// Name holds the human-readable list display name.
+	Name string `json:"name"`
+
+	// Statuses lists upstream workflow statuses configured on this list.
+	Statuses []IntegrationStatusOptionView `json:"statuses,omitempty"`
+}
+
+// IntegrationFolderView describes a ClickUp folder grouping upstream lists.
+type IntegrationFolderView struct {
+	// ID holds the upstream folder identifier.
+	ID string `json:"id"`
+
+	// Name holds the human-readable folder display name.
+	Name string `json:"name"`
+
+	// Lists holds the lists contained inside this folder.
+	Lists []IntegrationListView `json:"lists,omitempty"`
+}
+
+// IntegrationSpaceView describes a ClickUp space containing folders and folderless lists.
+type IntegrationSpaceView struct {
+	// ID holds the upstream space identifier.
+	ID string `json:"id"`
+
+	// Name holds the human-readable space display name.
+	Name string `json:"name"`
+
+	// Folders holds the folders inside this space.
+	Folders []IntegrationFolderView `json:"folders,omitempty"`
+
+	// FolderlessLists holds top-level lists outside folders.
+	FolderlessLists []IntegrationListView `json:"folderless_lists,omitempty"`
+}
+
+// IntegrationTeamView describes an upstream ClickUp workspace/team container.
+type IntegrationTeamView struct {
+	// ID holds the upstream team/workspace identifier.
+	ID string `json:"id"`
+
+	// Name holds the human-readable team/workspace name.
+	Name string `json:"name"`
+
+	// Color holds an optional hex accent color.
+	Color string `json:"color,omitempty"`
+
+	// Spaces holds spaces discovered inside this team.
+	Spaces []IntegrationSpaceView `json:"spaces,omitempty"`
+}
+
+// IntegrationHierarchyView bundles the authenticated upstream user and discovered tree.
+type IntegrationHierarchyView struct {
+	// Provider identifies the canonical external tracker provider slug.
+	Provider string `json:"provider"`
+
+	// User identifies the authenticated external account.
+	User IntegrationUserView `json:"user"`
+
+	// Teams lists discovered teams/workspaces and nested containers.
+	Teams []IntegrationTeamView `json:"teams,omitempty"`
+}
+
+// IntegrationStatusMappingView renders bidirectional status translation maps.
+type IntegrationStatusMappingView struct {
+	// PullMap maps upstream status names to Flowsk canonical statuses.
+	PullMap map[string]string `json:"pull_map,omitempty"`
+
+	// PushMap maps Flowsk canonical statuses to upstream status names.
+	PushMap map[string]string `json:"push_map,omitempty"`
+}
+
+// IntegrationSyncItemView renders one item outcome from a sync run.
+type IntegrationSyncItemView struct {
+	// TaskKey holds the Flowsk task key when known.
+	TaskKey string `json:"task_key,omitempty"`
+
+	// ExternalID holds the canonical external ticket ID.
+	ExternalID string `json:"external_id,omitempty"`
+
+	// ExternalURL holds the validated HTTP/HTTPS deep link upstream.
+	ExternalURL string `json:"external_url,omitempty"`
+
+	// Title holds the affected task headline.
+	Title string `json:"title,omitempty"`
+
+	// Action holds the synchronization action ("created", "updated", "pushed", "drifted", "skipped", "error").
+	Action string `json:"action"`
+
+	// Reason clarifies skips, drift alerts, or errors.
+	Reason string `json:"reason,omitempty"`
+}
+
+// IntegrationSyncSummaryView renders aggregate and item-level counters from a sync run.
+type IntegrationSyncSummaryView struct {
+	// BindingID optionally identifies the synchronized project binding UUID.
+	BindingID string `json:"binding_id,omitempty"`
+
+	// ProjectID optionally identifies the target Flowsk project UUID.
+	ProjectID string `json:"project_id,omitempty"`
+
+	// Provider identifies the external tracker backend.
+	Provider string `json:"provider,omitempty"`
+
+	// DryRun reports whether the sync ran without committing writes.
+	DryRun bool `json:"dry_run,omitempty"`
+
+	// Fetched counts upstream tasks retrieved during the run.
+	Fetched int32 `json:"fetched"`
+
+	// Created counts new Flowsk tasks imported from upstream.
+	Created int32 `json:"created"`
+
+	// Updated counts existing Flowsk tasks updated from upstream.
+	Updated int32 `json:"updated"`
+
+	// Pushed counts Flowsk workflow status transitions pushed upstream.
+	Pushed int32 `json:"pushed"`
+
+	// Drifted counts existing Flowsk tasks flagged with upstream drift.
+	Drifted int32 `json:"drifted"`
+
+	// Skipped counts tasks skipped safely (active ClaimLease or blocker precondition).
+	Skipped int32 `json:"skipped"`
+
+	// Errors counts per-task errors encountered without aborting unaffected items.
+	Errors int32 `json:"errors"`
+
+	// StartedAt records the UTC start timestamp.
+	StartedAt time.Time `json:"started_at"`
+
+	// CompletedAt records the UTC completion timestamp.
+	CompletedAt time.Time `json:"completed_at"`
+
+	// Items lists bounded item outcomes from the sync pass.
+	Items []IntegrationSyncItemView `json:"items,omitempty"`
+}
+
+// IntegrationBindingView renders a Flowsk project to external list binding.
+type IntegrationBindingView struct {
+	// ID identifies the binding UUID.
+	ID string `json:"id"`
+
+	// WorkspaceID identifies the owning workspace UUID.
+	WorkspaceID string `json:"workspace_id"`
+
+	// ProjectID identifies the bound Flowsk logical project UUID.
+	ProjectID string `json:"project_id"`
+
+	// ConnectionID references the parent workspace connection UUID.
+	ConnectionID string `json:"connection_id"`
+
+	// Provider identifies the external tracker backend.
+	Provider string `json:"provider"`
+
+	// ExternalTeamID stores the upstream team/workspace ID.
+	ExternalTeamID string `json:"external_team_id,omitempty"`
+
+	// ExternalSpaceID stores the upstream space ID.
+	ExternalSpaceID string `json:"external_space_id,omitempty"`
+
+	// ExternalSpaceName caches the upstream space name.
+	ExternalSpaceName string `json:"external_space_name,omitempty"`
+
+	// ExternalFolderID stores the optional upstream folder ID.
+	ExternalFolderID string `json:"external_folder_id,omitempty"`
+
+	// ExternalFolderName caches the optional upstream folder name.
+	ExternalFolderName string `json:"external_folder_name,omitempty"`
+
+	// ExternalListID stores the upstream list identifier.
+	ExternalListID string `json:"external_list_id"`
+
+	// ExternalListName caches the upstream list display name.
+	ExternalListName string `json:"external_list_name,omitempty"`
+
+	// SyncDirection renders "pull_only" or "two_way_status".
+	SyncDirection string `json:"sync_direction"`
+
+	// OnlyAssignedToMe restricts upstream pulls to tasks assigned to the token owner.
+	OnlyAssignedToMe bool `json:"only_assigned_to_me"`
+
+	// IncludeClosed includes closed upstream tasks during sync runs.
+	IncludeClosed bool `json:"include_closed"`
+
+	// StatusMapping carries explicit upstream<->Flowsk status translations.
+	StatusMapping IntegrationStatusMappingView `json:"status_mapping"`
+
+	// LastCursorMS stores the high-water Unix millisecond updated cursor.
+	LastCursorMS int64 `json:"last_cursor_ms"`
+
+	// LastSyncedAt holds the UTC completion timestamp of the most recent sync pass.
+	LastSyncedAt *time.Time `json:"last_synced_at,omitempty"`
+
+	// LastSyncStatus holds "idle", "ok", or "error".
+	LastSyncStatus string `json:"last_sync_status"`
+
+	// LastSyncSummary carries the most recent sync run summary when available.
+	LastSyncSummary *IntegrationSyncSummaryView `json:"last_sync_summary,omitempty"`
+
+	// LastSyncError holds the redacted error description on error.
+	LastSyncError string `json:"last_sync_error,omitempty"`
+
+	// Enabled reports whether synchronization is active on this binding.
+	Enabled bool `json:"enabled"`
+
+	// CreatedAt holds the UTC creation timestamp.
+	CreatedAt time.Time `json:"created_at"`
+
+	// UpdatedAt holds the UTC last-modification timestamp.
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// IntegrationUnbindView reports the outcome of `flowsk integration <provider> unbind`.
+type IntegrationUnbindView struct {
+	// WorkspaceID identifies the owning workspace UUID.
+	WorkspaceID string `json:"workspace_id"`
+
+	// Provider identifies the external tracker backend.
+	Provider string `json:"provider"`
+
+	// ProjectID identifies the unbound project UUID/reference when supplied.
+	ProjectID string `json:"project_id,omitempty"`
+
+	// BindingID identifies the removed binding UUID.
+	BindingID string `json:"binding_id"`
+
+	// ExternalListID identifies the detached external list ID when known.
+	ExternalListID string `json:"external_list_id,omitempty"`
+
+	// Removed confirms whether the binding was removed.
+	Removed bool `json:"removed"`
+}
+
+// IntegrationStatusView summarizes redacted connection health and active project bindings.
+type IntegrationStatusView struct {
+	// WorkspaceID identifies the queried workspace UUID or slug.
+	WorkspaceID string `json:"workspace_id"`
+
+	// Provider identifies the queried external tracker provider.
+	Provider string `json:"provider"`
+
+	// Connection carries the redacted workspace connection summary (nil when not configured).
+	Connection *IntegrationConnectionView `json:"connection,omitempty"`
+
+	// Bindings lists active project-to-list bindings for the requested scope.
+	Bindings []IntegrationBindingView `json:"bindings"`
+}
+
+// IntegrationTestView summarizes upstream credential verification without exposing secrets.
+type IntegrationTestView struct {
+	// Provider identifies the tested external tracker backend.
+	Provider string `json:"provider"`
+
+	// OK indicates whether upstream credential validation succeeded.
+	OK bool `json:"ok"`
+
+	// User identifies the authenticated external user account.
+	User IntegrationUserView `json:"user"`
+
+	// Teams lists accessible upstream teams/workspaces.
+	Teams []IntegrationTeamView `json:"teams,omitempty"`
+
+	// Connection carries the refreshed redacted connection record when saved.
+	Connection *IntegrationConnectionView `json:"connection,omitempty"`
+}
+
+// IntegrationTriggerSyncView reports aggregate and per-binding sync execution outcomes.
+type IntegrationTriggerSyncView struct {
+	// Provider identifies the synchronized external tracker backend.
+	Provider string `json:"provider"`
+
+	// Summary holds aggregate counters and sample item outcomes.
+	Summary IntegrationSyncSummaryView `json:"summary"`
+
+	// Bindings holds per-binding synchronization summaries.
+	Bindings []IntegrationSyncSummaryView `json:"bindings,omitempty"`
+}
+
+// IntegrationConfigureInput carries validated CLI parameters for `flowsk integration <provider> configure`.
+type IntegrationConfigureInput struct {
+	// Workspace selects the target workspace slug or UUID.
+	Workspace string
+
+	// Provider selects the canonical tracker provider (for example, "clickup").
+	Provider string
+
+	// Actor selects the caller handle recorded on configuration audit logs.
+	Actor string
+
+	// DisplayName optionally updates the connection label when non-nil.
+	DisplayName *string
+
+	// APIToken supplies a write-only Personal API Token when non-empty.
+	APIToken string
+
+	// ClearAPIToken removes any persisted token when true.
+	ClearAPIToken bool
+
+	// APIBaseURL optionally updates the custom API endpoint base URL when non-nil.
+	APIBaseURL *string
+
+	// DefaultTeamID optionally updates the cached default upstream team ID when non-nil.
+	DefaultTeamID *string
+
+	// DefaultTeamName optionally updates the cached default upstream team name when non-nil.
+	DefaultTeamName *string
+
+	// Enabled optionally updates the enabled flag when non-nil (new connections default to true).
+	Enabled *bool
+
+	// PollIntervalSeconds optionally updates automatic background poll cadence when non-nil.
+	PollIntervalSeconds *int32
+}
+
+// IntegrationTestInput carries parameters for `flowsk integration <provider> test`.
+type IntegrationTestInput struct {
+	// Workspace selects the target workspace slug or UUID.
+	Workspace string
+
+	// Provider selects the canonical tracker provider.
+	Provider string
+
+	// Actor selects the caller handle.
+	Actor string
+}
+
+// IntegrationDiscoverInput carries parameters for `flowsk integration <provider> discover`.
+type IntegrationDiscoverInput struct {
+	// Workspace selects the target workspace slug or UUID.
+	Workspace string
+
+	// Provider selects the canonical tracker provider.
+	Provider string
+
+	// TeamID optionally restricts discovery to a single upstream team ID.
+	TeamID string
+
+	// Actor selects the caller handle.
+	Actor string
+}
+
+// IntegrationBindInput carries parameters for `flowsk integration <provider> bind`.
+type IntegrationBindInput struct {
+	// Workspace selects the target workspace slug or UUID.
+	Workspace string
+
+	// Project selects the Flowsk logical project key, slug, or UUID.
+	Project string
+
+	// Provider selects the canonical tracker provider.
+	Provider string
+
+	// Actor selects the caller handle.
+	Actor string
+
+	// ExternalTeamID identifies the upstream team/workspace.
+	ExternalTeamID string
+
+	// ExternalSpaceID identifies the upstream space.
+	ExternalSpaceID string
+
+	// ExternalSpaceName caches the upstream space display name.
+	ExternalSpaceName string
+
+	// ExternalFolderID optionally identifies the upstream folder.
+	ExternalFolderID string
+
+	// ExternalFolderName caches the upstream folder display name.
+	ExternalFolderName string
+
+	// ExternalListID identifies the required upstream list.
+	ExternalListID string
+
+	// ExternalListName caches the upstream list display name.
+	ExternalListName string
+
+	// SyncDirection specifies "pull_only" or "two_way_status".
+	SyncDirection string
+
+	// OnlyAssignedToMe restricts upstream pulls to tasks assigned to the authenticated user.
+	OnlyAssignedToMe bool
+
+	// IncludeClosed includes closed upstream tasks in sync queries.
+	IncludeClosed bool
+
+	// StatusMapping carries explicit upstream<->Flowsk status translations.
+	StatusMapping IntegrationStatusMappingView
+
+	// Enabled toggles synchronization on the binding.
+	Enabled bool
+}
+
+// IntegrationUnbindInput carries parameters for `flowsk integration <provider> unbind`.
+type IntegrationUnbindInput struct {
+	// Workspace selects the target workspace slug or UUID.
+	Workspace string
+
+	// Project selects the Flowsk logical project key, slug, or UUID when unbinding by list ID.
+	Project string
+
+	// Provider selects the canonical tracker provider.
+	Provider string
+
+	// ExternalListID selects the bound upstream list ID within Project.
+	ExternalListID string
+
+	// BindingID directly targets a project binding UUID.
+	BindingID string
+
+	// Actor selects the caller handle.
+	Actor string
+}
+
+// IntegrationSyncInput carries parameters for `flowsk integration <provider> sync`.
+type IntegrationSyncInput struct {
+	// Workspace selects the target workspace slug or UUID.
+	Workspace string
+
+	// Project optionally scopes synchronization to one Flowsk project.
+	Project string
+
+	// Provider selects the canonical tracker provider.
+	Provider string
+
+	// BindingID optionally targets a single binding UUID.
+	BindingID string
+
+	// DryRun simulates synchronization without committing DB writes or upstream pushes.
+	DryRun bool
+
+	// Actor selects the caller handle.
+	Actor string
+}
+
+// IntegrationClient defines the local/remote client port for managing external
+// issue tracker connections, upstream hierarchy discovery, project list
+// bindings, status inspection, and manual or dry-run synchronization.
+type IntegrationClient interface {
+	// Configure creates or updates a workspace external tracker connection with write-only credentials.
+	Configure(ctx context.Context, in IntegrationConfigureInput) (IntegrationConnectionView, error)
+
+	// Test verifies stored credentials upstream without disclosing secret token material.
+	Test(ctx context.Context, in IntegrationTestInput) (IntegrationTestView, error)
+
+	// Discover inspects accessible upstream teams, spaces, folders, lists, and statuses.
+	Discover(ctx context.Context, in IntegrationDiscoverInput) (IntegrationHierarchyView, error)
+
+	// Bind attaches a Flowsk logical project to an external list with sync rules and mappings.
+	Bind(ctx context.Context, in IntegrationBindInput) (IntegrationBindingView, error)
+
+	// Unbind removes a Flowsk project-to-external-list binding by UUID or (project, list).
+	Unbind(ctx context.Context, in IntegrationUnbindInput) (IntegrationUnbindView, error)
+
+	// Status inspects redacted connection health and active project bindings.
+	Status(ctx context.Context, workspaceRef, projectRef, provider string) (IntegrationStatusView, error)
+
+	// Sync triggers immediate live or dry-run synchronization across matching enabled bindings.
+	Sync(ctx context.Context, in IntegrationSyncInput) (IntegrationTriggerSyncView, error)
+}
+
+// IntegrationDependency optionally provides external tracker operations to `flowsk integration`.
+type IntegrationDependency interface {
+	IntegrationClient() IntegrationClient
+}
+
 // FormatterDependency provides the token-aware output encoder shared across
 // client commands.
 type FormatterDependency interface {
@@ -3908,6 +4459,9 @@ func (defaultDependencies) DockerManager() DockerManager { return nil }
 
 // SyncClient returns nil until concrete peer sync and instance identity wiring is active.
 func (defaultDependencies) SyncClient() SyncClient { return nil }
+
+// IntegrationClient returns nil until concrete external tracker wiring is active.
+func (defaultDependencies) IntegrationClient() IntegrationClient { return nil }
 
 // OutputFormatter returns nil so commands fall back to the built-in CLI renderer
 // when no external OutputFormatter adapter is injected.

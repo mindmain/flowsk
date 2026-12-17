@@ -7,17 +7,27 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	flowsk_language_pb "github.com/mindmain/flowsk/gen/go/flowsk/language/v1"
 	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
+	flowsk_tracker_pb "github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1"
+	"github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1/flowsk_tracker_pbconnect"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
+	"github.com/mindmain/flowsk/internal/adapter/clickup"
 	"github.com/mindmain/flowsk/internal/adapter/db/sqlite"
+	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
+	"github.com/mindmain/flowsk/internal/domain/tx"
+	"github.com/mindmain/flowsk/internal/domain/workspace"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/audithandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/languagehandler"
@@ -25,6 +35,7 @@ import (
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/projecthandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/questionhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/taskhandler"
+	"github.com/mindmain/flowsk/internal/transport/connectrpc/trackerhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/workspacehandler"
 	"google.golang.org/protobuf/proto"
 )
@@ -93,6 +104,11 @@ func TestMapDomainError(t *testing.T) {
 			wantCode: connect.CodeFailedPrecondition,
 		},
 		{
+			name:     "unavailable",
+			err:      errs.New(errs.ErrUnavailable, "clickup.Client.VerifyCredentials", "ClickUp API rate limit exceeded"),
+			wantCode: connect.CodeUnavailable,
+		},
+		{
 			name:     "context_canceled",
 			err:      context.Canceled,
 			wantCode: connect.CodeCanceled,
@@ -148,6 +164,7 @@ func TestMuxInterceptorsAndHandlers(t *testing.T) {
 	qHandler := questionhandler.New(adapter, nil)
 	langHandler := languagehandler.New(adapter, nil)
 	audHandler := audithandler.New(adapter, nil)
+	trkHandler := trackerhandler.New(nil)
 
 	if wsHandler.Service() == nil || projHandler.Service() == nil || objHandler.Service() == nil ||
 		tskHandler.Service() == nil || qHandler.Service() == nil ||
@@ -164,9 +181,15 @@ func TestMuxInterceptorsAndHandlers(t *testing.T) {
 		Question:  qHandler,
 		Language:  langHandler,
 		Audit:     audHandler,
+		Tracker:   trkHandler,
 	}
 	if err := handlers.Validate(); err != nil {
 		t.Fatalf("handlers.Validate(): %v", err)
+	}
+	withoutTracker := handlers
+	withoutTracker.Tracker = nil
+	if err := withoutTracker.Validate(); err != nil {
+		t.Fatalf("handlers.Validate() with optional Tracker==nil failed: %v", err)
 	}
 	missingQuestion := handlers
 	missingQuestion.Question = nil
@@ -232,6 +255,16 @@ func TestMuxInterceptorsAndHandlers(t *testing.T) {
 	_, err = client.GetWorkspace(context.Background(), validReq)
 	if gotCode := connect.CodeOf(err); gotCode == connect.CodeUnauthenticated || gotCode == connect.CodeInvalidArgument {
 		t.Fatalf("valid authenticated GetWorkspace unexpectedly rejected by interceptor with code = %v (err=%v)", gotCode, err)
+	}
+
+	// 5. TrackerService route is mounted on NewMux and protected by auth interceptor.
+	trkClient := flowsk_tracker_pbconnect.NewTrackerServiceClient(httpClient, baseURL)
+	_, err = trkClient.GetConnection(context.Background(), connect.NewRequest(&flowsk_tracker_pb.GetConnectionRequest{
+		WorkspaceId: uuid.NewString(),
+		Provider:    flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_CLICKUP,
+	}))
+	if connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("unauthenticated TrackerService.GetConnection code = %v, want %v (err=%v)", connect.CodeOf(err), connect.CodeUnauthenticated, err)
 	}
 }
 
@@ -450,5 +483,78 @@ func TestNewProtoValidator_WithValidationInterceptor(t *testing.T) {
 	}
 	if resp.Msg.GetQuestion().GetPriorityRank() != 1 {
 		t.Fatalf("priority_rank = %d, want 1", resp.Msg.GetQuestion().GetPriorityRank())
+	}
+}
+
+type trackerAwareLanguageDeps struct {
+	*sqlite.Adapter
+	reg *tracker.Registry
+}
+
+func (d trackerAwareLanguageDeps) TrackerRegistry() *tracker.Registry {
+	return d.reg
+}
+
+func TestLanguageHandler_FallbackEngineWiresOptionalTrackerDependencies(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	adapter, err := sqlite.NewAdapter(sqlite.Config{
+		FilePath:    filepath.Join(t.TempDir(), "lang-tracker.db"),
+		EnableWAL:   true,
+		ForeignKeys: true,
+		BusyTimeout: 5 * time.Second,
+		Synchronous: sqlite.SynchronousNormal,
+	})
+	if err != nil {
+		t.Fatalf("NewAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+	if _, err := adapter.Migrations().Up(ctx); err != nil {
+		t.Fatalf("Migrations().Up: %v", err)
+	}
+
+	wsID := uuid.New()
+	actorID := uuid.New()
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		wRepo := adapter.WorkspaceRepository().WithScope(scope)
+		if err := wRepo.Create(txCtx, workspace.Workspace{ID: wsID, Slug: "lang-trk", Name: "Lang Tracker"}); err != nil {
+			return err
+		}
+		return wRepo.UpsertMember(txCtx, workspace.WorkspaceMember{
+			WorkspaceID: wsID,
+			ActorID:     actorID,
+			Kind:        authctx.ActorKindAgent,
+			Handle:      "lang-agent",
+			DisplayName: "Lang Agent",
+			Role:        workspace.MemberRoleContributor,
+		})
+	}); err != nil {
+		t.Fatalf("seed workspace: %v", err)
+	}
+
+	h := languagehandler.New(trackerAwareLanguageDeps{
+		Adapter: adapter,
+		reg:     tracker.NewRegistry(clickup.NewClient(clickup.Config{})),
+	}, nil)
+
+	authCtx := authctx.WithIdentity(ctx, authctx.Identity{
+		WorkspaceID: wsID,
+		ActorID:     actorID,
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "lang-agent",
+	})
+	resp, err := h.ExecuteScript(authCtx, connect.NewRequest(&flowsk_language_pb.ExecuteScriptRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		Script:      "return flowsk.integrations.status();",
+		Mode:        flowsk_language_pb.ExecutionMode_EXECUTION_MODE_DRY_RUN,
+	}))
+	if err != nil {
+		t.Fatalf("ExecuteScript(flowsk.integrations.status()) failed: %v", err)
+	}
+	if !strings.Contains(resp.Msg.GetCompactOutput(), `"provider":"clickup"`) ||
+		!strings.Contains(resp.Msg.GetCompactOutput(), `"bindings":[]`) {
+		t.Fatalf("expected integrations.status() output to include provider and bindings, got %q", resp.Msg.GetCompactOutput())
 	}
 }

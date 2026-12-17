@@ -19,6 +19,7 @@ import (
 	flowsk_project_pb "github.com/mindmain/flowsk/gen/go/flowsk/project/v1"
 	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
 	flowsk_task_pb "github.com/mindmain/flowsk/gen/go/flowsk/task/v1"
+	flowsk_tracker_pb "github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/internal/adapter/client"
 	"github.com/mindmain/flowsk/internal/cli"
@@ -2901,6 +2902,579 @@ func mapCLIAuditActionToProto(raw string) flowsk_audit_pb.AuditAction {
 	default:
 		return flowsk_audit_pb.AuditAction_AUDIT_ACTION_UNSPECIFIED
 	}
+}
+
+// =============================================================================
+// IntegrationClient Remote Implementation
+// =============================================================================
+
+func (c *dualModeClient) remoteIntegrationConfigure(ctx context.Context, opts cli.GlobalOptions, in cli.IntegrationConfigureInput) (cli.IntegrationConnectionView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.IntegrationConnectionView{}, err
+	}
+	pbProv, err := mapCLITrackerProviderToProto(in.Provider)
+	if err != nil {
+		return cli.IntegrationConnectionView{}, err
+	}
+
+	req := &flowsk_tracker_pb.UpsertConnectionRequest{
+		WorkspaceId:   sess.workspaceID.String(),
+		Provider:      pbProv,
+		ApiToken:      in.APIToken,
+		ClearApiToken: in.ClearAPIToken,
+		Enabled:       true,
+	}
+	existing, getErr := sess.prov.TrackerClient().GetConnection(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.GetConnectionRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		Provider:    pbProv,
+	}))
+	if getErr == nil && existing.Msg.GetConnection() != nil {
+		cur := existing.Msg.GetConnection()
+		req.DisplayName = cur.GetDisplayName()
+		req.ApiBaseUrl = cur.GetApiBaseUrl()
+		req.DefaultTeamId = cur.GetDefaultTeamId()
+		req.DefaultTeamName = cur.GetDefaultTeamName()
+		req.Enabled = cur.GetEnabled()
+		req.PollIntervalSeconds = cur.GetPollIntervalSeconds()
+	} else if getErr != nil && connect.CodeOf(getErr) != connect.CodeNotFound {
+		return cli.IntegrationConnectionView{}, getErr
+	}
+
+	if in.DisplayName != nil {
+		req.DisplayName = *in.DisplayName
+	}
+	if in.APIBaseURL != nil {
+		req.ApiBaseUrl = *in.APIBaseURL
+	}
+	if in.DefaultTeamID != nil {
+		req.DefaultTeamId = *in.DefaultTeamID
+	}
+	if in.DefaultTeamName != nil {
+		req.DefaultTeamName = *in.DefaultTeamName
+	}
+	if in.Enabled != nil {
+		req.Enabled = *in.Enabled
+	}
+	if in.PollIntervalSeconds != nil {
+		req.PollIntervalSeconds = *in.PollIntervalSeconds
+	}
+
+	resp, err := sess.prov.TrackerClient().UpsertConnection(sess.ctx, connect.NewRequest(req))
+	if err != nil {
+		return cli.IntegrationConnectionView{}, err
+	}
+	return protoTrackerConnToCLI(resp.Msg.GetConnection()), nil
+}
+
+func (c *dualModeClient) remoteIntegrationTest(ctx context.Context, opts cli.GlobalOptions, in cli.IntegrationTestInput) (cli.IntegrationTestView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.IntegrationTestView{}, err
+	}
+	pbProv, err := mapCLITrackerProviderToProto(in.Provider)
+	if err != nil {
+		return cli.IntegrationTestView{}, err
+	}
+	resp, err := sess.prov.TrackerClient().TestConnection(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.TestConnectionRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		Provider:    pbProv,
+	}))
+	if err != nil {
+		return cli.IntegrationTestView{}, err
+	}
+	out := cli.IntegrationTestView{
+		Provider: strings.ToLower(strings.TrimSpace(in.Provider)),
+		OK:       resp.Msg.GetOk(),
+		User:     protoTrackerUserToCLI(resp.Msg.GetUser()),
+		Teams:    protoTrackerTeamsToCLI(resp.Msg.GetTeams()),
+	}
+	if resp.Msg.GetConnection() != nil {
+		v := protoTrackerConnToCLI(resp.Msg.GetConnection())
+		out.Connection = &v
+	}
+	return out, nil
+}
+
+func (c *dualModeClient) remoteIntegrationDiscover(ctx context.Context, opts cli.GlobalOptions, in cli.IntegrationDiscoverInput) (cli.IntegrationHierarchyView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.IntegrationHierarchyView{}, err
+	}
+	pbProv, err := mapCLITrackerProviderToProto(in.Provider)
+	if err != nil {
+		return cli.IntegrationHierarchyView{}, err
+	}
+	resp, err := sess.prov.TrackerClient().DiscoverHierarchy(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.DiscoverHierarchyRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		Provider:    pbProv,
+		TeamId:      in.TeamID,
+	}))
+	if err != nil {
+		return cli.IntegrationHierarchyView{}, err
+	}
+	h := resp.Msg.GetHierarchy()
+	return cli.IntegrationHierarchyView{
+		Provider: strings.ToLower(strings.TrimSpace(in.Provider)),
+		User:     protoTrackerUserToCLI(h.GetUser()),
+		Teams:    protoTrackerTeamsToCLI(h.GetTeams()),
+	}, nil
+}
+
+func (c *dualModeClient) remoteIntegrationBind(ctx context.Context, opts cli.GlobalOptions, in cli.IntegrationBindInput) (cli.IntegrationBindingView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	p, err := sess.resolveRemoteProject(firstNonEmpty(in.Project, opts.Project))
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	pbProv, err := mapCLITrackerProviderToProto(in.Provider)
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	pbDir, err := mapCLITrackerDirectionToProto(in.SyncDirection)
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	resp, err := sess.prov.TrackerClient().UpsertProjectBinding(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.UpsertProjectBindingRequest{
+		WorkspaceId:        sess.workspaceID.String(),
+		ProjectId:          p.GetId(),
+		Provider:           pbProv,
+		ExternalTeamId:     in.ExternalTeamID,
+		ExternalSpaceId:    in.ExternalSpaceID,
+		ExternalSpaceName:  in.ExternalSpaceName,
+		ExternalFolderId:   in.ExternalFolderID,
+		ExternalFolderName: in.ExternalFolderName,
+		ExternalListId:     in.ExternalListID,
+		ExternalListName:   in.ExternalListName,
+		SyncDirection:      pbDir,
+		OnlyAssignedToMe:   in.OnlyAssignedToMe,
+		IncludeClosed:      in.IncludeClosed,
+		StatusMapping: &flowsk_tracker_pb.TrackerStatusMapping{
+			PullMap: in.StatusMapping.PullMap,
+			PushMap: in.StatusMapping.PushMap,
+		},
+		Enabled: in.Enabled,
+	}))
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	return protoTrackerBindingToCLI(resp.Msg.GetBinding()), nil
+}
+
+func (c *dualModeClient) remoteIntegrationUnbind(ctx context.Context, opts cli.GlobalOptions, in cli.IntegrationUnbindInput) (cli.IntegrationUnbindView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.IntegrationUnbindView{}, err
+	}
+	pbProv, err := mapCLITrackerProviderToProto(in.Provider)
+	if err != nil {
+		return cli.IntegrationUnbindView{}, err
+	}
+	targetID := strings.TrimSpace(in.BindingID)
+	projOut := ""
+	listOut := strings.TrimSpace(in.ExternalListID)
+
+	if targetID == "" {
+		p, pErr := sess.resolveRemoteProject(firstNonEmpty(in.Project, opts.Project))
+		if pErr != nil {
+			return cli.IntegrationUnbindView{}, pErr
+		}
+		projOut = p.GetId()
+		pid := p.GetId()
+		listResp, lErr := sess.prov.TrackerClient().ListProjectBindings(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.ListProjectBindingsRequest{
+			WorkspaceId: sess.workspaceID.String(),
+			ProjectId:   &pid,
+		}))
+		if lErr != nil {
+			return cli.IntegrationUnbindView{}, lErr
+		}
+		for _, b := range listResp.Msg.GetBindings() {
+			if b.GetProvider() == pbProv && b.GetExternalListId() == listOut {
+				targetID = b.GetId()
+				break
+			}
+		}
+		if targetID == "" {
+			return cli.IntegrationUnbindView{}, errs.New(errs.ErrNotFound, "app.remoteIntegrationUnbind", fmt.Sprintf("no %s binding found for project %q list %q", in.Provider, firstNonEmpty(p.GetKeyPrefix(), pid), listOut))
+		}
+	}
+
+	resp, err := sess.prov.TrackerClient().DeleteProjectBinding(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.DeleteProjectBindingRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		BindingId:   targetID,
+	}))
+	if err != nil {
+		return cli.IntegrationUnbindView{}, err
+	}
+	return cli.IntegrationUnbindView{
+		WorkspaceID:    sess.workspaceID.String(),
+		Provider:       strings.ToLower(strings.TrimSpace(in.Provider)),
+		ProjectID:      projOut,
+		BindingID:      targetID,
+		ExternalListID: listOut,
+		Removed:        resp.Msg.GetDeleted(),
+	}, nil
+}
+
+func (c *dualModeClient) remoteIntegrationStatus(ctx context.Context, opts cli.GlobalOptions, workspaceRef, projectRef, provider string) (cli.IntegrationStatusView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, workspaceRef, opts.Actor)
+	if err != nil {
+		return cli.IntegrationStatusView{}, err
+	}
+	pbProv, err := mapCLITrackerProviderToProto(provider)
+	if err != nil {
+		return cli.IntegrationStatusView{}, err
+	}
+
+	var projIDPtr *string
+	if pRef := strings.TrimSpace(projectRef); pRef != "" {
+		p, pErr := sess.resolveRemoteProject(pRef)
+		if pErr != nil {
+			return cli.IntegrationStatusView{}, pErr
+		}
+		pid := p.GetId()
+		projIDPtr = &pid
+	}
+
+	out := cli.IntegrationStatusView{
+		WorkspaceID: sess.workspaceID.String(),
+		Provider:    strings.ToLower(strings.TrimSpace(provider)),
+		Bindings:    []cli.IntegrationBindingView{},
+	}
+	connResp, cErr := sess.prov.TrackerClient().GetConnection(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.GetConnectionRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		Provider:    pbProv,
+	}))
+	if cErr == nil && connResp.Msg.GetConnection() != nil {
+		v := protoTrackerConnToCLI(connResp.Msg.GetConnection())
+		out.Connection = &v
+	} else if cErr != nil && connect.CodeOf(cErr) != connect.CodeNotFound {
+		return cli.IntegrationStatusView{}, cErr
+	}
+
+	bindResp, bErr := sess.prov.TrackerClient().ListProjectBindings(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.ListProjectBindingsRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ProjectId:   projIDPtr,
+	}))
+	if bErr != nil {
+		return cli.IntegrationStatusView{}, bErr
+	}
+	for _, b := range bindResp.Msg.GetBindings() {
+		if b.GetProvider() == pbProv {
+			out.Bindings = append(out.Bindings, protoTrackerBindingToCLI(b))
+		}
+	}
+	return out, nil
+}
+
+func (c *dualModeClient) remoteIntegrationSync(ctx context.Context, opts cli.GlobalOptions, in cli.IntegrationSyncInput) (cli.IntegrationTriggerSyncView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.IntegrationTriggerSyncView{}, err
+	}
+	pbProv, err := mapCLITrackerProviderToProto(in.Provider)
+	if err != nil {
+		return cli.IntegrationTriggerSyncView{}, err
+	}
+
+	req := &flowsk_tracker_pb.TriggerSyncRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		Provider:    pbProv,
+		DryRun:      in.DryRun,
+	}
+	if pRef := strings.TrimSpace(in.Project); pRef != "" {
+		p, pErr := sess.resolveRemoteProject(pRef)
+		if pErr != nil {
+			return cli.IntegrationTriggerSyncView{}, pErr
+		}
+		pid := p.GetId()
+		req.ProjectId = &pid
+	}
+	if bidRaw := strings.TrimSpace(in.BindingID); bidRaw != "" {
+		req.BindingId = &bidRaw
+	}
+
+	resp, err := sess.prov.TrackerClient().TriggerSync(sess.ctx, connect.NewRequest(req))
+	if err != nil {
+		return cli.IntegrationTriggerSyncView{}, err
+	}
+	bindings := make([]cli.IntegrationSyncSummaryView, 0, len(resp.Msg.GetBindings()))
+	for _, b := range resp.Msg.GetBindings() {
+		bindings = append(bindings, protoTrackerSyncSummaryToCLI(b))
+	}
+	return cli.IntegrationTriggerSyncView{
+		Provider: strings.ToLower(strings.TrimSpace(in.Provider)),
+		Summary:  protoTrackerSyncSummaryToCLI(resp.Msg.GetSummary()),
+		Bindings: bindings,
+	}, nil
+}
+
+func mapCLITrackerProviderToProto(raw string) (flowsk_tracker_pb.TrackerProvider, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "clickup":
+		return flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_CLICKUP, nil
+	default:
+		return flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_UNSPECIFIED,
+			errs.Validation("app.TrackerProvider", fmt.Sprintf("unsupported tracker provider %q: must be clickup", raw))
+	}
+}
+
+func mapCLITrackerDirectionToProto(raw string) (flowsk_tracker_pb.TrackerSyncDirection, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "pull_only":
+		return flowsk_tracker_pb.TrackerSyncDirection_TRACKER_SYNC_DIRECTION_PULL_ONLY, nil
+	case "two_way_status":
+		return flowsk_tracker_pb.TrackerSyncDirection_TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS, nil
+	default:
+		return flowsk_tracker_pb.TrackerSyncDirection_TRACKER_SYNC_DIRECTION_UNSPECIFIED,
+			errs.Validation("app.SyncDirection", fmt.Sprintf("invalid sync direction %q: must be pull_only or two_way_status", raw))
+	}
+}
+
+func protoTrackerProviderToString(p flowsk_tracker_pb.TrackerProvider) string {
+	switch p {
+	case flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_CLICKUP:
+		return "clickup"
+	default:
+		return ""
+	}
+}
+
+func protoTrackerDirectionToString(d flowsk_tracker_pb.TrackerSyncDirection) string {
+	switch d {
+	case flowsk_tracker_pb.TrackerSyncDirection_TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS:
+		return "two_way_status"
+	case flowsk_tracker_pb.TrackerSyncDirection_TRACKER_SYNC_DIRECTION_PULL_ONLY:
+		return "pull_only"
+	default:
+		return ""
+	}
+}
+
+func protoTrackerSyncStatusToString(s flowsk_tracker_pb.TrackerSyncStatus) string {
+	switch s {
+	case flowsk_tracker_pb.TrackerSyncStatus_TRACKER_SYNC_STATUS_OK:
+		return "ok"
+	case flowsk_tracker_pb.TrackerSyncStatus_TRACKER_SYNC_STATUS_ERROR:
+		return "error"
+	case flowsk_tracker_pb.TrackerSyncStatus_TRACKER_SYNC_STATUS_IDLE:
+		return "idle"
+	default:
+		return ""
+	}
+}
+
+func protoTrackerConnToCLI(c *flowsk_tracker_pb.TrackerConnection) cli.IntegrationConnectionView {
+	if c == nil {
+		return cli.IntegrationConnectionView{}
+	}
+	return cli.IntegrationConnectionView{
+		ID:                  c.GetId(),
+		WorkspaceID:         c.GetWorkspaceId(),
+		Provider:            protoTrackerProviderToString(c.GetProvider()),
+		DisplayName:         c.GetDisplayName(),
+		HasAPIToken:         c.GetHasApiToken(),
+		APITokenHint:        c.GetApiTokenHint(),
+		APIBaseURL:          c.GetApiBaseUrl(),
+		DefaultTeamID:       c.GetDefaultTeamId(),
+		DefaultTeamName:     c.GetDefaultTeamName(),
+		Enabled:             c.GetEnabled(),
+		PollIntervalSeconds: c.GetPollIntervalSeconds(),
+		LastTestedAt:        protoTimePtr(c.GetLastTestedAt()),
+		LastError:           c.GetLastError(),
+		CreatedAt:           protoTimeValue(c.GetCreatedAt()),
+		UpdatedAt:           protoTimeValue(c.GetUpdatedAt()),
+	}
+}
+
+func protoTrackerUserToCLI(u *flowsk_tracker_pb.TrackerExternalUser) cli.IntegrationUserView {
+	if u == nil {
+		return cli.IntegrationUserView{}
+	}
+	return cli.IntegrationUserView{
+		ID:       u.GetId(),
+		Username: u.GetUsername(),
+		Email:    u.GetEmail(),
+		Color:    u.GetColor(),
+	}
+}
+
+func protoTrackerTeamsToCLI(teams []*flowsk_tracker_pb.TrackerExternalTeam) []cli.IntegrationTeamView {
+	out := make([]cli.IntegrationTeamView, 0, len(teams))
+	for _, tm := range teams {
+		if tm == nil {
+			continue
+		}
+		spaces := make([]cli.IntegrationSpaceView, 0, len(tm.GetSpaces()))
+		for _, sp := range tm.GetSpaces() {
+			if sp == nil {
+				continue
+			}
+			folders := make([]cli.IntegrationFolderView, 0, len(sp.GetFolders()))
+			for _, fl := range sp.GetFolders() {
+				if fl == nil {
+					continue
+				}
+				folders = append(folders, cli.IntegrationFolderView{
+					ID:    fl.GetId(),
+					Name:  fl.GetName(),
+					Lists: protoTrackerListsToCLI(fl.GetLists()),
+				})
+			}
+			spaces = append(spaces, cli.IntegrationSpaceView{
+				ID:              sp.GetId(),
+				Name:            sp.GetName(),
+				Folders:         folders,
+				FolderlessLists: protoTrackerListsToCLI(sp.GetFolderlessLists()),
+			})
+		}
+		out = append(out, cli.IntegrationTeamView{
+			ID:     tm.GetId(),
+			Name:   tm.GetName(),
+			Color:  tm.GetColor(),
+			Spaces: spaces,
+		})
+	}
+	return out
+}
+
+func protoTrackerListsToCLI(lists []*flowsk_tracker_pb.TrackerExternalList) []cli.IntegrationListView {
+	out := make([]cli.IntegrationListView, 0, len(lists))
+	for _, l := range lists {
+		if l == nil {
+			continue
+		}
+		statuses := make([]cli.IntegrationStatusOptionView, 0, len(l.GetStatuses()))
+		for _, st := range l.GetStatuses() {
+			if st == nil {
+				continue
+			}
+			statuses = append(statuses, cli.IntegrationStatusOptionView{
+				Name:       st.GetName(),
+				Type:       st.GetType(),
+				Color:      st.GetColor(),
+				OrderIndex: st.GetOrderIndex(),
+			})
+		}
+		out = append(out, cli.IntegrationListView{
+			ID:       l.GetId(),
+			Name:     l.GetName(),
+			Statuses: statuses,
+		})
+	}
+	return out
+}
+
+func protoTrackerBindingToCLI(b *flowsk_tracker_pb.TrackerProjectBinding) cli.IntegrationBindingView {
+	if b == nil {
+		return cli.IntegrationBindingView{}
+	}
+	var sumView *cli.IntegrationSyncSummaryView
+	if b.GetLastSyncSummary() != nil {
+		sv := protoTrackerSyncSummaryToCLI(b.GetLastSyncSummary())
+		sumView = &sv
+	}
+	var pullCopy, pushCopy map[string]string
+	if sm := b.GetStatusMapping(); sm != nil {
+		if len(sm.GetPullMap()) > 0 {
+			pullCopy = make(map[string]string, len(sm.GetPullMap()))
+			for k, v := range sm.GetPullMap() {
+				pullCopy[k] = v
+			}
+		}
+		if len(sm.GetPushMap()) > 0 {
+			pushCopy = make(map[string]string, len(sm.GetPushMap()))
+			for k, v := range sm.GetPushMap() {
+				pushCopy[k] = v
+			}
+		}
+	}
+	return cli.IntegrationBindingView{
+		ID:                 b.GetId(),
+		WorkspaceID:        b.GetWorkspaceId(),
+		ProjectID:          b.GetProjectId(),
+		ConnectionID:       b.GetConnectionId(),
+		Provider:           protoTrackerProviderToString(b.GetProvider()),
+		ExternalTeamID:     b.GetExternalTeamId(),
+		ExternalSpaceID:    b.GetExternalSpaceId(),
+		ExternalSpaceName:  b.GetExternalSpaceName(),
+		ExternalFolderID:   b.GetExternalFolderId(),
+		ExternalFolderName: b.GetExternalFolderName(),
+		ExternalListID:     b.GetExternalListId(),
+		ExternalListName:   b.GetExternalListName(),
+		SyncDirection:      protoTrackerDirectionToString(b.GetSyncDirection()),
+		OnlyAssignedToMe:   b.GetOnlyAssignedToMe(),
+		IncludeClosed:      b.GetIncludeClosed(),
+		StatusMapping: cli.IntegrationStatusMappingView{
+			PullMap: pullCopy,
+			PushMap: pushCopy,
+		},
+		LastCursorMS:    b.GetLastCursorMs(),
+		LastSyncedAt:    protoTimePtr(b.GetLastSyncedAt()),
+		LastSyncStatus:  protoTrackerSyncStatusToString(b.GetLastSyncStatus()),
+		LastSyncSummary: sumView,
+		LastSyncError:   b.GetLastSyncError(),
+		Enabled:         b.GetEnabled(),
+		CreatedAt:       protoTimeValue(b.GetCreatedAt()),
+		UpdatedAt:       protoTimeValue(b.GetUpdatedAt()),
+	}
+}
+
+func protoTrackerSyncSummaryToCLI(s *flowsk_tracker_pb.TrackerSyncRunSummary) cli.IntegrationSyncSummaryView {
+	if s == nil {
+		return cli.IntegrationSyncSummaryView{}
+	}
+	items := make([]cli.IntegrationSyncItemView, 0, len(s.GetItems()))
+	for _, it := range s.GetItems() {
+		if it == nil {
+			continue
+		}
+		items = append(items, cli.IntegrationSyncItemView{
+			TaskKey:     it.GetTaskKey(),
+			ExternalID:  it.GetExternalId(),
+			ExternalURL: it.GetExternalUrl(),
+			Title:       it.GetTitle(),
+			Action:      it.GetAction(),
+			Reason:      it.GetReason(),
+		})
+	}
+	return cli.IntegrationSyncSummaryView{
+		BindingID:   s.GetBindingId(),
+		ProjectID:   s.GetProjectId(),
+		Provider:    protoTrackerProviderToString(s.GetProvider()),
+		DryRun:      s.GetDryRun(),
+		Fetched:     s.GetFetched(),
+		Created:     s.GetCreated(),
+		Updated:     s.GetUpdated(),
+		Pushed:      s.GetPushed(),
+		Drifted:     s.GetDrifted(),
+		Skipped:     s.GetSkipped(),
+		Errors:      s.GetErrors(),
+		StartedAt:   protoTimeValue(s.GetStartedAt()),
+		CompletedAt: protoTimeValue(s.GetCompletedAt()),
+		Items:       items,
+	}
+}
+
+func protoTimePtr(ts *timestamppb.Timestamp) *time.Time {
+	if ts == nil {
+		return nil
+	}
+	t := ts.AsTime().UTC()
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+func protoTimeValue(ts *timestamppb.Timestamp) time.Time {
+	if ts == nil {
+		return time.Time{}
+	}
+	return ts.AsTime().UTC()
 }
 
 func hasAllRemoteTags(have, required []string) bool {

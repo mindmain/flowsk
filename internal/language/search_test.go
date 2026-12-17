@@ -142,6 +142,8 @@ func TestCodeModeSDKCatalogAndSpecCompleteness(t *testing.T) {
 		"flowsk.questions.reopen",
 		"flowsk.questions.dismiss",
 		"flowsk.questions.delete",
+		"flowsk.integrations.status",
+		"flowsk.integrations.sync",
 		"flowsk.snapshots.create",
 		"flowsk.snapshots.list",
 		"flowsk.snapshots.verify",
@@ -156,7 +158,19 @@ func TestCodeModeSDKCatalogAndSpecCompleteness(t *testing.T) {
 	}
 
 	tsSpec := language.CodeModeTypeScriptSpec()
-	for _, token := range []string{"questions: {", "includeQuestions?: boolean", "snapshots: {"} {
+	for _, token := range []string{
+		"questions: {",
+		"includeQuestions?: boolean",
+		"integrations: {",
+		"snapshots: {",
+		"externalProvider",
+		"externalUrl",
+		"externalStatus",
+		"externalUpdatedAt",
+		"lastSyncedAt",
+		"externalUpstreamDrifted",
+		"acknowledgeExternalDrift",
+	} {
 		if !strings.Contains(tsSpec, token) {
 			t.Errorf("CodeModeTypeScriptSpec() missing token %q", token)
 		}
@@ -231,6 +245,54 @@ func TestSearchCodeModeSDK_SnapshotsDiscovery(t *testing.T) {
 	} {
 		if !hitNames[want] {
 			t.Errorf("SearchCodeModeSDK(\"snapshot\") missing %q", want)
+		}
+	}
+}
+
+// TestSearchCodeModeSDK_IntegrationsDiscovery verifies that progressive SDK
+// discovery finds flowsk.integrations.* and external drift helpers cleanly.
+func TestSearchCodeModeSDK_IntegrationsDiscovery(t *testing.T) {
+	t.Parallel()
+
+	hits := language.SearchCodeModeSDK("flowsk.integrations")
+	hitNames := make(map[string]bool, len(hits))
+	for _, h := range hits {
+		hitNames[h.Name] = true
+	}
+	for _, want := range []string{
+		"flowsk.integrations.status",
+		"flowsk.integrations.sync",
+	} {
+		if !hitNames[want] {
+			t.Errorf("SearchCodeModeSDK(\"flowsk.integrations\") missing %q", want)
+		}
+	}
+
+	syncHits := language.SearchCodeModeSDK("flowsk.integrations.sync")
+	if len(syncHits) != 1 || syncHits[0].Name != "flowsk.integrations.sync" {
+		t.Fatalf("SearchCodeModeSDK(\"flowsk.integrations.sync\") = %+v, want [flowsk.integrations.sync]", syncHits)
+	}
+
+	driftHits := language.SearchCodeModeSDK("drift")
+	foundDriftSync := false
+	for _, h := range driftHits {
+		if h.Name == "flowsk.integrations.sync" {
+			foundDriftSync = true
+			break
+		}
+	}
+	if !foundDriftSync {
+		t.Fatalf("expected flowsk.integrations.sync in SearchCodeModeSDK(\"drift\"), got %+v", driftHits)
+	}
+
+	ackHits := language.SearchCodeModeSDK("acknowledgeExternalDrift")
+	ackNames := make(map[string]bool, len(ackHits))
+	for _, h := range ackHits {
+		ackNames[h.Name] = true
+	}
+	for _, want := range []string{"flowsk.tasks.upsertExternal", "flowsk.tasks.update"} {
+		if !ackNames[want] {
+			t.Errorf("SearchCodeModeSDK(\"acknowledgeExternalDrift\") missing %q", want)
 		}
 	}
 }

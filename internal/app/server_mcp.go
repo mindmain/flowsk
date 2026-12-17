@@ -1,5 +1,5 @@
 // File server_mcp.go implements `cli.ServerRunner` (`flowsk serve`) and
-// `cli.MCPRunner` (`flowsk mcp serve`), mounting all 7 ConnectRPC bounded
+// `cli.MCPRunner` (`flowsk mcp serve`), mounting all 9 ConnectRPC bounded
 // contexts, volume layout locks, bearer/header identity resolution, and MCP
 // stdio/HTTP tools (`flowsk_search`, `flowsk_execute`, `flowsk_language_guide`, `flowsk_digest`).
 package app
@@ -29,14 +29,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
-	"github.com/mindmain/flowsk/gen/go/flowsk/audit/v1/flowsk_audit_pbconnect"
-	"github.com/mindmain/flowsk/gen/go/flowsk/language/v1/flowsk_language_pbconnect"
-	"github.com/mindmain/flowsk/gen/go/flowsk/objective/v1/flowsk_objective_pbconnect"
-	"github.com/mindmain/flowsk/gen/go/flowsk/project/v1/flowsk_project_pbconnect"
-	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
-	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
-	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/formatter"
 	"github.com/mindmain/flowsk/internal/adapter/updatecheck"
 	"github.com/mindmain/flowsk/internal/adapter/volume"
@@ -44,6 +37,7 @@ import (
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/language"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/audithandler"
@@ -53,15 +47,50 @@ import (
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/questionhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/synchandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/taskhandler"
+	"github.com/mindmain/flowsk/internal/transport/connectrpc/trackerhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/workspacehandler"
 	"github.com/mindmain/flowsk/internal/transport/mcp"
 	"github.com/mindmain/flowsk/internal/version"
 )
 
 const (
-	uiSessionCookieName    = "flowsk_ui_session"
-	maxUIAuthRequestBodyKB = 4096
+	uiSessionCookieName        = "flowsk_ui_session"
+	maxUIAuthRequestBodyKB     = 4096
+	defaultShutdownGracePeriod = 15 * time.Second
 )
+
+// waitGroupWithTimeout waits for wg up to timeout, returning true when all
+// tracked goroutines finish or false if the grace period expires first.
+func waitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	if wg == nil {
+		return true
+	}
+	return waitFuncWithTimeout(wg.Wait, timeout)
+}
+
+// waitFuncWithTimeout runs waitFn in a goroutine and waits at most timeout
+// using a cleanly stopped timer.
+func waitFuncWithTimeout(waitFn func(), timeout time.Duration) bool {
+	if waitFn == nil {
+		return true
+	}
+	if timeout <= 0 {
+		timeout = defaultShutdownGracePeriod
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		waitFn()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
 
 func generateSessionSecret() ([]byte, error) {
 	secret := make([]byte, 32)
@@ -182,7 +211,7 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 	stopRelay, relayWG := startEngineAuditRelay(ctx, eng, broker)
 	defer func() {
 		stopRelay()
-		relayWG.Wait()
+		_ = waitGroupWithTimeout(relayWG, defaultShutdownGracePeriod)
 	}()
 
 	mountSSEOnMux(srv.Mux(), eng, broker, expectedToken, sessionSecret)
@@ -194,7 +223,7 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 		checker.Start(uiCtx)
 		defer func() {
 			stopUI()
-			checker.Wait()
+			_ = waitFuncWithTimeout(checker.Wait, defaultShutdownGracePeriod)
 		}()
 		if err := mountWebUIRoutes(srv.Mux(), bootCfg, checker, expectedToken, sessionSecret); err != nil {
 			return err
@@ -247,6 +276,7 @@ func newLocalEngineConnectHandlers(
 		return ident, nil
 	})
 
+	broker := connectrpc.NewEventBroker(connectrpc.DefaultSubscriberBuffer)
 	handlers := connectrpc.HandlerSet{
 		Workspace: workspacehandler.New(eng.adapter, eng),
 		Project:   projecthandler.New(eng.adapter, eng),
@@ -256,6 +286,7 @@ func newLocalEngineConnectHandlers(
 		Language:  languagehandler.New(eng.adapter, eng),
 		Audit:     audithandler.New(eng.adapter, eng),
 		Sync:      synchandler.New(eng.adapter.TxManager(), newSyncServiceFromEngine(eng)),
+		Tracker:   trackerhandler.New(eng, trackerSyncNotificationHook(broker)),
 	}
 
 	validator, err := connectrpc.NewProtoValidator()
@@ -263,7 +294,6 @@ func newLocalEngineConnectHandlers(
 		return connectrpc.HandlerSet{}, nil, nil, err
 	}
 
-	broker := connectrpc.NewEventBroker(connectrpc.DefaultSubscriberBuffer)
 	interceptorOpts := []connect.HandlerOption{
 		connect.WithInterceptors(
 			connectrpc.NewAuthContextInterceptor(resolver),
@@ -272,6 +302,36 @@ func newLocalEngineConnectHandlers(
 		),
 	}
 	return handlers, interceptorOpts, broker, nil
+}
+
+func trackerSyncNotificationHook(broker *connectrpc.EventBroker) trackerhandler.SyncNotificationHook {
+	if broker == nil {
+		return nil
+	}
+	return func(wsID uuid.UUID, sum tracker.SyncRunSummary) {
+		if wsID == uuid.Nil || sum.DryRun {
+			return
+		}
+		if sum.Created+sum.Updated+sum.Pushed+sum.Drifted == 0 {
+			return
+		}
+		resID := ""
+		if sum.BindingID != uuid.Nil {
+			resID = sum.BindingID.String()
+		}
+		broker.Publish(wsID, connectrpc.StreamEvent{
+			ID:           uuid.NewString(),
+			WorkspaceID:  wsID.String(),
+			ActorID:      deterministicUUID("system", wsID.String(), "tracker-sync").String(),
+			ActorHandle:  "tracker-sync",
+			ActorKind:    string(authctx.ActorKindAgent),
+			Action:       "Sync",
+			ResourceType: "task",
+			ResourceID:   resID,
+			OccurredAt:   time.Now().UTC().Format(time.RFC3339Nano),
+		})
+		broker.NotifyWorkspace(wsID)
+	}
 }
 
 func startEngineAuditRelay(
@@ -301,6 +361,21 @@ func startEngineAuditRelay(
 			connectrpc.DefaultAuditPollInterval,
 		)
 	}()
+	if eng != nil && eng.trackerRepo != nil && eng.trackerSvc != nil {
+		poller := tracker.NewPoller(eng.trackerRepo, eng.trackerSvc, tracker.PollerConfig{
+			ResolveActor: eng.resolveTrackerPollerActor,
+			OnSynced: func(wsID uuid.UUID, sum tracker.SyncRunSummary) {
+				if hook := trackerSyncNotificationHook(broker); hook != nil {
+					hook(wsID, sum)
+				}
+			},
+		})
+		relayWG.Add(1)
+		go func() {
+			defer relayWG.Done()
+			poller.Start(relayCtx)
+		}()
+	}
 	return stopRelay, &relayWG
 }
 
@@ -696,16 +771,7 @@ func (s *appServerRunner) runRemoteUIProxy(ctx context.Context, cfg cli.ServeCon
 	})
 
 	mux := http.NewServeMux()
-	for _, svcName := range []string{
-		flowsk_workspace_pbconnect.WorkspaceServiceName,
-		flowsk_project_pbconnect.ProjectServiceName,
-		flowsk_objective_pbconnect.ObjectiveServiceName,
-		flowsk_task_pbconnect.TaskServiceName,
-		flowsk_question_pbconnect.QuestionServiceName,
-		flowsk_language_pbconnect.LanguageServiceName,
-		flowsk_audit_pbconnect.AuditServiceName,
-		flowsk_sync_pbconnect.SyncServiceName,
-	} {
+	for _, svcName := range allConnectServicePrefixes {
 		mux.Handle("/"+svcName+"/", authedProxy)
 	}
 	mux.HandleFunc(connectrpc.EventsPath, func(w http.ResponseWriter, r *http.Request) {
@@ -812,7 +878,7 @@ func (s *appServerRunner) runUIProfileServer(
 	checker.Start(uiCtx)
 	defer func() {
 		stopUI()
-		checker.Wait()
+		_ = waitFuncWithTimeout(checker.Wait, defaultShutdownGracePeriod)
 	}()
 
 	router, err := newUIProfileRouter(uiProfileRouterConfig{
@@ -831,8 +897,6 @@ func (s *appServerRunner) runUIProfileServer(
 		_ = router.Close()
 	}()
 
-	effectiveToken := strings.TrimSpace(router.inboundToken)
-
 	spaHandler, err := webui.NewSPAHandler()
 	if err != nil {
 		return fmt.Errorf("mount embedded webui: %w", err)
@@ -848,7 +912,7 @@ func (s *appServerRunner) runUIProfileServer(
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("/api/ui-auth", newUIAuthHandler(effectiveToken, sessionSecret))
+	mux.HandleFunc("/api/ui-auth", router.HandleUIAuth)
 	mux.HandleFunc("/api/ui-config", router.HandleUIConfig)
 	mux.HandleFunc("/api/ui-update", router.HandleUIUpdate)
 	mux.HandleFunc("/api/ui-profiles", router.HandleProfilesList)

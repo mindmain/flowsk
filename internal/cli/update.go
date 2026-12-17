@@ -265,7 +265,7 @@ func newUpdateCommand(opts *GlobalOptions, deps FormatterDependency) *cobra.Comm
 				if len(args) > 0 {
 					explicitPositional = strings.TrimSpace(args[0])
 				}
-				view, err := runDockerProfileUpdate(ctx, cmd, opts, dockerMgr, explicitPositional, cleanTargetVersion, localImage, dryRun)
+				view, err := runDockerProfileUpdate(ctx, cmd, opts, dockerMgr, explicitPositional, cleanTargetVersion, force, localImage, dryRun)
 				if err != nil {
 					return err
 				}
@@ -316,7 +316,7 @@ func newUpdateCommand(opts *GlobalOptions, deps FormatterDependency) *cobra.Comm
 	flags.BoolVar(&onlySkillMode, "only-skill", false, "Refresh embedded AI skills strictly on already-installed providers (offline)")
 	flags.BoolVar(&dockerMode, "docker", false, "Upgrade a registered Docker profile stack from GHCR and update config.yaml")
 	flags.StringVar(&targetVersion, "version", "", "Pin a specific release tag (e.g., v1.2.0) for self-update or --docker")
-	flags.BoolVar(&force, "force", false, "Force binary reinstall even when the running version matches or is ahead")
+	flags.BoolVar(&force, "force", false, "Force binary reinstall or Docker stack upgrade even when already at the target version")
 	flags.BoolVar(&localImage, "local-image", false, "Skip GHCR lookup and 'docker compose pull' during --docker upgrade")
 	flags.BoolVar(&dryRun, "dry-run", false, "Simulate --docker upgrade without mutating files or containers")
 	flags.StringVar(&repo, "repo", version.DefaultGitHubRepo, "GitHub 'owner/repo' to inspect for releases")
@@ -614,7 +614,7 @@ func runDockerProfileUpdate(
 	opts *GlobalOptions,
 	dockerMgr DockerManager,
 	explicitPositional, targetTag string,
-	localImage, dryRun bool,
+	force, localImage, dryRun bool,
 ) (DockerUpdateView, error) {
 	if dockerMgr == nil {
 		return DockerUpdateView{}, ErrNotImplemented
@@ -679,7 +679,8 @@ func runDockerProfileUpdate(
 		DBDriver:               dbDriver,
 		Port:                   port,
 		AuthToken:              strings.TrimSpace(prof.AuthToken),
-		TakePreUpgradeSnapshot: dbDriver == "sqlite",
+		TakePreUpgradeSnapshot: dbDriver == "" || dbDriver == "sqlite",
+		Force:                  force,
 		LocalImage:             localImage,
 		DryRun:                 dryRun,
 	})
@@ -740,7 +741,7 @@ func runDockerProfileUpdate(
 	case effectiveDryRun:
 		status = "dry_run"
 		msg = fmt.Sprintf("Dry-run upgrade plan for Docker profile %q: %s:%s -> %s.", profileName, resImage, firstNonEmptyCLI(prevTag, "?"), upRes.NewTag)
-	case upRes.AlreadyLatest:
+	case upRes.AlreadyLatest && !force:
 		status = "up_to_date"
 		msg = fmt.Sprintf("Docker profile %q is already running %s:%s.", profileName, resImage, upRes.NewTag)
 	}
@@ -1226,7 +1227,7 @@ func renderHumanDockerUpdate(w io.Writer, v DockerUpdateView) error {
 	case v.DryRun:
 		fmt.Fprintf(&b, "  %s  %s: %s → %s\n",
 			tuiInfoStyle.Render("• DRY-RUN"), v.Image, firstNonEmptyCLI(v.PreviousTag, "?"), tuiInfoStyle.Render(v.NewTag))
-	case v.AlreadyLatest:
+	case v.Status == "up_to_date" || (v.Status == "" && v.AlreadyLatest):
 		fmt.Fprintf(&b, "  %s  %s:%s\n",
 			tuiOKStyle.Render("✓ UP TO DATE"), v.Image, tuiOKStyle.Render(v.NewTag))
 	default:

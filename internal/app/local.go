@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/mindmain/flowsk/internal/adapter/clickup"
 	"github.com/mindmain/flowsk/internal/adapter/codemode"
 	"github.com/mindmain/flowsk/internal/adapter/db"
 	"github.com/mindmain/flowsk/internal/adapter/db/postgres"
@@ -31,6 +32,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 	"github.com/mindmain/flowsk/internal/language"
@@ -47,14 +49,17 @@ type localEngine struct {
 	objectiveRepo objective.Repository
 	taskRepo      task.Repository
 	questionRepo  question.Repository
+	trackerRepo   tracker.Repository
 	auditRepo     audit.Repository
 
-	workspaceSvc workspace.Service
-	projectSvc   project.Service
-	objectiveSvc objective.Service
-	taskSvc      task.Service
-	questionSvc  question.Service
-	auditSvc     audit.Service
+	workspaceSvc    workspace.Service
+	projectSvc      project.Service
+	objectiveSvc    objective.Service
+	taskSvc         task.Service
+	questionSvc     question.Service
+	trackerRegistry *tracker.Registry
+	trackerSvc      tracker.Service
+	auditSvc        audit.Service
 	codeMode     *codemode.Engine
 	guideProv    language.GuideProvider
 	mdStore      *mdstore.FileStore
@@ -212,6 +217,7 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 	objRepo := adapter.ObjectiveRepository()
 	taskRepo := adapter.TaskRepository()
 	qRepo := adapter.QuestionRepository()
+	trkRepo := adapter.TrackerRepository()
 	auditRepo := adapter.AuditRepository()
 
 	keyAlloc := task.KeyAllocatorFunc(func(allocCtx context.Context, scope tx.Scope, wsID, projID uuid.UUID) (string, error) {
@@ -235,6 +241,9 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 		projSvc = projSvc.WithMarkdownStore(mdFileStore)
 		taskSvc = taskSvc.WithMarkdownResources(mdFileStore, &projectDocBridge{repo: projRepo})
 	}
+	trkLocks := tracker.NewBindingLocks()
+	trkRegistry := tracker.NewRegistry(clickup.NewClient(clickup.Config{}))
+	trkSvc := tracker.NewService(trkRepo, taskSvc, projSvc, txMgr, trkRegistry).WithBindingLocks(trkLocks)
 
 	eng := &localEngine{
 		adapter:       adapter,
@@ -244,12 +253,15 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 		objectiveRepo: objRepo,
 		taskRepo:      taskRepo,
 		questionRepo:  qRepo,
+		trackerRepo:   trkRepo,
 		auditRepo:     auditRepo,
 		workspaceSvc:  workspace.NewService(wsRepo, txMgr),
 		projectSvc:    projSvc,
 		objectiveSvc:  objective.NewService(objRepo, txMgr),
 		taskSvc:       taskSvc,
 		questionSvc:   question.NewService(qRepo, txMgr),
+		trackerRegistry: trkRegistry,
+		trackerSvc:      trkSvc,
 		auditSvc:      audit.NewService(auditRepo, txMgr),
 		codeMode: codemode.NewEngine(codemode.Dependencies{
 			TxManager:       txMgr,
@@ -257,6 +269,9 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 			ObjectiveRepo:   objRepo,
 			TaskRepo:        taskRepo,
 			QuestionRepo:    qRepo,
+			TrackerRepo:     trkRepo,
+			TrackerRegistry: trkRegistry,
+			TrackerLocks:    trkLocks,
 			KeyAllocator:    keyAlloc,
 			MarkdownStore:   mdFileStore,
 			SnapshotManager: snapMgr,
@@ -290,6 +305,36 @@ func (e *localEngine) TaskService() task.Service { return e.taskSvc }
 
 // QuestionService satisfies connectrpc handler ServicesDependencies.
 func (e *localEngine) QuestionService() question.Service { return e.questionSvc }
+
+// TrackerService satisfies trackerhandler ServicesDependencies.
+func (e *localEngine) TrackerService() tracker.Service { return e.trackerSvc }
+
+func (e *localEngine) resolveTrackerPollerActor(ctx context.Context, workspaceID uuid.UUID) (authctx.Identity, error) {
+	if e == nil || e.workspaceRepo == nil || e.adapter == nil {
+		return authctx.Identity{}, errs.New(errs.ErrNotImplemented, "app.localEngine.resolveTrackerPollerActor", "workspace repository is not configured")
+	}
+	actorID := deterministicUUID("actor", workspaceID.String(), "tracker-sync")
+	ident := authctx.Identity{
+		WorkspaceID: workspaceID,
+		ActorID:     actorID,
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "tracker-sync",
+	}
+	if err := e.adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		return e.workspaceRepo.WithScope(scope).UpsertMember(txCtx, workspace.WorkspaceMember{
+			WorkspaceID: workspaceID,
+			ActorID:     actorID,
+			Kind:        authctx.ActorKindAgent,
+			Handle:      "tracker-sync",
+			DisplayName: "External Tracker Sync",
+			Role:        workspace.MemberRoleContributor,
+			CreatedAt:   time.Now().UTC(),
+		})
+	}); err != nil {
+		return authctx.Identity{}, err
+	}
+	return ident, nil
+}
 
 // AuditService satisfies connectrpc handler ServicesDependencies.
 func (e *localEngine) AuditService() audit.Service { return e.auditSvc }
@@ -3691,6 +3736,509 @@ func mapCLICommentKind(raw string) task.CommentKind {
 		return task.CommentKindProgress
 	default:
 		return task.CommentKindNote
+	}
+}
+
+// IntegrationClient Local Implementation
+// =============================================================================
+
+// Configure creates or updates a workspace external tracker connection with write-only credentials.
+func (c *dualModeClient) Configure(ctx context.Context, in cli.IntegrationConfigureInput) (cli.IntegrationConnectionView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationConfigure(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationConnectionView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	prov, err := tracker.ParseProviderKind(in.Provider)
+	if err != nil {
+		return cli.IntegrationConnectionView{}, err
+	}
+
+	req := tracker.UpsertConnectionInput{
+		WorkspaceID:   ws.ID,
+		Provider:      prov,
+		APIToken:      in.APIToken,
+		ClearAPIToken: in.ClearAPIToken,
+		Enabled:       true,
+	}
+	existing, getErr := eng.trackerSvc.GetConnection(authCtx, ws.ID, prov)
+	if getErr == nil {
+		req.DisplayName = existing.DisplayName
+		req.APIBaseURL = existing.APIBaseURL
+		req.DefaultTeamID = existing.DefaultTeamID
+		req.DefaultTeamName = existing.DefaultTeamName
+		req.Enabled = existing.Enabled
+		req.PollIntervalSeconds = existing.PollIntervalSeconds
+	} else if !errors.Is(getErr, errs.ErrNotFound) {
+		return cli.IntegrationConnectionView{}, getErr
+	}
+
+	if in.DisplayName != nil {
+		req.DisplayName = *in.DisplayName
+	}
+	if in.APIBaseURL != nil {
+		req.APIBaseURL = *in.APIBaseURL
+	}
+	if in.DefaultTeamID != nil {
+		req.DefaultTeamID = *in.DefaultTeamID
+	}
+	if in.DefaultTeamName != nil {
+		req.DefaultTeamName = *in.DefaultTeamName
+	}
+	if in.Enabled != nil {
+		req.Enabled = *in.Enabled
+	}
+	if in.PollIntervalSeconds != nil {
+		req.PollIntervalSeconds = *in.PollIntervalSeconds
+	}
+
+	conn, err := eng.trackerSvc.UpsertConnection(authCtx, req)
+	if err != nil {
+		return cli.IntegrationConnectionView{}, err
+	}
+	return trackerConnToCLI(conn), nil
+}
+
+// Test verifies saved upstream credentials for the requested workspace provider.
+func (c *dualModeClient) Test(ctx context.Context, in cli.IntegrationTestInput) (cli.IntegrationTestView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationTest(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationTestView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	prov, err := tracker.ParseProviderKind(in.Provider)
+	if err != nil {
+		return cli.IntegrationTestView{}, err
+	}
+	res, err := eng.trackerSvc.TestConnection(authCtx, tracker.TestConnectionInput{
+		WorkspaceID: ws.ID,
+		Provider:    prov,
+	})
+	if err != nil {
+		return cli.IntegrationTestView{}, err
+	}
+	out := cli.IntegrationTestView{
+		Provider: string(prov),
+		OK:       res.OK,
+		User:     trackerUserToCLI(res.User),
+		Teams:    trackerTeamsToCLI(res.Teams),
+	}
+	if res.Connection != nil {
+		v := trackerConnToCLI(*res.Connection)
+		out.Connection = &v
+	}
+	return out, nil
+}
+
+// Discover inspects accessible upstream teams, spaces, folders, lists, and statuses.
+func (c *dualModeClient) Discover(ctx context.Context, in cli.IntegrationDiscoverInput) (cli.IntegrationHierarchyView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationDiscover(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationHierarchyView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	prov, err := tracker.ParseProviderKind(in.Provider)
+	if err != nil {
+		return cli.IntegrationHierarchyView{}, err
+	}
+	h, err := eng.trackerSvc.DiscoverHierarchy(authCtx, tracker.DiscoverHierarchyInput{
+		WorkspaceID: ws.ID,
+		Provider:    prov,
+		TeamID:      in.TeamID,
+	})
+	if err != nil {
+		return cli.IntegrationHierarchyView{}, err
+	}
+	return cli.IntegrationHierarchyView{
+		Provider: string(prov),
+		User:     trackerUserToCLI(h.User),
+		Teams:    trackerTeamsToCLI(h.Teams),
+	}, nil
+}
+
+// Bind creates or updates a Flowsk project to external tracker list binding.
+func (c *dualModeClient) Bind(ctx context.Context, in cli.IntegrationBindInput) (cli.IntegrationBindingView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationBind(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	proj, err := eng.resolveProject(authCtx, ws.ID, firstNonEmpty(in.Project, opts.Project))
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	prov, err := tracker.ParseProviderKind(in.Provider)
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	dir, err := tracker.ParseSyncDirection(in.SyncDirection)
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	b, err := eng.trackerSvc.UpsertProjectBinding(authCtx, tracker.UpsertProjectBindingInput{
+		WorkspaceID:        ws.ID,
+		ProjectID:          proj.ID,
+		Provider:           prov,
+		ExternalTeamID:     in.ExternalTeamID,
+		ExternalSpaceID:    in.ExternalSpaceID,
+		ExternalSpaceName:  in.ExternalSpaceName,
+		ExternalFolderID:   in.ExternalFolderID,
+		ExternalFolderName: in.ExternalFolderName,
+		ExternalListID:     in.ExternalListID,
+		ExternalListName:   in.ExternalListName,
+		SyncDirection:      dir,
+		OnlyAssignedToMe:   in.OnlyAssignedToMe,
+		IncludeClosed:      in.IncludeClosed,
+		StatusMapping: tracker.StatusMapping{
+			PullMap: in.StatusMapping.PullMap,
+			PushMap: in.StatusMapping.PushMap,
+		}.Clone(),
+		Enabled: in.Enabled,
+	})
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
+	return trackerBindingToCLI(b), nil
+}
+
+// Unbind detaches a project binding by UUID or by (project, external list ID).
+func (c *dualModeClient) Unbind(ctx context.Context, in cli.IntegrationUnbindInput) (cli.IntegrationUnbindView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationUnbind(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationUnbindView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	prov, err := tracker.ParseProviderKind(in.Provider)
+	if err != nil {
+		return cli.IntegrationUnbindView{}, err
+	}
+
+	var targetID uuid.UUID
+	projOut := ""
+	listOut := strings.TrimSpace(in.ExternalListID)
+
+	if bidRaw := strings.TrimSpace(in.BindingID); bidRaw != "" {
+		parsed, pErr := uuid.Parse(bidRaw)
+		if pErr != nil || parsed == uuid.Nil {
+			return cli.IntegrationUnbindView{}, errs.Validation("app.IntegrationClient.Unbind", fmt.Sprintf("invalid binding-id %q: expected UUID", bidRaw))
+		}
+		targetID = parsed
+	} else {
+		proj, pErr := eng.resolveProject(authCtx, ws.ID, firstNonEmpty(in.Project, opts.Project))
+		if pErr != nil {
+			return cli.IntegrationUnbindView{}, pErr
+		}
+		projOut = proj.ID.String()
+		bindings, lErr := eng.trackerSvc.ListProjectBindings(authCtx, ws.ID, &proj.ID)
+		if lErr != nil {
+			return cli.IntegrationUnbindView{}, lErr
+		}
+		matched := false
+		for _, b := range bindings {
+			if b.Provider == prov && b.ExternalListID == listOut {
+				targetID = b.ID
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return cli.IntegrationUnbindView{}, errs.New(errs.ErrNotFound, "app.IntegrationClient.Unbind", fmt.Sprintf("no %s binding found for project %q list %q", prov, proj.KeyPrefix, listOut))
+		}
+	}
+
+	deleted, err := eng.trackerSvc.DeleteProjectBinding(authCtx, ws.ID, targetID)
+	if err != nil {
+		return cli.IntegrationUnbindView{}, err
+	}
+	return cli.IntegrationUnbindView{
+		WorkspaceID:    ws.ID.String(),
+		Provider:       string(prov),
+		ProjectID:      projOut,
+		BindingID:      targetID.String(),
+		ExternalListID: listOut,
+		Removed:        deleted,
+	}, nil
+}
+
+// Status returns the redacted connection health and active bindings for a workspace or project.
+func (c *dualModeClient) Status(ctx context.Context, workspaceRef, projectRef, provider string) (cli.IntegrationStatusView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationStatus(ctx, opts, workspaceRef, projectRef, provider)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationStatusView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), opts.Actor, "")
+	prov, err := tracker.ParseProviderKind(provider)
+	if err != nil {
+		return cli.IntegrationStatusView{}, err
+	}
+
+	var projIDPtr *uuid.UUID
+	if pRef := strings.TrimSpace(projectRef); pRef != "" {
+		proj, pErr := eng.resolveProject(authCtx, ws.ID, pRef)
+		if pErr != nil {
+			return cli.IntegrationStatusView{}, pErr
+		}
+		pid := proj.ID
+		projIDPtr = &pid
+	}
+
+	out := cli.IntegrationStatusView{
+		WorkspaceID: ws.ID.String(),
+		Provider:    string(prov),
+		Bindings:    []cli.IntegrationBindingView{},
+	}
+	conn, cErr := eng.trackerSvc.GetConnection(authCtx, ws.ID, prov)
+	if cErr == nil {
+		v := trackerConnToCLI(conn)
+		out.Connection = &v
+	} else if !errors.Is(cErr, errs.ErrNotFound) {
+		return cli.IntegrationStatusView{}, cErr
+	}
+
+	bindings, bErr := eng.trackerSvc.ListProjectBindings(authCtx, ws.ID, projIDPtr)
+	if bErr != nil {
+		return cli.IntegrationStatusView{}, bErr
+	}
+	for _, b := range bindings {
+		if b.Provider == prov {
+			out.Bindings = append(out.Bindings, trackerBindingToCLI(b))
+		}
+	}
+	return out, nil
+}
+
+// Sync triggers immediate live or dry-run synchronization for the matching bindings.
+func (c *dualModeClient) Sync(ctx context.Context, in cli.IntegrationSyncInput) (cli.IntegrationTriggerSyncView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationSync(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationTriggerSyncView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	prov, err := tracker.ParseProviderKind(in.Provider)
+	if err != nil {
+		return cli.IntegrationTriggerSyncView{}, err
+	}
+
+	var projIDPtr *uuid.UUID
+	if pRef := strings.TrimSpace(in.Project); pRef != "" {
+		proj, pErr := eng.resolveProject(authCtx, ws.ID, pRef)
+		if pErr != nil {
+			return cli.IntegrationTriggerSyncView{}, pErr
+		}
+		pid := proj.ID
+		projIDPtr = &pid
+	}
+	var bindingIDPtr *uuid.UUID
+	if bidRaw := strings.TrimSpace(in.BindingID); bidRaw != "" {
+		parsed, pErr := uuid.Parse(bidRaw)
+		if pErr != nil || parsed == uuid.Nil {
+			return cli.IntegrationTriggerSyncView{}, errs.Validation("app.IntegrationClient.Sync", fmt.Sprintf("invalid binding-id %q: expected UUID", bidRaw))
+		}
+		bindingIDPtr = &parsed
+	}
+
+	res, err := eng.trackerSvc.TriggerSync(authCtx, tracker.TriggerSyncInput{
+		WorkspaceID: ws.ID,
+		Provider:    prov,
+		ProjectID:   projIDPtr,
+		BindingID:   bindingIDPtr,
+		DryRun:      in.DryRun,
+	})
+	if err != nil {
+		return cli.IntegrationTriggerSyncView{}, err
+	}
+	bindingViews := make([]cli.IntegrationSyncSummaryView, 0, len(res.Bindings))
+	for _, b := range res.Bindings {
+		bindingViews = append(bindingViews, trackerSyncSummaryToCLI(b))
+	}
+	return cli.IntegrationTriggerSyncView{
+		Provider: string(prov),
+		Summary:  trackerSyncSummaryToCLI(res.Summary),
+		Bindings: bindingViews,
+	}, nil
+}
+
+func trackerConnToCLI(c tracker.ConnectionSummary) cli.IntegrationConnectionView {
+	return cli.IntegrationConnectionView{
+		ID:                  c.ID.String(),
+		WorkspaceID:         c.WorkspaceID.String(),
+		Provider:            string(c.Provider),
+		DisplayName:         c.DisplayName,
+		HasAPIToken:         c.HasAPIToken,
+		APITokenHint:        c.APITokenHint,
+		APIBaseURL:          c.APIBaseURL,
+		DefaultTeamID:       c.DefaultTeamID,
+		DefaultTeamName:     c.DefaultTeamName,
+		Enabled:             c.Enabled,
+		PollIntervalSeconds: c.PollIntervalSeconds,
+		LastTestedAt:        c.LastTestedAt,
+		LastError:           c.LastError,
+		CreatedAt:           c.CreatedAt,
+		UpdatedAt:           c.UpdatedAt,
+	}
+}
+
+func trackerUserToCLI(u tracker.ExternalUser) cli.IntegrationUserView {
+	return cli.IntegrationUserView{
+		ID:       u.ID,
+		Username: u.Username,
+		Email:    u.Email,
+		Color:    u.Color,
+	}
+}
+
+func trackerTeamsToCLI(teams []tracker.ExternalTeam) []cli.IntegrationTeamView {
+	out := make([]cli.IntegrationTeamView, 0, len(teams))
+	for _, tm := range teams {
+		spaces := make([]cli.IntegrationSpaceView, 0, len(tm.Spaces))
+		for _, sp := range tm.Spaces {
+			folders := make([]cli.IntegrationFolderView, 0, len(sp.Folders))
+			for _, fl := range sp.Folders {
+				folders = append(folders, cli.IntegrationFolderView{
+					ID:    fl.ID,
+					Name:  fl.Name,
+					Lists: trackerListsToCLI(fl.Lists),
+				})
+			}
+			spaces = append(spaces, cli.IntegrationSpaceView{
+				ID:              sp.ID,
+				Name:            sp.Name,
+				Folders:         folders,
+				FolderlessLists: trackerListsToCLI(sp.FolderlessLists),
+			})
+		}
+		out = append(out, cli.IntegrationTeamView{
+			ID:     tm.ID,
+			Name:   tm.Name,
+			Color:  tm.Color,
+			Spaces: spaces,
+		})
+	}
+	return out
+}
+
+func trackerListsToCLI(lists []tracker.ExternalList) []cli.IntegrationListView {
+	out := make([]cli.IntegrationListView, 0, len(lists))
+	for _, l := range lists {
+		statuses := make([]cli.IntegrationStatusOptionView, 0, len(l.Statuses))
+		for _, s := range l.Statuses {
+			statuses = append(statuses, cli.IntegrationStatusOptionView{
+				Name:       s.Name,
+				Type:       s.Type,
+				Color:      s.Color,
+				OrderIndex: s.OrderIndex,
+			})
+		}
+		out = append(out, cli.IntegrationListView{
+			ID:       l.ID,
+			Name:     l.Name,
+			Statuses: statuses,
+		})
+	}
+	return out
+}
+
+func trackerBindingToCLI(b tracker.ProjectBinding) cli.IntegrationBindingView {
+	var sumView *cli.IntegrationSyncSummaryView
+	if b.LastSyncSummary != nil {
+		sv := trackerSyncSummaryToCLI(*b.LastSyncSummary)
+		sumView = &sv
+	}
+	sm := b.StatusMapping.Clone()
+	return cli.IntegrationBindingView{
+		ID:                 b.ID.String(),
+		WorkspaceID:        b.WorkspaceID.String(),
+		ProjectID:          b.ProjectID.String(),
+		ConnectionID:       b.ConnectionID.String(),
+		Provider:           string(b.Provider),
+		ExternalTeamID:     b.ExternalTeamID,
+		ExternalSpaceID:    b.ExternalSpaceID,
+		ExternalSpaceName:  b.ExternalSpaceName,
+		ExternalFolderID:   b.ExternalFolderID,
+		ExternalFolderName: b.ExternalFolderName,
+		ExternalListID:     b.ExternalListID,
+		ExternalListName:   b.ExternalListName,
+		SyncDirection:      string(b.SyncDirection),
+		OnlyAssignedToMe:   b.OnlyAssignedToMe,
+		IncludeClosed:      b.IncludeClosed,
+		StatusMapping: cli.IntegrationStatusMappingView{
+			PullMap: sm.PullMap,
+			PushMap: sm.PushMap,
+		},
+		LastCursorMS:    b.LastCursorMS,
+		LastSyncedAt:    b.LastSyncedAt,
+		LastSyncStatus:  string(b.LastSyncStatus),
+		LastSyncSummary: sumView,
+		LastSyncError:   b.LastSyncError,
+		Enabled:         b.Enabled,
+		CreatedAt:       b.CreatedAt,
+		UpdatedAt:       b.UpdatedAt,
+	}
+}
+
+func trackerSyncSummaryToCLI(s tracker.SyncRunSummary) cli.IntegrationSyncSummaryView {
+	items := make([]cli.IntegrationSyncItemView, 0, len(s.Items))
+	for _, it := range s.Items {
+		items = append(items, cli.IntegrationSyncItemView{
+			TaskKey:     it.TaskKey,
+			ExternalID:  it.ExternalID,
+			ExternalURL: it.ExternalURL,
+			Title:       it.Title,
+			Action:      it.Action,
+			Reason:      it.Reason,
+		})
+	}
+	bindingID := ""
+	if s.BindingID != uuid.Nil {
+		bindingID = s.BindingID.String()
+	}
+	projID := ""
+	if s.ProjectID != uuid.Nil {
+		projID = s.ProjectID.String()
+	}
+	return cli.IntegrationSyncSummaryView{
+		BindingID:   bindingID,
+		ProjectID:   projID,
+		Provider:    string(s.Provider),
+		DryRun:      s.DryRun,
+		Fetched:     s.Fetched,
+		Created:     s.Created,
+		Updated:     s.Updated,
+		Pushed:      s.Pushed,
+		Drifted:     s.Drifted,
+		Skipped:     s.Skipped,
+		Errors:      s.Errors,
+		StartedAt:   s.StartedAt,
+		CompletedAt: s.CompletedAt,
+		Items:       items,
 	}
 }
 

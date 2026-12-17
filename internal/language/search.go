@@ -82,7 +82,7 @@ type SDKMethodDoc struct {
 	// Name is the fully qualified JavaScript method path (for example, "flowsk.tasks.claim").
 	Name string
 
-	// Category groups related SDK methods ("tasks", "goals", "projects", "questions", "snapshots", "board", "search").
+	// Category groups related SDK methods ("tasks", "goals", "projects", "questions", "integrations", "snapshots", "board", "search").
 	Category string
 
 	// Signature gives the concise TypeScript signature for LLM consumption.
@@ -243,9 +243,9 @@ declare const flowsk: {
     next(opts?: { claim?: boolean; ttlSeconds?: number }): TaskDetail | null;
     get(keyOrId: string): TaskDetail;
     getByExternal(externalId: string, project?: string): TaskDetail | null;
-    create(in: { title: string; project?: string; kind?: "epic" | "feature" | "bug" | "chore" | "research"; externalId?: string; description?: string; markdown?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; state?: string; objective?: string; parent?: string; tags?: string[]; dependsOn?: string[]; acceptance?: string | string[] }): TaskDetail;
-    upsertExternal(in: { externalId: string; project?: string; kind?: "epic" | "feature" | "bug" | "chore" | "research"; title: string; description?: string; markdown?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; state?: string; objective?: string; parent?: string; tags?: string[]; dependsOn?: string[]; acceptance?: string | string[] }): TaskDetail;
-    update(keyOrId: string, patch: { title?: string; kind?: string; externalId?: string; description?: string; markdown?: string; priority?: number | string; tags?: string[]; acceptance?: string | string[]; objective?: string; parent?: string }): TaskDetail;
+    create(in: { title: string; project?: string; kind?: "epic" | "feature" | "bug" | "chore" | "research"; externalId?: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; description?: string; markdown?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; state?: string; objective?: string; parent?: string; tags?: string[]; dependsOn?: string[]; acceptance?: string | string[] }): TaskDetail;
+    upsertExternal(in: { externalId: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; acknowledgeExternalDrift?: boolean; project?: string; kind?: "epic" | "feature" | "bug" | "chore" | "research"; title: string; description?: string; markdown?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; state?: string; objective?: string; parent?: string; tags?: string[]; dependsOn?: string[]; acceptance?: string | string[] }): TaskDetail;
+    update(keyOrId: string, patch: { title?: string; kind?: string; externalId?: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; acknowledgeExternalDrift?: boolean; description?: string; markdown?: string; priority?: number | string; tags?: string[]; acceptance?: string | string[]; objective?: string; parent?: string }): TaskDetail;
     claim(keyOrId: string, ttlSeconds?: number): TaskDetail;
     release(keyOrId: string, opts?: { state?: string; note?: string }): TaskDetail;
     move(keyOrId: string, state: string, note?: string): TaskDetail;
@@ -268,6 +268,10 @@ declare const flowsk: {
     dismiss(idOrKey: string, reason?: string): Question;
     delete(idOrKey: string): { id: string; key: string; identifier: string; deleted: boolean };
   };
+  integrations: {
+    status(opts?: { provider?: "clickup"; project?: string }): { provider: string; connection: TrackerConnection | null; bindings: TrackerProjectBinding[] };
+    sync(opts?: { provider?: "clickup"; project?: string; bindingId?: string; dryRun?: boolean }): { provider: string; summary: TrackerSyncRunSummary; bindings: TrackerSyncRunSummary[] };
+  };
   snapshots: {
     create(label?: string): Snapshot;
     list(): Snapshot[];
@@ -276,6 +280,7 @@ declare const flowsk: {
     prune(keepLatest?: number): { kept: number; removed: number; dryRun: boolean };
   };
 };
+// Task & TaskDetail expose externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, and externalUpstreamDrifted.
 // Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, title, context, status ("open" | "answered" | "dismissed"), priority (0..4), answer, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
 // Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).`
 }
@@ -462,23 +467,23 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 		{
 			Name:      "flowsk.tasks.create",
 			Category:  "tasks",
-			Signature: "flowsk.tasks.create({ title, project?, kind?, externalId?, description?, markdown?, priority?, state?, objective?, parent?, tags?, dependsOn?, acceptance? }): TaskDetail",
-			Summary:   "Creates a task (with optional project-unique externalId, markdown doc, and upstream dependsOn blocker edges) inside the active ACID transaction.",
-			Example:   `const t = flowsk.tasks.create({ title: "Add search index", externalId: "CU-42", priority: "high", tags: ["db"] });`,
+			Signature: "flowsk.tasks.create({ title, project?, kind?, externalId?, externalProvider?, externalUrl?, externalStatus?, description?, markdown?, priority?, state?, objective?, parent?, tags?, dependsOn?, acceptance? }): TaskDetail",
+			Summary:   "Creates a task (with optional external tracker metadata, markdown doc, and upstream dependsOn blocker edges) inside the active ACID transaction.",
+			Example:   `const t = flowsk.tasks.create({ title: "Add search index", externalId: "CU-42", externalProvider: "clickup", priority: "high", tags: ["db"] });`,
 		},
 		{
 			Name:      "flowsk.tasks.upsertExternal",
 			Category:  "tasks",
-			Signature: "flowsk.tasks.upsertExternal({ externalId, project?, kind?, title, description?, markdown?, priority?, state?, objective?, parent?, tags?, dependsOn?, acceptance? }): TaskDetail",
+			Signature: "flowsk.tasks.upsertExternal({ externalId, externalProvider?, externalUrl?, externalStatus?, acknowledgeExternalDrift?, project?, kind?, title, description?, markdown?, priority?, state?, objective?, parent?, tags?, dependsOn?, acceptance? }): TaskDetail",
 			Summary:   "Idempotently creates or updates an external tracker task scoped to (projectId, externalId).",
-			Example:   `const t = flowsk.tasks.upsertExternal({ externalId: "CU-42", kind: "bug", title: "Sync billing webhook", priority: "high" });`,
+			Example:   `const t = flowsk.tasks.upsertExternal({ externalId: "CU-42", externalProvider: "clickup", kind: "bug", title: "Sync billing webhook", priority: "high" });`,
 		},
 		{
 			Name:      "flowsk.tasks.update",
 			Category:  "tasks",
-			Signature: "flowsk.tasks.update(keyOrId: string, { title?, kind?, externalId?, description?, markdown?, objective?, parent?, priority?, tags?, acceptance? }): TaskDetail",
-			Summary:   "Applies partial metadata, objective/parent linkage, tag/acceptance slice updates, or Markdown doc changes to a task.",
-			Example:   `flowsk.tasks.update("FLW-1", { priority: "urgent", tags: ["db", "wal"] });`,
+			Signature: "flowsk.tasks.update(keyOrId: string, { title?, kind?, externalId?, externalProvider?, externalUrl?, externalStatus?, acknowledgeExternalDrift?, description?, markdown?, objective?, parent?, priority?, tags?, acceptance? }): TaskDetail",
+			Summary:   "Applies partial metadata, external sync acknowledgement, objective/parent linkage, tag/acceptance slice updates, or Markdown doc changes to a task.",
+			Example:   `flowsk.tasks.update("FLW-1", { priority: "urgent", acknowledgeExternalDrift: true });`,
 		},
 		{
 			Name:      "flowsk.tasks.claim",
@@ -612,6 +617,20 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Signature: "flowsk.questions.delete(idOrKey: string): { id: string, key: string, identifier: string, deleted: boolean }",
 			Summary:   "Soft-deletes a clarification question atomically inside the active transaction.",
 			Example:   `return flowsk.questions.delete("FLW-Q1");`,
+		},
+		{
+			Name:      "flowsk.integrations.status",
+			Category:  "integrations",
+			Signature: "flowsk.integrations.status({ provider?, project? }?): { provider, connection, bindings }",
+			Summary:   "Inspects redacted external tracker connection health (never returning API tokens) and active project bindings.",
+			Example:   `return flowsk.integrations.status({ provider: "clickup", project: "CORE" });`,
+		},
+		{
+			Name:      "flowsk.integrations.sync",
+			Category:  "integrations",
+			Signature: "flowsk.integrations.sync({ provider?, project?, bindingId?, dryRun? }?): { provider, summary, bindings }",
+			Summary:   "Runs ClickUp pull import + drift detection (+ optional 2-way status push) for bound workspace lists, honoring dryRun.",
+			Example:   `return flowsk.integrations.sync({ project: "CORE", dryRun: true });`,
 		},
 		{
 			Name:      "flowsk.snapshots.create",

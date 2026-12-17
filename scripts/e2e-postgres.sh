@@ -146,6 +146,7 @@ echo "[e2e-postgres] Running TestDockerComposePostgresE2E against ${SERVER_URL}.
 CGO_ENABLED=1 \
 FLOWSK_E2E_SERVER_URL="$SERVER_URL" \
 FLOWSK_E2E_AUTH_TOKEN="$AUTH_TOKEN" \
+FLOWSK_E2E_POSTGRES_DSN="$PG_DSN" \
 go test -race -count=1 -v -run '^TestDockerComposePostgresE2E$' ./internal/app/...
 
 echo "[e2e-postgres] ALL CHECKS PASSED (TestLivePostgresIntegration + TestDockerComposePostgresE2E)."

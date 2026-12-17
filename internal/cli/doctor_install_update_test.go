@@ -809,6 +809,108 @@ func TestUpdateCommandDockerProfilesAndFlagValidation(t *testing.T) {
 	}
 }
 
+func TestUpdateCommandDockerEmptyDBDriverAndForcePropagation(t *testing.T) {
+	flowskHome := filepath.Join(t.TempDir(), ".flowsk")
+	cfgFile := filepath.Join(flowskHome, "config.yaml")
+	composeDir := filepath.Join(flowskHome, "docker", "legacy")
+
+	if err := config.SaveProfileStore(cfgFile, config.ProfileStore{
+		Workspace:     "default",
+		ActiveProfile: "legacy",
+		Profiles: map[string]config.ProfileConfig{
+			"legacy": {
+				Kind:      config.ProfileKindDocker,
+				ServerURL: "http://127.0.0.1:8080",
+				Docker: &config.DockerProfileMeta{
+					Image:      "ghcr.io/mindmain/flowsk",
+					Tag:        "v1.4.0",
+					ComposeDir: composeDir,
+					Port:       8080,
+					DBDriver:   "", // omitted in older config.yaml; defaults to sqlite
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := &mockDockerUpgraderManager{
+		mockDockerManager: &mockDockerManager{},
+		upgradeFn: func(_ context.Context, in cli.DockerUpgradeInput) (cli.DockerUpgradeView, error) {
+			snapID := ""
+			if in.Force && in.TakePreUpgradeSnapshot {
+				snapID = "snap-forced-001"
+			}
+			return cli.DockerUpgradeView{
+				Profile:       in.Profile,
+				ComposeDir:    in.ComposeDir,
+				Image:         in.Image,
+				PreviousTag:   "v1.4.0",
+				NewTag:        "v1.4.0",
+				DBDriver:      "sqlite",
+				SnapshotID:    snapID,
+				ServerURL:     "http://127.0.0.1:8080",
+				AlreadyLatest: true,
+			}, nil
+		},
+	}
+	deps := &mockDockerDeps{Dependencies: cli.DefaultDependencies(), mgr: mgr}
+
+	// 1. Without --force: empty DBDriver still passes TakePreUpgradeSnapshot=true, Force=false,
+	//    and AlreadyLatest reports up_to_date.
+	{
+		out, _, err := executeCLIRoot(t, deps, "--config", cfgFile, "--format", "json", "update", "--docker")
+		if err != nil {
+			t.Fatalf("flowsk update --docker (empty db_driver) failed: %v", err)
+		}
+		var view cli.DockerUpdateView
+		if err := json.Unmarshal([]byte(out), &view); err != nil {
+			t.Fatalf("unmarshal DockerUpdateView: %v", err)
+		}
+		if view.Status != "up_to_date" || !view.AlreadyLatest || view.DBDriver != "sqlite" {
+			t.Fatalf("unexpected DockerUpdateView without --force: %+v", view)
+		}
+		if len(mgr.upgradeCalls) != 1 || !mgr.upgradeCalls[0].TakePreUpgradeSnapshot || mgr.upgradeCalls[0].Force {
+			t.Fatalf("expected TakePreUpgradeSnapshot=true and Force=false when DBDriver==\"\", got %+v", mgr.upgradeCalls)
+		}
+
+		humanOut, _, err := executeCLIRoot(t, deps, "--config", cfgFile, "--format", "human", "update", "--docker")
+		if err != nil {
+			t.Fatalf("flowsk update --docker human failed: %v", err)
+		}
+		if !strings.Contains(humanOut, "UP TO DATE") {
+			t.Fatalf("expected UP TO DATE in human output without --force, got:\n%s", humanOut)
+		}
+	}
+
+	// 2. With --force: propagates Force=true + TakePreUpgradeSnapshot=true and reports updated even when AlreadyLatest=true.
+	{
+		out, _, err := executeCLIRoot(t, deps, "--config", cfgFile, "--format", "json", "update", "--docker", "--force")
+		if err != nil {
+			t.Fatalf("flowsk update --docker --force failed: %v", err)
+		}
+		var view cli.DockerUpdateView
+		if err := json.Unmarshal([]byte(out), &view); err != nil {
+			t.Fatalf("unmarshal DockerUpdateView: %v", err)
+		}
+		if view.Status != "updated" || view.SnapshotID != "snap-forced-001" {
+			t.Fatalf("expected Status=updated and SnapshotID on --force, got %+v", view)
+		}
+		lastCall := mgr.upgradeCalls[len(mgr.upgradeCalls)-1]
+		if !lastCall.Force || !lastCall.TakePreUpgradeSnapshot {
+			t.Fatalf("expected Force=true and TakePreUpgradeSnapshot=true, got %+v", lastCall)
+		}
+
+		humanOut, _, err := executeCLIRoot(t, deps, "--config", cfgFile, "--format", "human", "update", "--docker", "--force")
+		if err != nil {
+			t.Fatalf("flowsk update --docker --force human failed: %v", err)
+		}
+		if !strings.Contains(humanOut, "UPDATED") || strings.Contains(humanOut, "UP TO DATE") {
+			t.Fatalf("expected UPDATED badge (not UP TO DATE) in human output with --force, got:\n%s", humanOut)
+		}
+	}
+}
+
 func buildMockReexecBinary(t *testing.T, markerFile, binaryVersion string) []byte {
 	t.Helper()
 	payload := cli.SkillUpdateView{

@@ -37,6 +37,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/language"
 )
@@ -107,6 +108,16 @@ type Dependencies struct {
 
 	// QuestionRepo optionally provides clarification question persistence inside the active transaction scope.
 	QuestionRepo question.Repository
+
+	// TrackerRepo optionally provides external tracker persistence inside the active transaction scope.
+	TrackerRepo tracker.Repository
+
+	// TrackerRegistry optionally provides external tracker client adapters (such as ClickUp) for `flowsk.integrations.*`.
+	TrackerRegistry *tracker.Registry
+
+	// TrackerLocks optionally shares per-binding synchronization locks across ConnectRPC,
+	// background pollers, and Code Mode executions so concurrent syncs return ErrConflict without blocking.
+	TrackerLocks *tracker.BindingLocks
 
 	// KeyAllocator optionally allocates monotonic per-project task keys (`PROJ-N`) inside the active transaction scope.
 	KeyAllocator task.KeyAllocator
@@ -242,6 +253,15 @@ func (e *Engine) Execute(ctx context.Context, in ExecuteInput) (ExecuteOutput, e
 			scopedQuestionRepo := e.deps.QuestionRepo.WithScope(scope)
 			questionSvc = question.NewService(scopedQuestionRepo, reentrantTx)
 		}
+		var trackerSvc tracker.Service
+		if e.deps.TrackerRepo != nil && e.deps.TrackerRegistry != nil {
+			scopedTrackerRepo := e.deps.TrackerRepo.WithScope(scope)
+			trkSvc := tracker.NewService(scopedTrackerRepo, taskSvc, projSvc, reentrantTx, e.deps.TrackerRegistry).WithTryLockOnly()
+			if e.deps.TrackerLocks != nil {
+				trkSvc = trkSvc.WithBindingLocks(e.deps.TrackerLocks)
+			}
+			trackerSvc = trkSvc
+		}
 
 		rt := &scriptSession{
 			ctx:         txCtx,
@@ -253,6 +273,7 @@ func (e *Engine) Execute(ctx context.Context, in ExecuteInput) (ExecuteOutput, e
 			taskSvc:     taskSvc,
 			taskRepo:    scopedTaskRepo,
 			questionSvc: questionSvc,
+			trackerSvc:  trackerSvc,
 			snapshotMgr: e.deps.SnapshotManager,
 			dryRun:      in.DryRun,
 		}
@@ -537,6 +558,7 @@ type scriptSession struct {
 	taskSvc          task.Service
 	taskRepo         task.Repository
 	questionSvc      question.Service
+	trackerSvc       tracker.Service
 	snapshotMgr      SnapshotManager
 	dryRun           bool
 	pendingRestoreID string
@@ -1193,6 +1215,9 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			ObjectiveID:        objID,
 			ParentTaskID:       parentID,
 			ExternalID:         strField(m, "externalId", "external_id"),
+			ExternalProvider:   strField(m, "externalProvider", "external_provider"),
+			ExternalURL:        strField(m, "externalUrl", "external_url"),
+			ExternalStatus:     strField(m, "externalStatus", "external_status"),
 			Kind:               kind,
 			Title:              strField(m, "title", "name"),
 			Description:        strField(m, "description", "body"),
@@ -1295,6 +1320,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 					upd.ParentTaskID = &pt.ID
 				}
 			}
+			applyJSExternalPatchFields(&upd, m)
 			updated, uErr := s.taskSvc.UpdateTask(s.ctx, upd)
 			if uErr != nil {
 				s.throwErr(vm, uErr)
@@ -1369,6 +1395,9 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			ObjectiveID:        objID,
 			ParentTaskID:       parentID,
 			ExternalID:         extID,
+			ExternalProvider:   strField(m, "externalProvider", "external_provider"),
+			ExternalURL:        strField(m, "externalUrl", "external_url"),
+			ExternalStatus:     strField(m, "externalStatus", "external_status"),
 			Kind:               kind,
 			Title:              strField(m, "title", "name"),
 			Description:        strField(m, "description", "body"),
@@ -1483,6 +1512,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 				upd.AssigneeActorID = aid
 			}
 		}
+		applyJSExternalPatchFields(&upd, m)
 		updated, err := s.taskSvc.UpdateTask(s.ctx, upd)
 		if err != nil {
 			s.throwErr(vm, err)
@@ -2236,12 +2266,126 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		})
 	}))
 
+	integrationsObj := vm.NewObject()
+	_ = integrationsObj.Set("status", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.integrations.status"
+		if s.trackerSvc == nil {
+			s.throwErr(vm, errs.New(errs.ErrNotImplemented, op, "external tracker integrations are not configured in this sandbox"))
+		}
+		m := map[string]any{}
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			_, m = argPlainObject(vm, call, 0, op)
+		}
+		prov := tracker.ProviderClickUp
+		if rawProv := strField(m, "provider"); rawProv != "" {
+			parsedProv, pErr := tracker.ParseProviderKind(rawProv)
+			if pErr != nil {
+				s.throwErr(vm, pErr)
+			}
+			prov = parsedProv
+		}
+		var projIDPtr *uuid.UUID
+		if projRef := strField(m, "project", "projectId", "project_id"); projRef != "" {
+			p, pErr := s.resolveProject(projRef)
+			if pErr != nil {
+				s.throwErr(vm, pErr)
+			}
+			pid := p.ID
+			projIDPtr = &pid
+		}
+
+		var connVal any
+		connSummary, cErr := s.trackerSvc.GetConnection(s.ctx, s.wsID, prov)
+		if cErr == nil {
+			connVal = trackerConnectionSummaryMap(connSummary)
+		} else if !errors.Is(cErr, errs.ErrNotFound) {
+			s.throwErr(vm, cErr)
+		}
+
+		bindings, bErr := s.trackerSvc.ListProjectBindings(s.ctx, s.wsID, projIDPtr)
+		if bErr != nil {
+			s.throwErr(vm, bErr)
+		}
+		bindingMaps := make([]map[string]any, 0, len(bindings))
+		for _, b := range bindings {
+			if b.Provider != prov {
+				continue
+			}
+			bindingMaps = append(bindingMaps, trackerBindingMap(b))
+		}
+		return vm.ToValue(map[string]any{
+			"provider":   string(prov),
+			"connection": connVal,
+			"bindings":   bindingMaps,
+		})
+	}))
+	_ = integrationsObj.Set("sync", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.integrations.sync"
+		if s.trackerSvc == nil {
+			s.throwErr(vm, errs.New(errs.ErrNotImplemented, op, "external tracker integrations are not configured in this sandbox"))
+		}
+		m := map[string]any{}
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			_, m = argPlainObject(vm, call, 0, op)
+		}
+		prov := tracker.ProviderClickUp
+		if rawProv := strField(m, "provider"); rawProv != "" {
+			parsedProv, pErr := tracker.ParseProviderKind(rawProv)
+			if pErr != nil {
+				s.throwErr(vm, pErr)
+			}
+			prov = parsedProv
+		}
+		var projIDPtr *uuid.UUID
+		if projRef := strField(m, "project", "projectId", "project_id"); projRef != "" {
+			p, pErr := s.resolveProject(projRef)
+			if pErr != nil {
+				s.throwErr(vm, pErr)
+			}
+			pid := p.ID
+			projIDPtr = &pid
+		}
+		var bindingIDPtr *uuid.UUID
+		if bidRaw := strField(m, "bindingId", "binding_id"); bidRaw != "" {
+			bid, bidErr := uuid.Parse(bidRaw)
+			if bidErr != nil || bid == uuid.Nil {
+				s.throwErr(vm, errs.Validation(op, fmt.Sprintf("invalid bindingId %q: expected UUID", bidRaw)))
+			}
+			bindingIDPtr = &bid
+		}
+		effectiveDryRun := s.dryRun || boolField(m, "dryRun", "dry_run")
+
+		res, syncErr := s.trackerSvc.TriggerSync(s.ctx, tracker.TriggerSyncInput{
+			WorkspaceID: s.wsID,
+			Provider:    prov,
+			ProjectID:   projIDPtr,
+			BindingID:   bindingIDPtr,
+			DryRun:      effectiveDryRun,
+		})
+		if syncErr != nil {
+			s.throwErr(vm, syncErr)
+		}
+		if !effectiveDryRun && (res.Summary.Created > 0 || res.Summary.Updated > 0 || res.Summary.Pushed > 0 || res.Summary.Drifted > 0) {
+			s.mutations++
+		}
+		bindingMaps := make([]map[string]any, 0, len(res.Bindings))
+		for _, bs := range res.Bindings {
+			bindingMaps = append(bindingMaps, syncRunSummaryMap(bs))
+		}
+		return vm.ToValue(map[string]any{
+			"provider": string(prov),
+			"summary":  syncRunSummaryMap(res.Summary),
+			"bindings": bindingMaps,
+		})
+	}))
+
 	root := vm.NewObject()
 	_ = root.Set("projects", projectsObj)
 	_ = root.Set("goals", goalsObj)
 	_ = root.Set("objectives", goalsObj)
 	_ = root.Set("tasks", tasksObj)
 	_ = root.Set("questions", questionsObj)
+	_ = root.Set("integrations", integrationsObj)
 	_ = root.Set("snapshots", snapshotsObj)
 	_ = root.Set("search", s.hostFn(func(call goja.FunctionCall) goja.Value {
 		raw := optArgString(call, 0)
@@ -3070,25 +3214,31 @@ func (s *scriptSession) fullTaskMap(t task.Task) map[string]any {
 		}
 	}
 	return map[string]any{
-		"id":             t.ID.String(),
-		"key":            t.Key,
-		"kind":           string(t.Kind),
-		"externalId":     t.ExternalID,
-		"title":          t.Title,
-		"description":    t.Description,
-		"markdown":       markdown,
-		"status":         string(t.Status),
-		"state":          string(t.Status),
-		"priority":       int(t.Priority),
-		"tags":           tags,
-		"objective":      objKey,
-		"parent":         parentKey,
-		"assignee":       assignee,
-		"holder":         holder,
-		"blocked":        t.UnresolvedBlockerCount > 0 || t.Status == task.StatusBlocked,
-		"hasMarkdownDoc": t.HasMarkdownDoc,
-		"lastSignalAt":   lastSignalAt,
-		"acceptance":     acc,
+		"id":                      t.ID.String(),
+		"key":                     t.Key,
+		"kind":                    string(t.Kind),
+		"externalId":              t.ExternalID,
+		"externalProvider":        t.ExternalProvider,
+		"externalUrl":             t.ExternalURL,
+		"externalStatus":          t.ExternalStatus,
+		"externalUpdatedAt":       formatNullableTimeRFC3339(t.ExternalUpdatedAt),
+		"lastSyncedAt":            formatNullableTimeRFC3339(t.LastSyncedAt),
+		"externalUpstreamDrifted": t.ExternalUpstreamDrifted,
+		"title":                   t.Title,
+		"description":             t.Description,
+		"markdown":                markdown,
+		"status":                  string(t.Status),
+		"state":                   string(t.Status),
+		"priority":                int(t.Priority),
+		"tags":                    tags,
+		"objective":               objKey,
+		"parent":                  parentKey,
+		"assignee":                assignee,
+		"holder":                  holder,
+		"blocked":                 t.UnresolvedBlockerCount > 0 || t.Status == task.StatusBlocked,
+		"hasMarkdownDoc":          t.HasMarkdownDoc,
+		"lastSignalAt":            lastSignalAt,
+		"acceptance":              acc,
 	}
 }
 
@@ -3154,21 +3304,27 @@ func summaryMap(s task.CompactTaskSummary) map[string]any {
 		lastSignalAt = s.LastSignalAt.UTC().Format(time.RFC3339Nano)
 	}
 	return map[string]any{
-		"id":             s.ID.String(),
-		"key":            s.Key,
-		"kind":           string(s.Kind),
-		"externalId":     s.ExternalID,
-		"title":          s.Title,
-		"status":         string(s.Status),
-		"state":          string(s.Status),
-		"priority":       int(s.Priority),
-		"objective":      s.ObjectiveSlug,
-		"parent":         s.ParentKey,
-		"holder":         s.HolderHandle,
-		"tags":           tags,
-		"blocked":        s.UnresolvedBlockerCount > 0 || s.Status == task.StatusBlocked,
-		"hasMarkdownDoc": s.HasMarkdownDoc,
-		"lastSignalAt":   lastSignalAt,
+		"id":                      s.ID.String(),
+		"key":                     s.Key,
+		"kind":                    string(s.Kind),
+		"externalId":              s.ExternalID,
+		"externalProvider":        s.ExternalProvider,
+		"externalUrl":             s.ExternalURL,
+		"externalStatus":          s.ExternalStatus,
+		"externalUpdatedAt":       formatNullableTimeRFC3339(s.ExternalUpdatedAt),
+		"lastSyncedAt":            formatNullableTimeRFC3339(s.LastSyncedAt),
+		"externalUpstreamDrifted": s.ExternalUpstreamDrifted,
+		"title":                   s.Title,
+		"status":                  string(s.Status),
+		"state":                   string(s.Status),
+		"priority":                int(s.Priority),
+		"objective":               s.ObjectiveSlug,
+		"parent":                  s.ParentKey,
+		"holder":                  s.HolderHandle,
+		"tags":                    tags,
+		"blocked":                 s.UnresolvedBlockerCount > 0 || s.Status == task.StatusBlocked,
+		"hasMarkdownDoc":          s.HasMarkdownDoc,
+		"lastSignalAt":            lastSignalAt,
 	}
 }
 
@@ -3619,6 +3775,138 @@ func parseJSQuestionPriority(vm *goja.Runtime, fnName string, raw any) int32 {
 		}
 	}
 	panic(vm.NewTypeError(fmt.Sprintf("%s: priority must be 0..4 or one of none, urgent, high, medium, low", fnName)))
+}
+
+func applyJSExternalPatchFields(upd *task.UpdateTaskInput, m map[string]any) {
+	if upd == nil || m == nil {
+		return
+	}
+	if v, ok := hasRawMapString(m, "externalProvider", "external_provider"); ok {
+		trimmed := strings.TrimSpace(v)
+		upd.ExternalProvider = &trimmed
+	}
+	if v, ok := hasRawMapString(m, "externalUrl", "external_url"); ok {
+		trimmed := strings.TrimSpace(v)
+		upd.ExternalURL = &trimmed
+	}
+	if v, ok := hasRawMapString(m, "externalStatus", "external_status"); ok {
+		trimmed := strings.TrimSpace(v)
+		upd.ExternalStatus = &trimmed
+	}
+	if boolField(m, "acknowledgeExternalDrift", "acknowledge_external_drift") {
+		upd.AcknowledgeExternalDrift = true
+	}
+}
+
+func formatNullableTimeRFC3339(t *time.Time) any {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func trackerConnectionSummaryMap(c tracker.ConnectionSummary) map[string]any {
+	return map[string]any{
+		"id":                  c.ID.String(),
+		"workspaceId":         c.WorkspaceID.String(),
+		"provider":            string(c.Provider),
+		"displayName":         c.DisplayName,
+		"hasApiToken":         c.HasAPIToken,
+		"apiTokenHint":        c.APITokenHint,
+		"apiBaseUrl":          c.APIBaseURL,
+		"defaultTeamId":       c.DefaultTeamID,
+		"defaultTeamName":     c.DefaultTeamName,
+		"enabled":             c.Enabled,
+		"pollIntervalSeconds": c.PollIntervalSeconds,
+		"lastTestedAt":        formatNullableTimeRFC3339(c.LastTestedAt),
+		"lastError":           c.LastError,
+		"createdAt":           c.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"updatedAt":           c.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+func trackerBindingMap(b tracker.ProjectBinding) map[string]any {
+	var lastSummary any
+	if b.LastSyncSummary != nil {
+		lastSummary = syncRunSummaryMap(*b.LastSyncSummary)
+	}
+	return map[string]any{
+		"id":                 b.ID.String(),
+		"workspaceId":        b.WorkspaceID.String(),
+		"projectId":          b.ProjectID.String(),
+		"connectionId":       b.ConnectionID.String(),
+		"provider":           string(b.Provider),
+		"externalTeamId":     b.ExternalTeamID,
+		"externalSpaceId":    b.ExternalSpaceID,
+		"externalSpaceName":  b.ExternalSpaceName,
+		"externalFolderId":   b.ExternalFolderID,
+		"externalFolderName": b.ExternalFolderName,
+		"externalListId":     b.ExternalListID,
+		"externalListName":   b.ExternalListName,
+		"syncDirection":      string(b.SyncDirection),
+		"onlyAssignedToMe":   b.OnlyAssignedToMe,
+		"includeClosed":      b.IncludeClosed,
+		"statusMapping": map[string]any{
+			"pullMap": b.StatusMapping.Clone().PullMap,
+			"pushMap": b.StatusMapping.Clone().PushMap,
+		},
+		"lastCursorMs":    b.LastCursorMS,
+		"lastSyncedAt":    formatNullableTimeRFC3339(b.LastSyncedAt),
+		"lastSyncStatus":  string(b.LastSyncStatus),
+		"lastSyncSummary": lastSummary,
+		"lastSyncError":   b.LastSyncError,
+		"enabled":         b.Enabled,
+		"createdAt":       b.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"updatedAt":       b.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+func syncRunSummaryMap(s tracker.SyncRunSummary) map[string]any {
+	items := make([]map[string]any, 0, len(s.Items))
+	for _, it := range s.Items {
+		items = append(items, map[string]any{
+			"taskKey":     it.TaskKey,
+			"externalId":  it.ExternalID,
+			"externalUrl": it.ExternalURL,
+			"title":       it.Title,
+			"action":      it.Action,
+			"reason":      it.Reason,
+		})
+	}
+	return map[string]any{
+		"bindingId":   uuidToOptionalString(s.BindingID),
+		"projectId":   uuidToOptionalString(s.ProjectID),
+		"provider":    string(s.Provider),
+		"dryRun":      s.DryRun,
+		"fetched":     s.Fetched,
+		"created":     s.Created,
+		"updated":     s.Updated,
+		"pushed":      s.Pushed,
+		"drifted":     s.Drifted,
+		"skipped":     s.Skipped,
+		"errors":      s.Errors,
+		"startedAt":   s.StartedAt.UTC().Format(time.RFC3339Nano),
+		"completedAt": s.CompletedAt.UTC().Format(time.RFC3339Nano),
+		"items":       items,
+	}
+}
+
+func uuidToOptionalString(id uuid.UUID) string {
+	if id == uuid.Nil {
+		return ""
+	}
+	return id.String()
+}
+
+func boolField(m map[string]any, keys ...string) bool {
+	for _, k := range keys {
+		if raw, ok := m[k]; ok && raw != nil {
+			if b, okB := raw.(bool); okB {
+				return b
+			}
+		}
+	}
+	return false
 }
 
 func firstNonEmpty(vals ...string) string {

@@ -1,8 +1,9 @@
 // File ui_profiles_test.go verifies the loopback Web UI dynamic profile
 // router (`GET /api/ui-profiles`, `POST /api/ui-profiles/select`), server-side
-// Bearer token injection on outbound proxy hops, live ConnectRPC + SSE
-// switching between local SQLite and remote servers, unreachable-target
-// rollback, zero secret/host-path leakage, and `403` enforcement on `serve --ui`.
+// Bearer token injection on outbound proxy hops, in-memory remote `/api/ui-auth`
+// unlock/logout flows, live ConnectRPC + SSE switching between local SQLite and
+// remote servers, unreachable-target rollback, zero secret/host-path leakage,
+// and `403` enforcement on `serve --ui`.
 package app_test
 
 import (
@@ -644,6 +645,10 @@ func TestUIProfileInitialRemoteStartup(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(listRaw, "REMINI") {
 		t.Fatalf("initial remote ListProjects status=%d body=%s", status, listRaw)
 	}
+	trkStatus, trkRaw := callUIConnectJSON(t, uiURL, "/flowsk.tracker.v1.TrackerService/ListConnections", `{"workspaceId":"`+boot.WorkspaceID+`"}`, boot.WorkspaceID)
+	if trkStatus != http.StatusOK || !strings.HasPrefix(strings.TrimSpace(trkRaw), "{") {
+		t.Fatalf("initial remote TrackerService/ListConnections status=%d body=%s", trkStatus, trkRaw)
+	}
 
 	// Switch lazily to "local" SQLite
 	swReq, _ := http.NewRequest(http.MethodPost, uiURL+"/api/ui-profiles/select", strings.NewReader(`{"name":"local"}`))
@@ -676,6 +681,10 @@ func TestUIProfileInitialRemoteStartup(t *testing.T) {
 	if statusLoc != http.StatusOK || !strings.Contains(rawLoc, "LOCINI") {
 		t.Fatalf("after switch ListProjects status=%d body=%s", statusLoc, rawLoc)
 	}
+	trkStatusLoc, trkRawLoc := callUIConnectJSON(t, uiURL, "/flowsk.tracker.v1.TrackerService/ListConnections", `{"workspaceId":"`+bootLocal.WorkspaceID+`"}`, bootLocal.WorkspaceID)
+	if trkStatusLoc != http.StatusOK || !strings.HasPrefix(strings.TrimSpace(trkRawLoc), "{") {
+		t.Fatalf("after switch TrackerService/ListConnections status=%d body=%s", trkStatusLoc, trkRawLoc)
+	}
 
 	stopUI()
 	stopRemote()
@@ -684,5 +693,371 @@ func TestUIProfileInitialRemoteStartup(t *testing.T) {
 	}
 	if rErr := <-remErrCh; rErr != nil {
 		t.Fatalf("remote shutdown error: %v", rErr)
+	}
+}
+
+func TestUIProfileRemoteAuthUnlockLoopFixed(t *testing.T) {
+	t.Setenv("FLOWSK_AUTH_TOKEN", "")
+	t.Setenv("FLOWSK_SERVER_URL", "")
+	t.Setenv("FLOWSK_PROFILE", "")
+
+	tmpRoot := t.TempDir()
+	localHome := filepath.Join(tmpRoot, "local-home")
+	remoteDir := filepath.Join(tmpRoot, "remote-home")
+	if err := os.MkdirAll(localHome, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(remoteDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLOWSK_HOME", localHome)
+
+	localDB := filepath.Join(localHome, "flowsk.db")
+	remoteDB := filepath.Join(remoteDir, "remote.db")
+
+	seedRT := app.NewRuntime()
+	t.Cleanup(func() { _ = seedRT.Close() })
+	seedSingleProjectForUIProfileTest(t, seedRT, localDB, "LOCTOK", "Local Unprotected")
+	seedSingleProjectForUIProfileTest(t, seedRT, remoteDB, "REMTOK", "Remote Protected")
+
+	remoteSecret := "secret-remote-tok"
+	remoteAddr := allocateLoopbackAddr(t)
+	remoteURL := "http://" + remoteAddr
+	remoteRT := app.NewRuntime()
+	t.Cleanup(func() { _ = remoteRT.Close() })
+
+	srvCtx, stopRemote := context.WithCancel(context.Background())
+	defer stopRemote()
+
+	remoteCfgPath := filepath.Join(remoteDir, "config.yaml")
+	if err := os.WriteFile(remoteCfgPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remoteErrCh := make(chan error, 1)
+	go func() {
+		cmd := cli.NewRootCommand(remoteRT.CLIDependencies())
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetArgs([]string{
+			"--config", remoteCfgPath,
+			"--auth-token", remoteSecret,
+			"serve",
+			"--listen", remoteAddr,
+			"--db-driver", "sqlite",
+			"--db-dsn", remoteDB,
+			"--volume-dir", remoteDir,
+			"--ui",
+		})
+		remoteErrCh <- cmd.ExecuteContext(srvCtx)
+	}()
+	waitHealthy(t, remoteURL)
+
+	remCfgReq, _ := http.NewRequest(http.MethodGet, remoteURL+"/api/ui-config", nil)
+	remCfgReq.Header.Set("Authorization", "Bearer "+remoteSecret)
+	remCfgResp, err := http.DefaultClient.Do(remCfgReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var remBootCfg struct {
+		InstanceID string `json:"instanceId"`
+	}
+	if err := json.NewDecoder(remCfgResp.Body).Decode(&remBootCfg); err != nil {
+		_ = remCfgResp.Body.Close()
+		t.Fatal(err)
+	}
+	_ = remCfgResp.Body.Close()
+	if remBootCfg.InstanceID == "" {
+		t.Fatalf("expected non-empty remote instanceId")
+	}
+
+	cfgPath := filepath.Join(localHome, "config.yaml")
+	store := config.ProfileStore{
+		ActiveProfile: "local",
+		Profiles: map[string]config.ProfileConfig{
+			"local": {
+				Kind:      config.ProfileKindLocal,
+				DBPath:    localDB,
+				Workspace: "default",
+				Actor:     "local-op",
+			},
+			"remote": {
+				Kind:      config.ProfileKindRemote,
+				ServerURL: remoteURL,
+				AuthToken: "",
+				Workspace: "default",
+				Actor:     "remote-op",
+			},
+		},
+	}
+	if err := config.SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatal(err)
+	}
+
+	uiAddr := allocateLoopbackAddr(t)
+	uiURL := "http://" + uiAddr
+	uiRT := app.NewRuntime()
+	t.Cleanup(func() { _ = uiRT.Close() })
+
+	uiCtx, stopUI := context.WithCancel(context.Background())
+	defer stopUI()
+	uiErrCh := make(chan error, 1)
+	go func() {
+		cmd := cli.NewRootCommand(uiRT.CLIDependencies())
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetArgs([]string{"--config", cfgPath, "ui", "--listen", uiAddr, "--no-open"})
+		uiErrCh <- cmd.ExecuteContext(uiCtx)
+	}()
+	waitHealthy(t, uiURL)
+
+	// Switch to remote profile configured without auth-token.
+	selReq, _ := http.NewRequest(http.MethodPost, uiURL+"/api/ui-profiles/select", strings.NewReader(`{"name":"remote"}`))
+	selReq.Header.Set("Content-Type", "application/json")
+	selReq.Header.Set("Origin", uiURL)
+	selResp, err := http.DefaultClient.Do(selReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = selResp.Body.Close()
+	if selResp.StatusCode != http.StatusOK {
+		t.Fatalf("switch to remote status = %d, want 200", selResp.StatusCode)
+	}
+
+	// Unauthenticated /api/ui-config must prompt unlock without leaking workspaceId/actorId/instanceId.
+	lockedCfgResp, err := http.Get(uiURL + "/api/ui-config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockedRaw, _ := io.ReadAll(lockedCfgResp.Body)
+	_ = lockedCfgResp.Body.Close()
+	var lockedCfg struct {
+		InstanceID    string `json:"instanceId"`
+		WorkspaceID   string `json:"workspaceId"`
+		ActorID       string `json:"actorId"`
+		AuthRequired  bool   `json:"authRequired"`
+		Authenticated bool   `json:"authenticated"`
+	}
+	if err := json.Unmarshal(lockedRaw, &lockedCfg); err != nil {
+		t.Fatalf("decode locked /api/ui-config: %v (%s)", err, string(lockedRaw))
+	}
+	if !lockedCfg.AuthRequired || lockedCfg.Authenticated || lockedCfg.WorkspaceID != "" || lockedCfg.ActorID != "" || lockedCfg.InstanceID != "" {
+		t.Fatalf("expected locked /api/ui-config with authRequired=true, authenticated=false, empty IDs; got %+v (%s)", lockedCfg, string(lockedRaw))
+	}
+
+	// Locked proxy must not authenticate ConnectRPC calls.
+	unauthRPCStatus, _ := callUIConnectJSON(t, uiURL, "/flowsk.project.v1.ProjectService/ListProjects", `{"workspaceId":"default"}`, "default")
+	if unauthRPCStatus != http.StatusUnauthorized {
+		t.Fatalf("locked proxied ListProjects status = %d, want 401", unauthRPCStatus)
+	}
+
+	// Wrong token -> 401; empty token -> 401.
+	for _, badBody := range []string{`{"token":"wrong-token"}`, `{"token":"   "}`} {
+		badReq, _ := http.NewRequest(http.MethodPost, uiURL+"/api/ui-auth", strings.NewReader(badBody))
+		badReq.Header.Set("Content-Type", "application/json")
+		badReq.Header.Set("Origin", uiURL)
+		badResp, err := http.DefaultClient.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badRaw, _ := io.ReadAll(badResp.Body)
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("POST /api/ui-auth (%s) status = %d, want 401 (body=%s)", badBody, badResp.StatusCode, string(badRaw))
+		}
+	}
+
+	// Correct token -> 200 {"authenticated": true} and in-memory session storage only.
+	okReq, _ := http.NewRequest(http.MethodPost, uiURL+"/api/ui-auth", strings.NewReader(`{"token":"`+remoteSecret+`"}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("Origin", uiURL)
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okRaw, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/ui-auth valid status = %d, want 200 (body=%s)", okResp.StatusCode, string(okRaw))
+	}
+	if okResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options=nosniff, got %q", okResp.Header.Get("X-Content-Type-Options"))
+	}
+	var authOut struct {
+		Authenticated bool `json:"authenticated"`
+	}
+	if err := json.Unmarshal(okRaw, &authOut); err != nil || !authOut.Authenticated {
+		t.Fatalf("expected authenticated=true from POST /api/ui-auth, got %s (%v)", string(okRaw), err)
+	}
+
+	// Verify config.yaml and GET /api/ui-profiles never persist or expose the secret token, while hasAuth flips to true.
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cfgBytes), remoteSecret) {
+		t.Fatalf("SECURITY: session token must NOT be persisted to config.yaml")
+	}
+	profResp, err := http.Get(uiURL + "/api/ui-profiles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profRaw, _ := io.ReadAll(profResp.Body)
+	_ = profResp.Body.Close()
+	if strings.Contains(string(profRaw), remoteSecret) {
+		t.Fatalf("SECURITY: /api/ui-profiles leaked session token: %s", string(profRaw))
+	}
+	var profList uiProfilesResponseJSON
+	if err := json.Unmarshal(profRaw, &profList); err != nil {
+		t.Fatal(err)
+	}
+	var remoteHasAuth bool
+	for _, p := range profList.Profiles {
+		if p.Name == "remote" && p.HasAuth {
+			remoteHasAuth = true
+		}
+	}
+	if !remoteHasAuth {
+		t.Fatalf("expected remote profile hasAuth=true after unlock, got %+v", profList.Profiles)
+	}
+
+	// Subsequent GET /api/ui-config returns authenticated=true + workspaceId + instanceId!
+	unlockedCfgResp, err := http.Get(uiURL + "/api/ui-config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockedRaw, _ := io.ReadAll(unlockedCfgResp.Body)
+	_ = unlockedCfgResp.Body.Close()
+	var unlockedCfg struct {
+		InstanceID    string `json:"instanceId"`
+		WorkspaceID   string `json:"workspaceId"`
+		ActorHandle   string `json:"actorHandle"`
+		AuthRequired  bool   `json:"authRequired"`
+		Authenticated bool   `json:"authenticated"`
+	}
+	if err := json.Unmarshal(unlockedRaw, &unlockedCfg); err != nil {
+		t.Fatalf("decode unlocked /api/ui-config: %v (%s)", err, string(unlockedRaw))
+	}
+	if !unlockedCfg.Authenticated || !unlockedCfg.AuthRequired || unlockedCfg.WorkspaceID == "" || unlockedCfg.InstanceID != remBootCfg.InstanceID {
+		t.Fatalf("expected authenticated remote /api/ui-config with instanceId=%q, got %+v", remBootCfg.InstanceID, unlockedCfg)
+	}
+
+	// Proxied ConnectRPC + SSE succeed without browser Authorization header.
+	regStatus, regRaw := callUIConnectJSON(t, uiURL, "/flowsk.workspace.v1.WorkspaceService/RegisterActor", `{"workspaceId":"`+unlockedCfg.WorkspaceID+`","kind":"ACTOR_KIND_HUMAN","handle":"`+unlockedCfg.ActorHandle+`","displayName":"`+unlockedCfg.ActorHandle+`"}`, unlockedCfg.WorkspaceID)
+	if regStatus != http.StatusOK {
+		t.Fatalf("unlocked RegisterActor status=%d body=%s", regStatus, regRaw)
+	}
+	var regParsed struct {
+		Actor struct {
+			ID string `json:"id"`
+		} `json:"actor"`
+	}
+	if err := json.Unmarshal([]byte(regRaw), &regParsed); err != nil || regParsed.Actor.ID == "" {
+		t.Fatalf("parse unlocked RegisterActor: err=%v raw=%s", err, regRaw)
+	}
+	listStatus, listRaw := callUIConnectJSON(t, uiURL, "/flowsk.project.v1.ProjectService/ListProjects", `{"workspaceId":"`+unlockedCfg.WorkspaceID+`","actorId":"`+regParsed.Actor.ID+`"}`, unlockedCfg.WorkspaceID)
+	if listStatus != http.StatusOK || !strings.Contains(listRaw, "REMTOK") {
+		t.Fatalf("unlocked ListProjects status=%d body=%s", listStatus, listRaw)
+	}
+	verifyLiveSSEConnected(t, uiURL, unlockedCfg.WorkspaceID)
+
+	// DELETE /api/ui-auth clears session token -> /api/ui-config returns authenticated=false again.
+	delReq, _ := http.NewRequest(http.MethodDelete, uiURL+"/api/ui-auth", nil)
+	delReq.Header.Set("Origin", uiURL)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delRaw, _ := io.ReadAll(delResp.Body)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK || !strings.Contains(string(delRaw), `"authenticated":false`) {
+		t.Fatalf("DELETE /api/ui-auth status=%d body=%s", delResp.StatusCode, string(delRaw))
+	}
+
+	relockedResp, err := http.Get(uiURL + "/api/ui-config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relockedRaw, _ := io.ReadAll(relockedResp.Body)
+	_ = relockedResp.Body.Close()
+	var relockedCfg struct {
+		InstanceID    string `json:"instanceId"`
+		WorkspaceID   string `json:"workspaceId"`
+		AuthRequired  bool   `json:"authRequired"`
+		Authenticated bool   `json:"authenticated"`
+	}
+	if err := json.Unmarshal(relockedRaw, &relockedCfg); err != nil {
+		t.Fatal(err)
+	}
+	if !relockedCfg.AuthRequired || relockedCfg.Authenticated || relockedCfg.WorkspaceID != "" || relockedCfg.InstanceID != "" {
+		t.Fatalf("expected relocked /api/ui-config after DELETE /api/ui-auth, got %+v", relockedCfg)
+	}
+	relockedRPC, _ := callUIConnectJSON(t, uiURL, "/flowsk.project.v1.ProjectService/ListProjects", `{"workspaceId":"default"}`, "default")
+	if relockedRPC != http.StatusUnauthorized {
+		t.Fatalf("after DELETE /api/ui-auth ListProjects status = %d, want 401", relockedRPC)
+	}
+
+	// Re-unlock, then mutate remote.AuthToken on disk and verify sync clears session token.
+	reOkReq, _ := http.NewRequest(http.MethodPost, uiURL+"/api/ui-auth", strings.NewReader(`{"token":"`+remoteSecret+`"}`))
+	reOkReq.Header.Set("Content-Type", "application/json")
+	reOkReq.Header.Set("Origin", uiURL)
+	reOkResp, err := http.DefaultClient.Do(reOkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reOkResp.Body.Close()
+	if reOkResp.StatusCode != http.StatusOK {
+		t.Fatalf("re-unlock POST /api/ui-auth status = %d, want 200", reOkResp.StatusCode)
+	}
+
+	store.Profiles["remote"] = config.ProfileConfig{
+		Kind:      config.ProfileKindRemote,
+		ServerURL: remoteURL,
+		AuthToken: "changed-wrong-token",
+		Workspace: "default",
+		Actor:     "remote-op",
+	}
+	if err := config.SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatal(err)
+	}
+	syncResp, err := http.Get(uiURL + "/api/ui-profiles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = syncResp.Body.Close()
+
+	afterSyncCfgResp, err := http.Get(uiURL + "/api/ui-config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterSyncCfg struct {
+		AuthRequired  bool `json:"authRequired"`
+		Authenticated bool `json:"authenticated"`
+	}
+	_ = json.NewDecoder(afterSyncCfgResp.Body).Decode(&afterSyncCfg)
+	_ = afterSyncCfgResp.Body.Close()
+	if !afterSyncCfg.AuthRequired || afterSyncCfg.Authenticated {
+		t.Fatalf("expected syncProfilesFromDiskLocked to clear session token when AuthToken changed, got %+v", afterSyncCfg)
+	}
+
+	// Stop remote server and verify POST /api/ui-auth returns 502 Bad Gateway.
+	stopRemote()
+	if rErr := <-remoteErrCh; rErr != nil {
+		t.Fatalf("remote shutdown error: %v", rErr)
+	}
+	downReq, _ := http.NewRequest(http.MethodPost, uiURL+"/api/ui-auth", strings.NewReader(`{"token":"`+remoteSecret+`"}`))
+	downReq.Header.Set("Content-Type", "application/json")
+	downReq.Header.Set("Origin", uiURL)
+	downResp, err := http.DefaultClient.Do(downReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = downResp.Body.Close()
+	if downResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("POST /api/ui-auth with unreachable upstream status = %d, want 502", downResp.StatusCode)
+	}
+
+	stopUI()
+	if uErr := <-uiErrCh; uErr != nil {
+		t.Fatalf("UI shutdown error: %v", uErr)
 	}
 }
