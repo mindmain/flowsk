@@ -29,6 +29,8 @@ import {
   TaskPriority,
   TaskRelationModel,
   TaskStatus,
+  UiProfileSummaryModel,
+  UpdateStatusModel,
   ViewMode,
   WorkflowStateModel,
   WorkspaceModel,
@@ -61,6 +63,14 @@ export interface FlowskState {
   readonly authError: string | null;
   readonly errorBanner: string | null;
   readonly toastMessage: string | null;
+  readonly updateStatus: UpdateStatusModel | null;
+  readonly dismissedUpdateVersion: string | null;
+  readonly instanceId: string;
+  readonly serverVersion: string;
+  readonly uiProfiles: readonly UiProfileSummaryModel[];
+  readonly activeProfileName: string;
+  readonly profileSwitchingEnabled: boolean;
+  readonly switchingProfile: boolean;
   readonly darkMode: boolean;
   readonly nowMs: number;
 
@@ -124,6 +134,14 @@ const INITIAL_STATE: FlowskState = {
   authError: null,
   errorBanner: null,
   toastMessage: null,
+  updateStatus: null,
+  dismissedUpdateVersion: null,
+  instanceId: '',
+  serverVersion: '',
+  uiProfiles: [],
+  activeProfileName: '',
+  profileSwitchingEnabled: false,
+  switchingProfile: false,
   darkMode: true,
   nowMs: Date.now(),
 
@@ -715,6 +733,30 @@ export const FlowskStore = signalStore(
         .sort((a, b) => a.child.keyPrefix.localeCompare(b.child.keyPrefix));
     });
 
+    const showUpdateBanner = computed(() => {
+      if (store.authRequired()) {
+        return false;
+      }
+      const status = store.updateStatus();
+      return Boolean(
+        status?.updateAvailable &&
+          status.latestVersion &&
+          status.latestVersion !== store.dismissedUpdateVersion(),
+      );
+    });
+
+    const activeUiProfile = computed<UiProfileSummaryModel | null>(() => {
+      const activeName = store.activeProfileName();
+      const profiles = store.uiProfiles();
+      if (activeName) {
+        const match = profiles.find((p) => p.name === activeName);
+        if (match) {
+          return match;
+        }
+      }
+      return profiles.find((p) => p.active) ?? null;
+    });
+
     return {
       visibleProjects,
       activeProject,
@@ -746,6 +788,8 @@ export const FlowskStore = signalStore(
       openObjectivesWithProgress,
       unlinkedProjectTasks,
       selectedTask,
+      showUpdateBanner,
+      activeUiProfile,
     };
   }),
   withMethods((store) => {
@@ -807,6 +851,12 @@ export const FlowskStore = signalStore(
                     authRequired: true,
                     authError: 'Session authentication required. Enter your Flowsk token to continue.',
                     streamStatus: 'paused',
+                    updateStatus: null,
+                    instanceId: '',
+                    serverVersion: '',
+                    uiProfiles: [],
+                    activeProfileName: '',
+                    profileSwitchingEnabled: false,
                     questions: [],
                     questionObjectiveFilterId: 'all',
                   });
@@ -845,6 +895,12 @@ export const FlowskStore = signalStore(
           authRequired: true,
           authError: 'Authentication required. Enter your Flowsk server token to continue.',
           streamStatus: 'paused',
+          updateStatus: null,
+          instanceId: '',
+          serverVersion: '',
+          uiProfiles: [],
+          activeProfileName: '',
+          profileSwitchingEnabled: false,
           questions: [],
           questionObjectiveFilterId: 'all',
         });
@@ -1036,6 +1092,12 @@ export const FlowskStore = signalStore(
                   workspaceSlug: wsSlug,
                   actorHandle: handle,
                   streamStatus: 'paused',
+                  updateStatus: null,
+                  instanceId: '',
+                  serverVersion: '',
+                  uiProfiles: [],
+                  activeProfileName: '',
+                  profileSwitchingEnabled: false,
                   questions: [],
                   questionObjectiveFilterId: 'all',
                 });
@@ -1135,6 +1197,8 @@ export const FlowskStore = signalStore(
                   authRequired: false,
                   authError: null,
                   nowMs: Date.now(),
+                  instanceId: res.boot.instanceId?.trim() ?? '',
+                  serverVersion: res.boot.serverVersion?.trim() ?? '',
                   workspaceId: res.actor.workspaceId,
                   workspaceSlug: res.resolvedSlug || 'default',
                   actorId: res.actor.id,
@@ -1156,6 +1220,8 @@ export const FlowskStore = signalStore(
                   actorHandle: res.actor.handle,
                   enabled: store.liveStreamEnabled(),
                 });
+                loadUpdateStatus();
+                loadUiProfiles();
               },
               error: (err: unknown) => {
                 if (!handlePotentialAuthError(err)) {
@@ -1167,6 +1233,119 @@ export const FlowskStore = signalStore(
                     errorBanner: extractErrorMessage(err),
                   });
                 }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const loadUpdateStatus = rxMethod<void>(
+      pipe(
+        switchMap(() => {
+          if (store.authRequired()) {
+            return EMPTY;
+          }
+          return rpc.fetchUiUpdateStatus().pipe(
+            catchError(() => EMPTY),
+            tapResponse({
+              next: (status) => {
+                patchState(store, { updateStatus: status });
+              },
+              error: () => {
+                // Silently ignore offline or older-server errors without raising UI error banners.
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const loadUiProfiles = rxMethod<void>(
+      pipe(
+        switchMap(() => {
+          if (store.authRequired()) {
+            return EMPTY;
+          }
+          return rpc.fetchUiProfiles().pipe(
+            catchError(() => EMPTY),
+            tapResponse({
+              next: (res) => {
+                patchState(store, {
+                  uiProfiles: res.profiles ?? [],
+                  activeProfileName: (res.activeProfile ?? '').trim(),
+                  profileSwitchingEnabled: Boolean(res.switchingEnabled),
+                });
+              },
+              error: () => {
+                // Ignore cleanly for legacy backends without `/api/ui-profiles`.
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const switchUiProfile = rxMethod<{ name: string; persist?: boolean }>(
+      pipe(
+        concatMap(({ name, persist }) => {
+          const trimmed = name.trim();
+          if (!trimmed || !store.profileSwitchingEnabled() || store.switchingProfile()) {
+            return EMPTY;
+          }
+          const persistOnly = trimmed === store.activeProfileName() && Boolean(persist);
+          if (trimmed === store.activeProfileName() && !persist) {
+            return EMPTY;
+          }
+          patchState(store, { switchingProfile: true, errorBanner: null });
+          return rpc.selectUiProfile(trimmed, Boolean(persist)).pipe(
+            tapResponse({
+              next: (res) => {
+                if (persistOnly) {
+                  patchState(store, {
+                    switchingProfile: false,
+                    toastMessage: `Saved "${res.activeProfile}" as CLI default`,
+                  });
+                  loadUiProfiles();
+                  return;
+                }
+                pendingStreamSync = false;
+                pendingStreamEvent = null;
+                connectLiveStream({ workspaceId: '', actorHandle: '', enabled: false });
+                patchState(store, {
+                  switchingProfile: false,
+                  activeProfileName: res.activeProfile,
+                  selectedTaskId: null,
+                  selectedTaskComments: [],
+                  selectedTaskRelations: [],
+                  selectedTaskMarkdown: '',
+                  selectedTaskMarkdownLoading: false,
+                  activeProjectId: null,
+                  activeProjectMarkdown: '',
+                  activeProjectMarkdownLoading: false,
+                  projects: [],
+                  projectBindings: [],
+                  workflowStates: [],
+                  objectives: [],
+                  workspaceTasks: [],
+                  questions: [],
+                  liveEvents: [],
+                  updateStatus: null,
+                  orphanReport: EMPTY_ORPHAN_REPORT,
+                  lastPruneResult: null,
+                  objectiveFilterId: 'all',
+                  questionObjectiveFilterId: 'all',
+                  toastMessage: res.persisted
+                    ? `Switched to "${res.activeProfile}" (CLI default saved)`
+                    : `Switched to "${res.activeProfile}"`,
+                });
+                bootstrap();
+              },
+              error: (err: unknown) => {
+                patchState(store, {
+                  switchingProfile: false,
+                  errorBanner: extractErrorMessage(err),
+                });
               },
             }),
           );
@@ -2384,6 +2563,9 @@ export const FlowskStore = signalStore(
 
     return {
       bootstrap,
+      loadUpdateStatus,
+      loadUiProfiles,
+      switchUiProfile,
       authenticateSession,
       refreshProjectContext,
       loadTaskInspector,
@@ -2534,6 +2716,41 @@ export const FlowskStore = signalStore(
         patchState(store, { toastMessage: null });
       },
 
+      notifyToast(message: string): void {
+        const trimmed = message.trim();
+        if (!trimmed) {
+          return;
+        }
+        patchState(store, { toastMessage: trimmed });
+      },
+
+      dismissUpdateBanner(version: string): void {
+        const trimmed = version.trim();
+        if (!trimmed) {
+          return;
+        }
+        if (isPlatformBrowser(platformId)) {
+          try {
+            localStorage.setItem('flowsk.dismissedUpdateVersion', trimmed);
+          } catch {
+            // Ignore storage restrictions cleanly
+          }
+        }
+        patchState(store, { dismissedUpdateVersion: trimmed });
+      },
+
+      initUpdatePrefsFromPlatform(): void {
+        if (!isPlatformBrowser(platformId)) {
+          return;
+        }
+        try {
+          const dismissed = localStorage.getItem('flowsk.dismissedUpdateVersion')?.trim() || null;
+          patchState(store, { dismissedUpdateVersion: dismissed });
+        } catch {
+          // Ignore storage restrictions cleanly
+        }
+      },
+
       toggleDarkMode(): void {
         const next = !store.darkMode();
         patchState(store, { darkMode: next });
@@ -2568,6 +2785,12 @@ export const FlowskStore = signalStore(
           store.tickNow();
         }, 15_000);
 
+        const updateCheckClockId = setInterval(() => {
+          if (!store.authRequired() && store.initialized()) {
+            store.loadUpdateStatus();
+          }
+        }, 60 * 60 * 1000);
+
         let toastTimer: ReturnType<typeof setTimeout> | null = null;
         effect(() => {
           const currentToast = store.toastMessage();
@@ -2585,6 +2808,7 @@ export const FlowskStore = signalStore(
 
         destroyRef.onDestroy(() => {
           clearInterval(leaseClockId);
+          clearInterval(updateCheckClockId);
           if (toastTimer !== null) {
             clearTimeout(toastTimer);
             toastTimer = null;
@@ -2593,6 +2817,7 @@ export const FlowskStore = signalStore(
       }
 
       store.initThemeFromPlatform();
+      store.initUpdatePrefsFromPlatform();
       store.bootstrap();
     },
   }),

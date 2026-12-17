@@ -48,6 +48,8 @@ export interface LiveStreamEventModel {
 }
 
 export interface RuntimeBootstrapConfig {
+  readonly instanceId?: string;
+  readonly serverVersion?: string;
   readonly workspaceId?: string;
   readonly workspaceSlug: string;
   readonly projectSlug?: string;
@@ -55,6 +57,45 @@ export interface RuntimeBootstrapConfig {
   readonly actorHandle?: string;
   readonly authRequired?: boolean;
   readonly authenticated?: boolean;
+}
+
+export interface UpdateStatusModel {
+  readonly currentVersion: string;
+  readonly latestVersion?: string;
+  readonly updateAvailable: boolean;
+  readonly releaseUrl?: string;
+  readonly deploymentMode?: 'local' | 'docker' | string;
+  readonly upgradeCommands?: readonly string[];
+  readonly checkedAt?: string;
+  readonly lastError?: string;
+  readonly disabled?: boolean;
+}
+
+export type UiProfileKind = 'local' | 'docker' | 'remote' | string;
+
+/** Sanitized instance profile descriptor returned by `GET /api/ui-profiles`. */
+export interface UiProfileSummaryModel {
+  readonly name: string;
+  readonly kind: UiProfileKind;
+  readonly serverUrl?: string;
+  readonly instanceId?: string;
+  readonly workspace?: string;
+  readonly active: boolean;
+  readonly hasAuth: boolean;
+}
+
+/** Response payload for `GET /api/ui-profiles`. */
+export interface UiProfilesStateModel {
+  readonly switchingEnabled: boolean;
+  readonly activeProfile: string;
+  readonly profiles: readonly UiProfileSummaryModel[];
+}
+
+/** Response payload returned by `POST /api/ui-profiles/select`. */
+export interface UiProfileSelectResultModel {
+  readonly activeProfile: string;
+  readonly persisted: boolean;
+  readonly profile: UiProfileSummaryModel;
 }
 
 export interface ProjectBindingModel {

@@ -1,4 +1,5 @@
-import { ChangeDetectionStrategy, Component, computed, inject, output, signal } from '@angular/core';
+import { isPlatformBrowser } from '@angular/common';
+import { ChangeDetectionStrategy, Component, DestroyRef, PLATFORM_ID, computed, inject, output, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import {
   CANONICAL_STATUS_COLUMNS,
@@ -7,6 +8,7 @@ import {
   ProjectHierarchyNode,
   TaskPriority,
   TaskStatus,
+  UiProfileSummaryModel,
   isObjectiveOpen,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
@@ -23,6 +25,47 @@ import { FlowskStore } from '../../core/store/flowsk.store';
       <!-- Top Row: Project Selector, Subproject Breadcrumbs, Live Stream Pill, View Switcher & Primary Actions -->
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <!-- Instance / Profile Switcher (loopback flowsk ui) or Read-Only Instance Badge -->
+          @if (store.profileSwitchingEnabled() && store.uiProfiles().length > 0) {
+            <div class="flex items-center gap-1.5">
+              <span class="text-[11px] font-medium text-zinc-400 dark:text-zinc-500 hidden sm:inline">
+                Instance
+              </span>
+              <select
+                aria-label="Select active Flowsk profile"
+                [value]="store.activeProfileName()"
+                [disabled]="store.switchingProfile()"
+                (change)="onProfileSelect($event)"
+                class="px-2 py-1 rounded-md text-xs font-medium bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600 max-w-[190px] disabled:opacity-50 font-mono"
+              >
+                @for (prof of store.uiProfiles(); track prof.name) {
+                  <option [value]="prof.name" [selected]="prof.name === store.activeProfileName()">
+                    {{ formatProfileOption(prof) }}
+                  </option>
+                }
+              </select>
+              @if (store.switchingProfile()) {
+                <span class="text-[10px] text-zinc-400 animate-pulse">Switching…</span>
+              } @else if (store.uiProfiles().length > 1 && store.activeProfileName()) {
+                <button
+                  type="button"
+                  (click)="persistActiveProfile()"
+                  class="text-[10px] px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors"
+                  title="Persist '{{ store.activeProfileName() }}' as active-profile in ~/.flowsk/config.yaml for CLI commands"
+                >
+                  Set default
+                </button>
+              }
+            </div>
+          } @else if (readOnlyInstanceLabel(); as instanceLabel) {
+            <span
+              class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-zinc-100/80 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400"
+              [title]="readOnlyInstanceTitle()"
+            >
+              {{ instanceLabel }}
+            </span>
+          }
+
           <!-- Global Project & Subproject Selector -->
           <div class="flex items-center gap-1.5">
             <span class="text-[11px] font-medium text-zinc-400 dark:text-zinc-500 hidden sm:inline">
@@ -94,11 +137,102 @@ import { FlowskStore } from '../../core/store/flowsk.store';
         </div>
 
         <div class="flex items-center gap-2">
+          <!-- Update Available Notification Pill & Upgrade Commands Popover -->
+          @if (store.showUpdateBanner()) {
+            @if (store.updateStatus(); as status) {
+              <div class="relative">
+                <button
+                  type="button"
+                  (click)="toggleUpdatePopover()"
+                  [attr.aria-expanded]="updateOpen()"
+                  class="px-2.5 py-1 rounded-md border border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 text-[11px] font-medium flex items-center gap-1.5 transition-colors"
+                  title="Update available: {{ status.currentVersion }} → {{ status.latestVersion }}"
+                >
+                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                  <span>↑ {{ status.latestVersion }}</span>
+                </button>
+
+                @if (updateOpen()) {
+                  <div
+                    class="absolute right-0 mt-1.5 w-96 max-w-[calc(100vw-2rem)] rounded-xl bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 shadow-2xl p-3.5 space-y-3 z-50"
+                  >
+                    <div class="flex items-start justify-between gap-2 pb-2 border-b border-zinc-200 dark:border-zinc-800">
+                      <div class="space-y-1">
+                        <div class="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                          Update Available
+                        </div>
+                        <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span
+                            class="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-mono"
+                          >
+                            {{ status.currentVersion }} → {{ status.latestVersion }}
+                          </span>
+                          <span
+                            class="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 font-mono"
+                          >
+                            mode: {{ status.deploymentMode || 'local' }}
+                          </span>
+                        </div>
+                      </div>
+                      @if (safeReleaseUrl(status.releaseUrl); as relUrl) {
+                        <a
+                          [href]="relUrl"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline shrink-0"
+                        >
+                          Release ↗
+                        </a>
+                      }
+                    </div>
+
+                    @if ((status.upgradeCommands ?? []).length > 0) {
+                      <div class="space-y-1.5">
+                        <div class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                          Run to upgrade:
+                        </div>
+                        @for (cmd of status.upgradeCommands ?? []; track cmd) {
+                          <div
+                            class="flex items-center justify-between gap-2 rounded-lg bg-zinc-50 dark:bg-zinc-900/80 border border-zinc-200/80 dark:border-zinc-800 px-2.5 py-1.5"
+                          >
+                            <code class="text-[11px] font-mono text-zinc-800 dark:text-zinc-200 overflow-x-auto whitespace-nowrap">
+                              {{ cmd }}
+                            </code>
+                            <button
+                              type="button"
+                              (click)="copyUpgradeCommand(cmd)"
+                              class="shrink-0 px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[10px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                            >
+                              {{ copiedCommand() === cmd ? 'Copied' : 'Copy' }}
+                            </button>
+                          </div>
+                        }
+                      </div>
+                    }
+
+                    <div class="flex items-center justify-between gap-2 pt-1 border-t border-zinc-200 dark:border-zinc-800">
+                      <span class="text-[10px] text-zinc-400 dark:text-zinc-500">
+                        Restart server after upgrading
+                      </span>
+                      <button
+                        type="button"
+                        (click)="dismissUpdate(status.latestVersion)"
+                        class="text-[11px] px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                }
+              </div>
+            }
+          }
+
           <!-- Real-Time Go Channel SSE Stream Status & Activity Feed Popover -->
           <div class="relative">
             <button
               type="button"
-              (click)="activityOpen.set(!activityOpen())"
+              (click)="toggleActivityPopover()"
               class="px-2.5 py-1 rounded-md border text-[11px] font-medium flex items-center gap-1.5 transition-colors"
               [class]="streamPillClass()"
               title="Real-time Go channel event stream (click to inspect live agent activity)"
@@ -331,8 +465,22 @@ import { FlowskStore } from '../../core/store/flowsk.store';
 })
 export class TopbarComponent {
   readonly store = inject(FlowskStore);
+  private readonly platformId = inject(PLATFORM_ID);
+  private readonly destroyRef = inject(DestroyRef);
   readonly statusColumns = CANONICAL_STATUS_COLUMNS;
   readonly activityOpen = signal<boolean>(false);
+  readonly updateOpen = signal<boolean>(false);
+  readonly copiedCommand = signal<string | null>(null);
+  private copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor() {
+    this.destroyRef.onDestroy(() => {
+      if (this.copyResetTimer !== null) {
+        clearTimeout(this.copyResetTimer);
+        this.copyResetTimer = null;
+      }
+    });
+  }
 
   readonly selectedClosedObjective = computed<ObjectiveModel | null>(() => {
     const filterId = this.store.objectiveFilterId();
@@ -352,12 +500,115 @@ export class TopbarComponent {
     this.store.selectProject(projectId ? projectId : null);
   }
 
+  onProfileSelect(event: Event): void {
+    const selectEl = event.target as HTMLSelectElement | null;
+    if (!selectEl) {
+      return;
+    }
+    const nextName = selectEl.value.trim();
+    const current = this.store.activeProfileName();
+    // Reset DOM selection immediately so unreachable target failures cleanly keep previous selection.
+    selectEl.value = current;
+    if (nextName && nextName !== current) {
+      this.store.switchUiProfile({ name: nextName, persist: false });
+    }
+  }
+
+  persistActiveProfile(): void {
+    const active = this.store.activeProfileName();
+    if (active) {
+      this.store.switchUiProfile({ name: active, persist: true });
+    }
+  }
+
+  formatProfileOption(prof: UiProfileSummaryModel): string {
+    const idPrefix = prof.instanceId ? ` · ${prof.instanceId.slice(0, 8)}` : '';
+    return `${prof.kind} · ${prof.name}${idPrefix}`;
+  }
+
+  readOnlyInstanceLabel(): string {
+    const prof = this.store.activeUiProfile();
+    const inst = (prof?.instanceId || this.store.instanceId() || '').trim();
+    const kind = (prof?.kind || '').trim();
+    if (!kind && !inst) {
+      return '';
+    }
+    const shortId = inst ? inst.slice(0, 8) : '';
+    if (kind && shortId) {
+      return `${kind} · ${shortId}`;
+    }
+    return kind || shortId;
+  }
+
+  readOnlyInstanceTitle(): string {
+    const prof = this.store.activeUiProfile();
+    const inst = prof?.instanceId || this.store.instanceId() || '';
+    const ws = prof?.workspace || this.store.workspaceSlug() || 'default';
+    return inst ? `Instance ${inst} (workspace: ${ws})` : `Workspace: ${ws}`;
+  }
+
+  toggleActivityPopover(): void {
+    this.updateOpen.set(false);
+    this.activityOpen.set(!this.activityOpen());
+  }
+
+  toggleUpdatePopover(): void {
+    this.activityOpen.set(false);
+    this.updateOpen.set(!this.updateOpen());
+  }
+
   closeActivityPopover(): boolean {
-    if (!this.activityOpen()) {
+    const hadActivity = this.activityOpen();
+    const hadUpdate = this.updateOpen();
+    if (!hadActivity && !hadUpdate) {
       return false;
     }
     this.activityOpen.set(false);
+    this.updateOpen.set(false);
     return true;
+  }
+
+  safeReleaseUrl(rawUrl?: string): string | null {
+    const trimmed = rawUrl?.trim() ?? '';
+    if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+      return trimmed;
+    }
+    return null;
+  }
+
+  copyUpgradeCommand(command: string): void {
+    if (!isPlatformBrowser(this.platformId)) {
+      return;
+    }
+    if (!navigator.clipboard?.writeText) {
+      this.store.notifyToast('Clipboard unavailable — copy command manually');
+      return;
+    }
+    void navigator.clipboard.writeText(command).then(
+      () => {
+        this.copiedCommand.set(command);
+        this.store.notifyToast('Copied command');
+        if (this.copyResetTimer !== null) {
+          clearTimeout(this.copyResetTimer);
+        }
+        this.copyResetTimer = setTimeout(() => {
+          this.copyResetTimer = null;
+          if (this.copiedCommand() === command) {
+            this.copiedCommand.set(null);
+          }
+        }, 1500);
+      },
+      () => {
+        this.store.notifyToast('Copy failed — select command manually');
+      },
+    );
+  }
+
+  dismissUpdate(version?: string): void {
+    this.updateOpen.set(false);
+    if (version) {
+      this.store.dismissUpdateBanner(version);
+    }
   }
 
   formatSelectorOption(node: ProjectHierarchyNode): string {

@@ -20,6 +20,9 @@ import {
   TaskPriority,
   TaskRelationModel,
   TaskStatus,
+  UiProfileSelectResultModel,
+  UiProfilesStateModel,
+  UpdateStatusModel,
   WorkflowStateModel,
   WorkspaceModel,
 } from '../models/flowsk.models';
@@ -142,6 +145,21 @@ export class FlowskRpcService {
 
   getBootstrapConfig(): Observable<RuntimeBootstrapConfig> {
     return this.http.get<RuntimeBootstrapConfig>('/api/ui-config');
+  }
+
+  fetchUiUpdateStatus(): Observable<UpdateStatusModel> {
+    return this.http.get<UpdateStatusModel>('/api/ui-update');
+  }
+
+  fetchUiProfiles(): Observable<UiProfilesStateModel> {
+    return this.http.get<UiProfilesStateModel>('/api/ui-profiles');
+  }
+
+  selectUiProfile(name: string, persist = false): Observable<UiProfileSelectResultModel> {
+    return this.http.post<UiProfileSelectResultModel>('/api/ui-profiles/select', {
+      name: name.trim(),
+      persist,
+    });
   }
 
   authenticateSession(token: string): Observable<{ authenticated: boolean }> {
