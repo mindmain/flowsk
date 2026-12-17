@@ -31,6 +31,9 @@ import (
 	flowsk_task_pb "github.com/mindmain/flowsk/gen/go/flowsk/task/v1"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/internal/adapter/client"
+	"github.com/mindmain/flowsk/internal/app"
+	"github.com/mindmain/flowsk/internal/cli"
+	"github.com/mindmain/flowsk/internal/config"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc"
 	"github.com/mindmain/flowsk/internal/transport/mcp"
@@ -68,9 +71,9 @@ func TestDockerComposePostgresE2E(t *testing.T) {
 	defer cancel()
 
 	// -------------------------------------------------------------------------
-	// 1. HTTP / Web UI / Healthz verification
+	// 1. HTTP / Web UI / Healthz / Identity / Update / Profiles verification
 	// -------------------------------------------------------------------------
-	verifyDockerHTTPAndWebUI(t, ctx, serverURL, authToken)
+	dockerInstanceID := verifyDockerHTTPAndWebUI(t, ctx, serverURL, authToken)
 
 	// -------------------------------------------------------------------------
 	// 2. Bearer Auth Enforcement (when FLOWSK_E2E_AUTH_TOKEN is configured)
@@ -595,9 +598,14 @@ func TestDockerComposePostgresE2E(t *testing.T) {
 	// 5. Full MCP Stdio Workflow against Dockerized PostgreSQL Server
 	// -------------------------------------------------------------------------
 	verifyDockerMCPStdio(t, ctx, prov, serverURL, authToken, wsID, actorID, parentProj.GetKeyPrefix(), isolatedHome, tmpDir)
+
+	// -------------------------------------------------------------------------
+	// 6. Bidirectional Sync (Local SQLite <-> Docker Postgres 17) & Instance Identity
+	// -------------------------------------------------------------------------
+	verifyDockerV12SyncAndIdentity(t, ctx, serverURL, authToken, dockerInstanceID, tmpDir)
 }
 
-func verifyDockerHTTPAndWebUI(t *testing.T, ctx context.Context, serverURL, authToken string) {
+func verifyDockerHTTPAndWebUI(t *testing.T, ctx context.Context, serverURL, authToken string) string {
 	t.Helper()
 
 	httpClient := &http.Client{Timeout: 10 * time.Second}
@@ -632,6 +640,8 @@ func verifyDockerHTTPAndWebUI(t *testing.T, ctx context.Context, serverURL, auth
 		t.Fatalf("GET /api/ui-config status = %d, want 200 (body=%q)", cfgResp.StatusCode, string(cfgRaw))
 	}
 	var uiCfg struct {
+		InstanceID    string `json:"instanceId"`
+		ServerVersion string `json:"serverVersion"`
 		WorkspaceID   string `json:"workspaceId"`
 		WorkspaceSlug string `json:"workspaceSlug"`
 		ActorID       string `json:"actorId"`
@@ -645,10 +655,11 @@ func verifyDockerHTTPAndWebUI(t *testing.T, ctx context.Context, serverURL, auth
 	if uiCfg.AuthRequired != wantAuthReq {
 		t.Fatalf("/api/ui-config authRequired = %v, want %v (raw=%s)", uiCfg.AuthRequired, wantAuthReq, string(cfgRaw))
 	}
-	if wantAuthReq && (uiCfg.Authenticated || uiCfg.WorkspaceID != "" || uiCfg.ActorID != "") {
+	if wantAuthReq && (uiCfg.Authenticated || uiCfg.WorkspaceID != "" || uiCfg.ActorID != "" || uiCfg.InstanceID != "" || uiCfg.ServerVersion != "") {
 		t.Fatalf("unauthenticated /api/ui-config leaked bootstrap state: %s", string(cfgRaw))
 	}
 
+	authedClient := httpClient
 	if authToken != "" {
 		jar, _ := cookiejar.New(nil)
 		browserClient := &http.Client{Jar: jar, Timeout: 10 * time.Second}
@@ -678,6 +689,68 @@ func verifyDockerHTTPAndWebUI(t *testing.T, ctx context.Context, serverURL, auth
 		if err := json.Unmarshal(authedRaw, &uiCfg); err != nil || !uiCfg.Authenticated {
 			t.Fatalf("expected authenticated=true via session cookie, err=%v raw=%s", err, string(authedRaw))
 		}
+		authedClient = browserClient
+	}
+
+	if _, err := uuid.Parse(uiCfg.InstanceID); err != nil || uiCfg.InstanceID == uuid.Nil.String() {
+		t.Fatalf("expected valid non-nil instanceId UUID in /api/ui-config, got %q", uiCfg.InstanceID)
+	}
+	if strings.TrimSpace(uiCfg.ServerVersion) == "" {
+		t.Fatalf("expected non-empty serverVersion in /api/ui-config")
+	}
+	dockerInstanceID := uiCfg.InstanceID
+
+	// GET /api/ui-update -> deploymentMode=docker and valid JSON schema.
+	updReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/api/ui-update", nil)
+	updResp, err := authedClient.Do(updReq)
+	if err != nil {
+		t.Fatalf("GET /api/ui-update: %v", err)
+	}
+	updRaw, _ := io.ReadAll(updResp.Body)
+	_ = updResp.Body.Close()
+	if updResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/ui-update status = %d, want 200 (body=%q)", updResp.StatusCode, string(updRaw))
+	}
+	var updPayload struct {
+		CurrentVersion string `json:"currentVersion"`
+		DeploymentMode string `json:"deploymentMode"`
+	}
+	if err := json.Unmarshal(updRaw, &updPayload); err != nil {
+		t.Fatalf("decode /api/ui-update: %v (raw=%q)", err, string(updRaw))
+	}
+	if updPayload.CurrentVersion == "" || updPayload.DeploymentMode != "docker" {
+		t.Fatalf("unexpected Docker /api/ui-update payload: %+v (raw=%s)", updPayload, string(updRaw))
+	}
+
+	// GET /api/ui-profiles (read-only) & POST /api/ui-profiles/select (403 Forbidden inside serve --ui).
+	profReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/api/ui-profiles", nil)
+	profResp, err := authedClient.Do(profReq)
+	if err != nil {
+		t.Fatalf("GET /api/ui-profiles: %v", err)
+	}
+	profRaw, _ := io.ReadAll(profResp.Body)
+	_ = profResp.Body.Close()
+	if profResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/ui-profiles status = %d, want 200 (body=%q)", profResp.StatusCode, string(profRaw))
+	}
+	var profPayload uiProfilesResponseJSON
+	if err := json.Unmarshal(profRaw, &profPayload); err != nil {
+		t.Fatalf("decode /api/ui-profiles: %v (raw=%q)", err, string(profRaw))
+	}
+	if profPayload.SwitchingEnabled || profPayload.ActiveProfile != "current" || len(profPayload.Profiles) != 1 ||
+		profPayload.Profiles[0].Kind != "docker" || profPayload.Profiles[0].InstanceID != dockerInstanceID {
+		t.Fatalf("unexpected Docker read-only /api/ui-profiles payload: %+v", profPayload)
+	}
+
+	selReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, serverURL+"/api/ui-profiles/select", strings.NewReader(`{"name":"current"}`))
+	selReq.Header.Set("Content-Type", "application/json")
+	selResp, err := authedClient.Do(selReq)
+	if err != nil {
+		t.Fatalf("POST /api/ui-profiles/select: %v", err)
+	}
+	_ = selResp.Body.Close()
+	if selResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /api/ui-profiles/select on serve --ui status = %d, want 403", selResp.StatusCode)
 	}
 
 	// GET / (embedded Angular SPA + strict CSP)
@@ -704,6 +777,7 @@ func verifyDockerHTTPAndWebUI(t *testing.T, ctx context.Context, serverURL, auth
 		!strings.Contains(csp, "frame-ancestors 'none'") {
 		t.Fatalf("GET / missing strict Content-Security-Policy header, got %q", csp)
 	}
+	return dockerInstanceID
 }
 
 func verifyDockerSSEStream(
@@ -1112,4 +1186,159 @@ func digestHasCategoryCount(counts []*flowsk_task_pb.StateCategoryCount, categor
 		}
 	}
 	return false
+}
+
+func verifyDockerV12SyncAndIdentity(
+	t *testing.T,
+	ctx context.Context,
+	serverURL, authToken, dockerInstanceID, tmpDir string,
+) {
+	t.Helper()
+	_ = ctx
+
+	syncHome := filepath.Join(tmpDir, "sync-home")
+	localDB := filepath.Join(tmpDir, "sync-local", "flowsk.db")
+	freshDB := filepath.Join(tmpDir, "sync-fresh", "flowsk.db")
+	cfgPath := filepath.Join(syncHome, "config.yaml")
+
+	syncRT := app.NewRuntime()
+	t.Cleanup(func() { _ = syncRT.Close() })
+
+	// Seed local SQLite database with rich entities (.md docs, goal, tasks, comments, question).
+	runCLI(t, syncRT, "--db-path", localDB, "--actor", "alice", "project", "create", "SYNC1", "--name", "Sync Parity Project")
+	runCLI(t, syncRT, "--db-path", localDB, "--project", "SYNC1", "--actor", "alice", "project", "doc", "--set", "# SYNC1 Charter\n\nCharter synced SQLite <-> Postgres 17.")
+	runCLI(t, syncRT, "--db-path", localDB, "--project", "SYNC1", "--actor", "alice", "goal", "create", "Sync Milestone", "--slug", "sync-goal", "--priority", "1")
+	runCLI(t, syncRT, "--db-path", localDB, "--project", "SYNC1", "--actor", "alice", "task", "create", "Cross-Dialect Task One", "--priority", "1", "--objective", "sync-goal")
+	runCLI(t, syncRT, "--db-path", localDB, "--project", "SYNC1", "--actor", "alice", "task", "create", "Cross-Dialect Task Two", "--priority", "2")
+	runCLI(t, syncRT, "--db-path", localDB, "--project", "SYNC1", "--actor", "alice", "task", "comment", "SYNC1-1", "-m", "Cross-dialect comment synced")
+	runCLI(t, syncRT, "--db-path", localDB, "--project", "SYNC1", "--actor", "alice", "task", "doc", "SYNC1-1", "--set", "# SYNC1-1 Spec\n\nMarkdown synced cleanly.")
+	runCLI(t, syncRT, "--db-path", localDB, "--project", "SYNC1", "--actor", "alice", "question", "ask", "Verify cross-dialect PG17 mirror?", "--task", "SYNC1-1")
+
+	// Seed fresh secondary SQLite database to test reverse Docker -> SQLite restore + pre-sync backup + immutable ID.
+	runCLI(t, syncRT, "--db-path", freshDB, "--actor", "bob", "project", "create", "STALE", "--name", "Stale Local Project")
+	freshDocJSON := runCLI(t, syncRT, "--db-path", freshDB, "--format", "json", "doctor")
+	var freshDoctor cli.DoctorReportView
+	if err := json.Unmarshal([]byte(freshDocJSON), &freshDoctor); err != nil || freshDoctor.InstanceID == "" {
+		t.Fatalf("resolve fresh local instance_id via doctor: err=%v view=%+v", err, freshDoctor)
+	}
+	if freshDoctor.InstanceID == dockerInstanceID {
+		t.Fatalf("expected fresh local DB and Docker PG17 to have distinct instance IDs")
+	}
+
+	if err := config.SaveProfileStore(cfgPath, config.ProfileStore{
+		ActiveProfile: "local",
+		Profiles: map[string]config.ProfileConfig{
+			"local": {
+				Kind:      config.ProfileKindLocal,
+				DBPath:    localDB,
+				Workspace: "default",
+				Actor:     "alice",
+			},
+			"fresh-local": {
+				Kind:      config.ProfileKindLocal,
+				DBPath:    freshDB,
+				Workspace: "default",
+				Actor:     "bob",
+			},
+			"docker": {
+				Kind:      config.ProfileKindDocker,
+				ServerURL: serverURL,
+				AuthToken: authToken,
+				Workspace: "default",
+				Actor:     "alice",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("save E2E config.yaml: %v", err)
+	}
+
+	// 1. Local SQLite -> Docker Postgres `sync status` MUST report DRIFTED and distinct IDs.
+	st1Raw := runCLI(t, syncRT, "--config", cfgPath, "--format", "json", "sync", "status", "--from", "local", "--to", "docker")
+	var st1 cli.SyncStatusView
+	if err := json.Unmarshal([]byte(st1Raw), &st1); err != nil {
+		t.Fatalf("unmarshal sync status before: %v (%s)", err, st1Raw)
+	}
+	if st1.Status != "DRIFTED" || st1.Identical || st1.TargetInstanceID != dockerInstanceID || st1.SourceInstanceID == dockerInstanceID {
+		t.Fatalf("unexpected sync status before import: %+v", st1)
+	}
+
+	// 2. Import Local SQLite -> Docker Postgres and verify cross-dialect IDENTICAL SHA-256 fingerprint!
+	imp1Raw := runCLI(t, syncRT, "--config", cfgPath, "--format", "json", "sync", "import", "--from", "local", "--to", "docker", "--yes")
+	var imp1 cli.SyncImportView
+	if err := json.Unmarshal([]byte(imp1Raw), &imp1); err != nil {
+		t.Fatalf("unmarshal sync import local->docker: %v (%s)", err, imp1Raw)
+	}
+	if !imp1.Applied || imp1.TargetInstanceID != dockerInstanceID || imp1.SourceFingerprintSHA256 != imp1.TargetFingerprintAfterSHA256 {
+		t.Fatalf("unexpected local->docker import result: %+v", imp1)
+	}
+
+	st2Raw := runCLI(t, syncRT, "--config", cfgPath, "--format", "json", "sync", "status", "--from", "local", "--to", "docker")
+	var st2 cli.SyncStatusView
+	if err := json.Unmarshal([]byte(st2Raw), &st2); err != nil {
+		t.Fatalf("unmarshal sync status after: %v (%s)", err, st2Raw)
+	}
+	if st2.Status != "IDENTICAL" || !st2.Identical || st2.SourceFingerprintSHA256 != st2.TargetFingerprintSHA256 {
+		t.Fatalf("expected IDENTICAL cross-dialect fingerprint after local->docker sync, got %+v", st2)
+	}
+
+	// Verify entities, project doc, task doc, comment, and question on Docker Postgres + preserved instance_id.
+	pgProjDoc := runCLI(t, syncRT, "--config", cfgPath, "--profile", "docker", "--project", "SYNC1", "project", "doc")
+	if !strings.Contains(pgProjDoc, "Charter synced SQLite <-> Postgres 17.") {
+		t.Fatalf("missing synced project doc on Docker PG17: %s", pgProjDoc)
+	}
+	pgTaskDoc := runCLI(t, syncRT, "--config", cfgPath, "--profile", "docker", "--project", "SYNC1", "task", "doc", "SYNC1-1")
+	if !strings.Contains(pgTaskDoc, "Markdown synced cleanly.") {
+		t.Fatalf("missing synced task doc on Docker PG17: %s", pgTaskDoc)
+	}
+	pgQuestions := runCLI(t, syncRT, "--config", cfgPath, "--profile", "docker", "--project", "SYNC1", "--format", "compact", "question", "list")
+	if !strings.Contains(pgQuestions, "Verify cross-dialect PG17 mirror?") {
+		t.Fatalf("missing synced question on Docker PG17: %s", pgQuestions)
+	}
+
+	// 3. Mutate SYNC1-1 & permanently delete SYNC1-2 in Local SQLite, re-sync -> Docker PG17 mirrors update + delete!
+	runCLI(t, syncRT, "--config", cfgPath, "--profile", "local", "--project", "SYNC1", "--actor", "alice", "task", "update", "SYNC1-1", "--title", "Cross-Dialect Task One Edited")
+	runCLI(t, syncRT, "--config", cfgPath, "--profile", "local", "--project", "SYNC1", "--actor", "alice", "task", "archive", "SYNC1-2")
+	runCLI(t, syncRT, "--config", cfgPath, "--profile", "local", "--actor", "alice", "task", "purge-archived")
+
+	imp2Raw := runCLI(t, syncRT, "--config", cfgPath, "--format", "json", "sync", "import", "--from", "local", "--to", "docker", "--yes")
+	var imp2 cli.SyncImportView
+	if err := json.Unmarshal([]byte(imp2Raw), &imp2); err != nil {
+		t.Fatalf("unmarshal second sync import: %v", err)
+	}
+	if !imp2.Applied || imp2.TargetInstanceID != dockerInstanceID || imp2.SourceFingerprintSHA256 != imp2.TargetFingerprintAfterSHA256 {
+		t.Fatalf("unexpected second local->docker import result: %+v", imp2)
+	}
+
+	pgTasks := runCLI(t, syncRT, "--config", cfgPath, "--profile", "docker", "--project", "SYNC1", "--format", "compact", "task", "list")
+	if !strings.Contains(pgTasks, "Cross-Dialect Task One Edited") {
+		t.Fatalf("expected updated task title on Docker PG17, got:\n%s", pgTasks)
+	}
+	if _, _, err := execAppCLIWithStatus(t, syncRT, "--config", cfgPath, "--profile", "docker", "--project", "SYNC1", "task", "get", "SYNC1-2"); err == nil {
+		t.Fatalf("expected deleted SYNC1-2 to be removed on Docker PG17 after mirror sync")
+	}
+
+	// 4. Reverse mirror: Docker PG17 -> fresh-local SQLite with automatic pre-sync snapshot and preserved instance_id!
+	impRevRaw := runCLI(t, syncRT, "--config", cfgPath, "--format", "json", "sync", "import", "--from", "docker", "--to", "fresh-local", "--yes")
+	var impRev cli.SyncImportView
+	if err := json.Unmarshal([]byte(impRevRaw), &impRev); err != nil {
+		t.Fatalf("unmarshal reverse sync import: %v (%s)", err, impRevRaw)
+	}
+	if !impRev.Applied || impRev.PreSyncSnapshotID == "" || impRev.TargetInstanceID != freshDoctor.InstanceID {
+		t.Fatalf("unexpected reverse docker->fresh-local import result: %+v", impRev)
+	}
+	if impRev.SourceFingerprintSHA256 != impRev.TargetFingerprintAfterSHA256 {
+		t.Fatalf("reverse mirror fingerprint mismatch: src=%q dst=%q", impRev.SourceFingerprintSHA256, impRev.TargetFingerprintAfterSHA256)
+	}
+	stRevRaw := runCLI(t, syncRT, "--config", cfgPath, "--format", "json", "sync", "status", "--from", "docker", "--to", "fresh-local")
+	var stRev cli.SyncStatusView
+	if err := json.Unmarshal([]byte(stRevRaw), &stRev); err != nil || stRev.Status != "IDENTICAL" {
+		t.Fatalf("expected IDENTICAL reverse sync status, got err=%v view=%+v", err, stRev)
+	}
+	if _, _, err := execAppCLIWithStatus(t, syncRT, "--config", cfgPath, "--profile", "fresh-local", "--project", "STALE", "project", "get", "STALE"); err == nil {
+		t.Fatalf("expected pre-existing STALE project to be replaced in reverse mirror")
+	}
+	freshTaskDoc := runCLI(t, syncRT, "--config", cfgPath, "--profile", "fresh-local", "--project", "SYNC1", "task", "doc", "SYNC1-1")
+	if !strings.Contains(freshTaskDoc, "Markdown synced cleanly.") {
+		t.Fatalf("missing reverse-synced task doc in fresh-local SQLite: %s", freshTaskDoc)
+	}
 }
