@@ -131,7 +131,7 @@ Flowsk exposes **four token-frugal MCP tools** and one read-only Markdown specif
 | :--- | :--- |
 | `flowsk_digest` | Low-token snapshot of task counts, active goals, `open_questions`, live peer leases, ready queue, and blockers |
 | `flowsk_search` | GitHub/Linear-style + FTS5/BM25 search across tasks (`ext:`, `is:md`), goals, or `flowsk.*` JS SDK signatures (`scope: "sdk"`) |
-| `flowsk_execute` | Evaluates ES6 JavaScript against the global `flowsk` SDK (`tasks`, `goals`, `projects`, `questions`, `snapshots`) in **one outer ACID transaction** |
+| `flowsk_execute` | Evaluates ES6 JavaScript against the global `flowsk` SDK (`tasks`, `goals`, `projects`, `questions`, `integrations`, `snapshots`) in **one outer ACID transaction** |
 | `flowsk_language_guide` | Returns the TypeScript `.d.ts` SDK declaration and runnable JavaScript recipes on demand |
 
 ### 2. Poll State & Search (`flowsk_digest` & `flowsk_search`)
@@ -267,6 +267,47 @@ docker compose exec flowsk flowsk db snapshot create --label pre-upgrade
 
 ---
 
+## External Tracker Integrations & Support Status
+
+Flowsk separates human project-management trackers from agent-owned engineering execution: imported tickets retain their upstream link (`externalId`, `externalProvider`, `externalUrl`, `externalStatus`) without overwriting local Flowsk descriptions or extended `.md` specifications edited by your agents.
+
+| Provider | Status | Capabilities & Notes |
+| :--- | :--- | :--- |
+| **ClickUp (API v2)** | **Supported** | Write-only Personal API Token (`pk_...`, Workspace Member compatible — zero admin/OAuth setup needed), 1-way initial import preserving local agent descriptions & `.md` specs, SHA-256 `external_content_hash` upstream drift detection, optional 2-way workflow status push (`two_way_status` vs `pull_only`), manual/dry-run sync + optional `>=60s` background poller, Web UI **Settings -> Integrations -> ClickUp**, `flowsk integration clickup` CLI, and `flowsk.integrations.{status,sync}` Code Mode SDK |
+| **Linear** | **Planned** | Provider-agnostic `internal/domain/tracker` contracts ready; manual `externalId` / `flowsk.tasks.upsertExternal` linking (`ext:<id>`) supported today |
+| **GitHub Issues** | **Planned** | Provider-agnostic `internal/domain/tracker` contracts ready; manual `externalId` / `flowsk.tasks.upsertExternal` linking (`ext:<id>`) supported today |
+| **Jira** | **Planned** | Provider-agnostic `internal/domain/tracker` contracts ready; manual `externalId` / `flowsk.tasks.upsertExternal` linking (`ext:<id>`) supported today |
+
+### Web UI Workflow (**Settings -> Integrations -> ClickUp**)
+
+1. Open **Settings** from the Web UI sidebar (`flowsk ui` or `flowsk serve --ui`), enter your ClickUp Personal API Token (`pk_...`), set an optional polling interval (`0` = manual only, or `>= 60` seconds), and click **Save Settings** and **Test Connection**.
+2. Inspect discovered ClickUp **Teams / Spaces / Folders / Lists** and bind each Flowsk project to a ClickUp List (`Pull Only` or `Two-Way Status`, optional `--mine` / `include closed` filters, and custom pull/push status mapping).
+3. Run **Dry Run** or **Sync Now** directly from Settings — open Kanban/Grid boards refresh live via SSE, cards link safely to ClickUp (`https://app.clickup.com/...`), and any upstream title/description change surfaces an **Upstream Drifted -> Acknowledge** banner inside `TaskDrawer` without clobbering local agent specs.
+
+### Headless CLI (`flowsk integration clickup`)
+
+```sh
+# 1. Save ClickUp Personal API Token via stdin (never echoed back or logged)
+printf '%s' "$CLICKUP_TOKEN" | flowsk integration clickup configure --token-stdin --poll-interval 5m
+
+# 2. Verify credentials and inspect accessible ClickUp lists & statuses
+flowsk integration clickup test
+flowsk integration clickup discover
+
+# 3. Bind a Flowsk project to a ClickUp List (optional 2-way status push)
+flowsk integration clickup bind --project CORE --list 90123456 --direction two_way_status \
+  --status-map "in dev=in_progress,push:done=complete"
+
+# 4. Inspect redacted status and run a dry-run or live sync
+flowsk integration clickup status
+flowsk integration clickup sync --project CORE --dry-run
+flowsk integration clickup sync --project CORE
+```
+
+- **Strict Credential Hygiene**: Personal API Tokens are strictly write-only (`has_api_token` + masked `api_token_hint` only over RPC/CLI/Code Mode), never stored in browser `localStorage`, never written to `audit_logs`, and never copied between instances by `flowsk sync import` (which mirrors task `externalId` / `externalProvider` / `externalUrl` / `externalStatus` metadata cleanly while excluding `tracker_connections` and `tracker_project_bindings`).
+
+---
+
 ## Developer Workflow, CI & Releases (`Taskfile.yml`, GoReleaser v2)
 
 | Command | Description |
@@ -298,6 +339,6 @@ docker compose exec flowsk flowsk db snapshot create --label pre-upgrade
 - [internal/AGENTS.md](./internal/AGENTS.md) — Strict 3-layer internal package boundaries, English comment mandate, and dependency direction.
 - [internal/domain/AGENTS.md](./internal/domain/AGENTS.md) — Pure domain models, outbound `ToProto()` mappers, `tx`, and `authctx` invariants.
 - [internal/language/AGENTS.md](./internal/language/AGENTS.md) — GitHub/Linear search query parser and Cloudflare Code Mode JS SDK catalog/guide invariants.
-- [internal/adapter/AGENTS.md](./internal/adapter/AGENTS.md) — SQLite (WAL + FTS5/BM25) / PostgreSQL (GIN), `goja` Code Mode sandbox, `mdstore`, `webui`, `volume`, client-only `localpath`, `formatter`, RPC `client`, `registry`, `dockerctl`, `updatecheck`, and `selfupdate` adapters.
-- [internal/transport/AGENTS.md](./internal/transport/AGENTS.md) — ConnectRPC handlers (`workspace`..`sync`)/interceptors/SSE and Cloudflare Code Mode MCP (`stdio`/`http`) server boundaries.
-- [internal/cli/AGENTS.md](./internal/cli/AGENTS.md) — Cobra + Viper + Charm TUI dual-mode CLI tree, profile management (`config`), `docker`, `sync`, `update`, `status`/`board --watch`/`search`/`code`/`question`/`db snapshot`, and client-local path bindings.
+- [internal/adapter/AGENTS.md](./internal/adapter/AGENTS.md) — SQLite (WAL + FTS5/BM25) / PostgreSQL (GIN), `goja` Code Mode sandbox, `mdstore`, `webui`, `volume`, client-only `localpath`, `formatter`, RPC `client`, `registry`, `dockerctl`, `updatecheck`, `selfupdate`, and `clickup` adapters.
+- [internal/transport/AGENTS.md](./internal/transport/AGENTS.md) — ConnectRPC handlers (`workspace`..`tracker`)/interceptors/SSE and Cloudflare Code Mode MCP (`stdio`/`http`) server boundaries.
+- [internal/cli/AGENTS.md](./internal/cli/AGENTS.md) — Cobra + Viper + Charm TUI dual-mode CLI tree, profile management (`config`), `docker`, `sync`, `integration`, `update`, `status`/`board --watch`/`search`/`code`/`question`/`db snapshot`, and client-local path bindings.
