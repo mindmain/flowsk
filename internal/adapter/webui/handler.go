@@ -24,6 +24,14 @@ var embeddedDist embed.FS
 // workspace, optional bound project, and operator actor without ever receiving
 // host filesystem paths.
 type RuntimeBootstrap struct {
+	// InstanceID is the permanent immutable UUID of the serving Flowsk instance
+	// (omitted when AuthRequired && !Authenticated).
+	InstanceID string `json:"instanceId,omitempty"`
+
+	// ServerVersion is the canonical semantic release tag of the running Flowsk binary
+	// (omitted when AuthRequired && !Authenticated).
+	ServerVersion string `json:"serverVersion,omitempty"`
+
 	// WorkspaceID is the optional resolved workspace UUID when running locally.
 	WorkspaceID string `json:"workspaceId,omitempty"`
 
@@ -63,8 +71,8 @@ func NewBootstrapHandler(cfg RuntimeBootstrap) http.Handler {
 
 // NewDynamicBootstrapHandler serves `GET /api/ui-config` by evaluating `fn(r)` on
 // each request so networked servers can inspect request headers/cookies and report
-// `AuthRequired`/`Authenticated` without leaking `WorkspaceID` or `ActorID` to
-// unauthenticated callers.
+// `AuthRequired`/`Authenticated` without leaking `InstanceID`, `ServerVersion`,
+// `WorkspaceID`, or `ActorID` to unauthenticated callers.
 func NewDynamicBootstrapHandler(fn func(r *http.Request) RuntimeBootstrap) http.Handler {
 	if fn == nil {
 		fn = func(*http.Request) RuntimeBootstrap { return RuntimeBootstrap{} }
@@ -92,6 +100,8 @@ func normalizeBootstrap(cfg RuntimeBootstrap) RuntimeBootstrap {
 		ws = "default"
 	}
 	out := RuntimeBootstrap{
+		InstanceID:    strings.TrimSpace(cfg.InstanceID),
+		ServerVersion: strings.TrimSpace(cfg.ServerVersion),
 		WorkspaceID:   strings.TrimSpace(cfg.WorkspaceID),
 		WorkspaceSlug: ws,
 		ProjectSlug:   strings.TrimSpace(cfg.ProjectSlug),
@@ -101,6 +111,8 @@ func normalizeBootstrap(cfg RuntimeBootstrap) RuntimeBootstrap {
 		Authenticated: cfg.Authenticated,
 	}
 	if out.AuthRequired && !out.Authenticated {
+		out.InstanceID = ""
+		out.ServerVersion = ""
 		out.WorkspaceID = ""
 		out.ActorID = ""
 	}

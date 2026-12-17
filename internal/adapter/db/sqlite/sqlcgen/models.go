@@ -42,6 +42,15 @@ type DslExecutionBatch struct {
 	CreatedAt      string  `json:"created_at"`
 }
 
+type InstanceMetadatum struct {
+	SingletonKey             int64   `json:"singleton_key"`
+	InstanceID               string  `json:"instance_id"`
+	LastSyncedFromInstanceID *string `json:"last_synced_from_instance_id"`
+	LastSyncedAt             *string `json:"last_synced_at"`
+	CreatedAt                string  `json:"created_at"`
+	UpdatedAt                string  `json:"updated_at"`
+}
+
 type Label struct {
 	ID          string  `json:"id"`
 	WorkspaceID string  `json:"workspace_id"`
@@ -176,6 +185,24 @@ type TaskRelation struct {
 	RelationType     string  `json:"relation_type"`
 	CreatedByActorID *string `json:"created_by_actor_id"`
 	CreatedAt        string  `json:"created_at"`
+}
+
+type TaskSearchFt struct {
+	WorkspaceID        string `json:"workspace_id"`
+	ProjectID          string `json:"project_id"`
+	TaskID             string `json:"task_id"`
+	Identifier         string `json:"identifier"`
+	ExternalID         string `json:"external_id"`
+	Title              string `json:"title"`
+	Description        string `json:"description"`
+	AcceptanceCriteria string `json:"acceptance_criteria"`
+	Tags               string `json:"tags"`
+	Comments           string `json:"comments"`
+}
+
+type TaskSearchFtsMap struct {
+	DocID  int64  `json:"doc_id"`
+	TaskID string `json:"task_id"`
 }
 
 type WorkflowState struct {

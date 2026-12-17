@@ -48,6 +48,15 @@ type DslExecutionBatch struct {
 	CreatedAt      time.Time  `json:"created_at"`
 }
 
+type InstanceMetadatum struct {
+	SingletonKey             int32      `json:"singleton_key"`
+	InstanceID               uuid.UUID  `json:"instance_id"`
+	LastSyncedFromInstanceID *uuid.UUID `json:"last_synced_from_instance_id"`
+	LastSyncedAt             *time.Time `json:"last_synced_at"`
+	CreatedAt                time.Time  `json:"created_at"`
+	UpdatedAt                time.Time  `json:"updated_at"`
+}
+
 type Label struct {
 	ID          uuid.UUID  `json:"id"`
 	WorkspaceID uuid.UUID  `json:"workspace_id"`

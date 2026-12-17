@@ -257,19 +257,23 @@ func TestTaskFTSMigrationUpDownUpAndBackfill(t *testing.T) {
 		t.Fatalf("pre-Down SearchTasksFullText = %+v (err=%v), want [%s]", hits, err, activeTask.ID)
 	}
 
-	// 2. Roll back ONLY the latest FTS migration via Down().
+	// 2. Roll back through the FTS migration (`20261216170000`) via Down().
+	const ftsMigrationVersion int64 = 20261216170000
 	verBeforeDown, err := fx.adapter.Migrations().Status(ctx)
 	if err != nil || len(verBeforeDown) == 0 {
 		t.Fatalf("Migrations().Status before Down: %+v (err=%v)", verBeforeDown, err)
 	}
 	latestVer := verBeforeDown[len(verBeforeDown)-1].Version
 
-	downVer, err := fx.adapter.Migrations().Down(ctx)
-	if err != nil {
-		t.Fatalf("Migrations().Down: %v", err)
+	downVer := latestVer
+	for downVer >= ftsMigrationVersion {
+		downVer, err = fx.adapter.Migrations().Down(ctx)
+		if err != nil {
+			t.Fatalf("Migrations().Down: %v", err)
+		}
 	}
-	if downVer >= latestVer {
-		t.Fatalf("expected version < %d after Down, got %d", latestVer, downVer)
+	if downVer >= ftsMigrationVersion {
+		t.Fatalf("expected version < %d after Down, got %d", ftsMigrationVersion, downVer)
 	}
 
 	// Verify both FTS tables and all 6 triggers were cleanly dropped.

@@ -2164,3 +2164,187 @@ func TestQuestionRepositoryLifecycleAndCascade(t *testing.T) {
 		t.Fatalf("expected AUX-Q2 / seq 2, got %s / %d", svcCreated.Identifier, svcCreated.SequenceNumber)
 	}
 }
+
+// TestInstanceMetadataMigrationIdempotencyAndSyncImmutability verifies:
+//   - Reversible Goose migration Up -> Down -> Up for `20261217110000_instance_metadata`.
+//   - GetInstanceMetadata returns ErrNotFound prior to EnsureInstanceID.
+//   - EnsureInstanceID mints a permanent UUIDv7 atomically across concurrent callers
+//     and preserves that exact UUID across adapter close & reopen cycles.
+//   - RecordSyncMetadata updates peer sync tracking fields (and honors transaction
+//     rollback) without ever modifying instance_id.
+func TestInstanceMetadataMigrationIdempotencyAndSyncImmutability(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "inst-meta", "flowsk.db")
+
+	openAdapter := func() *sqlite.Adapter {
+		a, err := sqlite.NewAdapter(sqlite.Config{
+			FilePath:    dbPath,
+			EnableWAL:   true,
+			ForeignKeys: true,
+			BusyTimeout: 5 * time.Second,
+			Synchronous: sqlite.SynchronousNormal,
+		})
+		if err != nil {
+			t.Fatalf("NewAdapter: %v", err)
+		}
+		return a
+	}
+
+	adapter := openAdapter()
+	defer func() { _ = adapter.Close() }()
+
+	if adapter.InstanceRepository() == nil {
+		t.Fatal("expected InstanceRepository() to be non-nil")
+	}
+
+	countInstanceMetadataTable := func(a *sqlite.Adapter) int {
+		t.Helper()
+		var cnt int
+		row := a.SQLCBridge().ReadDBTX().QueryRowContext(
+			ctx,
+			"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'instance_metadata'",
+		)
+		if scanErr := row.Scan(&cnt); scanErr != nil {
+			t.Fatalf("query sqlite_master for instance_metadata: %v", scanErr)
+		}
+		return cnt
+	}
+
+	const instanceMigrationVer int64 = 20261217110000
+	verUp, err := adapter.Migrations().Up(ctx)
+	if err != nil {
+		t.Fatalf("Migrations().Up: %v", err)
+	}
+	if verUp < instanceMigrationVer {
+		t.Fatalf("expected migration version >= %d, got %d", instanceMigrationVer, verUp)
+	}
+	if countInstanceMetadataTable(adapter) != 1 {
+		t.Fatalf("expected instance_metadata table after Up")
+	}
+
+	verDown := verUp
+	for verDown >= instanceMigrationVer {
+		verDown, err = adapter.Migrations().Down(ctx)
+		if err != nil {
+			t.Fatalf("Migrations().Down(instance_metadata): %v", err)
+		}
+	}
+	if countInstanceMetadataTable(adapter) != 0 {
+		t.Fatalf("expected instance_metadata table dropped after Down")
+	}
+
+	reUpVer, err := adapter.Migrations().Up(ctx)
+	if err != nil {
+		t.Fatalf("Migrations().Up (re-apply): %v", err)
+	}
+	if reUpVer != verUp || countInstanceMetadataTable(adapter) != 1 {
+		t.Fatalf("re-apply failed: ver=%d want=%d table=%d", reUpVer, verUp, countInstanceMetadataTable(adapter))
+	}
+
+	instRepo := adapter.InstanceRepository()
+	if _, err := instRepo.GetInstanceMetadata(ctx); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("GetInstanceMetadata before init = %v, want errs.ErrNotFound", err)
+	}
+
+	// Concurrent EnsureInstanceID calls on an uninitialized database must all settle on one identical UUIDv7.
+	const workers = 12
+	results := make([]db.InstanceMetadata, workers)
+	errsCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	startGate := make(chan struct{})
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			meta, mErr := instRepo.EnsureInstanceID(ctx)
+			if mErr != nil {
+				errsCh <- mErr
+				return
+			}
+			results[idx] = meta
+		}(i)
+	}
+	close(startGate)
+	wg.Wait()
+	close(errsCh)
+	for mErr := range errsCh {
+		t.Fatalf("concurrent EnsureInstanceID failed: %v", mErr)
+	}
+
+	permanentID := results[0].InstanceID
+	if permanentID == uuid.Nil || permanentID.Version() != 7 {
+		t.Fatalf("expected non-nil UUIDv7 instance_id, got %s (version=%d)", permanentID, permanentID.Version())
+	}
+	for i := 1; i < workers; i++ {
+		if results[i].InstanceID != permanentID {
+			t.Fatalf("concurrent EnsureInstanceID diverged at %d: got %s, want %s", i, results[i].InstanceID, permanentID)
+		}
+	}
+
+	// RecordSyncMetadata validation & rolled-back tx must not overwrite or persist sync state.
+	if _, err := instRepo.RecordSyncMetadata(ctx, nil, uuid.Nil, time.Now().UTC()); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("RecordSyncMetadata(uuid.Nil) = %v, want errs.ErrValidation", err)
+	}
+
+	abortedPeerID := uuid.New()
+	rollbackErr := errors.New("abort sync tx")
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		if _, sErr := instRepo.RecordSyncMetadata(txCtx, scope, abortedPeerID, time.Now().UTC()); sErr != nil {
+			return sErr
+		}
+		return rollbackErr
+	}); !errors.Is(err, rollbackErr) {
+		t.Fatalf("expected rollbackErr, got %v", err)
+	}
+	afterRB, err := instRepo.GetInstanceMetadata(ctx)
+	if err != nil {
+		t.Fatalf("GetInstanceMetadata after rollback: %v", err)
+	}
+	if afterRB.InstanceID != permanentID || afterRB.LastSyncedFromInstanceID != nil || afterRB.LastSyncedAt != nil {
+		t.Fatalf("rolled-back RecordSyncMetadata leaked state: %+v", afterRB)
+	}
+
+	// Committed RecordSyncMetadata updates peer provenance while preserving permanent instance_id.
+	peerID := uuid.New()
+	syncedAt := time.Now().UTC().Truncate(time.Millisecond)
+	var syncedMeta db.InstanceMetadata
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		var sErr error
+		syncedMeta, sErr = instRepo.RecordSyncMetadata(txCtx, scope, peerID, syncedAt)
+		return sErr
+	}); err != nil {
+		t.Fatalf("RecordSyncMetadata commit: %v", err)
+	}
+	if syncedMeta.InstanceID != permanentID {
+		t.Fatalf("RecordSyncMetadata mutated instance_id: got %s, want %s", syncedMeta.InstanceID, permanentID)
+	}
+	if syncedMeta.LastSyncedFromInstanceID == nil || *syncedMeta.LastSyncedFromInstanceID != peerID {
+		t.Fatalf("LastSyncedFromInstanceID = %v, want %s", syncedMeta.LastSyncedFromInstanceID, peerID)
+	}
+	if syncedMeta.LastSyncedAt == nil || !syncedMeta.LastSyncedAt.Equal(syncedAt) {
+		t.Fatalf("LastSyncedAt = %v, want %s", syncedMeta.LastSyncedAt, syncedAt)
+	}
+
+	// Close and reopen the SQLite database: permanent instance_id and sync provenance survive intact.
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("Close first adapter: %v", err)
+	}
+	reopened := openAdapter()
+	defer func() { _ = reopened.Close() }()
+	if _, err := reopened.Migrations().Up(ctx); err != nil {
+		t.Fatalf("reopened Migrations().Up: %v", err)
+	}
+	reopenedMeta, err := reopened.InstanceRepository().EnsureInstanceID(ctx)
+	if err != nil {
+		t.Fatalf("reopened EnsureInstanceID: %v", err)
+	}
+	if reopenedMeta.InstanceID != permanentID {
+		t.Fatalf("reopened InstanceID = %s, want %s", reopenedMeta.InstanceID, permanentID)
+	}
+	if reopenedMeta.LastSyncedFromInstanceID == nil || *reopenedMeta.LastSyncedFromInstanceID != peerID {
+		t.Fatalf("reopened LastSyncedFromInstanceID = %v, want %s", reopenedMeta.LastSyncedFromInstanceID, peerID)
+	}
+}

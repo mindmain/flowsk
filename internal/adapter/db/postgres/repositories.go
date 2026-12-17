@@ -37,6 +37,7 @@ var (
 	_ task.Repository                 = (*TaskRepository)(nil)
 	_ question.Repository             = (*QuestionRepository)(nil)
 	_ audit.Repository                = (*AuditRepository)(nil)
+	_ db.InstanceRepository           = (*InstanceRepository)(nil)
 )
 
 // resolvePostgresQuerier returns either the active `pgx.Tx` Querier or lazily opens the pool Querier.
@@ -3226,4 +3227,121 @@ func (r *QuestionRepository) CountOpenByProject(ctx context.Context, workspaceID
 		return 0, db.MapSQLDriverError(op, err)
 	}
 	return count, nil
+}
+
+// =============================================================================
+// 7. INSTANCE METADATA REPOSITORY (PostgreSQL)
+// =============================================================================
+
+// InstanceRepository implements `db.InstanceRepository` over PostgreSQL sqlc queries.
+type InstanceRepository struct {
+	adapter *Adapter
+}
+
+func mapPostgresInstanceMetadata(row sqlcgen.InstanceMetadatum) db.InstanceMetadata {
+	var lastSyncedFrom *uuid.UUID
+	if row.LastSyncedFromInstanceID != nil && *row.LastSyncedFromInstanceID != uuid.Nil {
+		idCopy := *row.LastSyncedFromInstanceID
+		lastSyncedFrom = &idCopy
+	}
+	var lastSyncedAt *time.Time
+	if row.LastSyncedAt != nil && !row.LastSyncedAt.IsZero() {
+		tCopy := row.LastSyncedAt.UTC()
+		lastSyncedAt = &tCopy
+	}
+	return db.InstanceMetadata{
+		InstanceID:               row.InstanceID,
+		LastSyncedFromInstanceID: lastSyncedFrom,
+		LastSyncedAt:             lastSyncedAt,
+		CreatedAt:                row.CreatedAt.UTC(),
+		UpdatedAt:                row.UpdatedAt.UTC(),
+	}
+}
+
+// EnsureInstanceID idempotently returns the singleton instance metadata, atomically
+// minting a permanent UUIDv7 when absent without overwriting any existing instance_id.
+func (r *InstanceRepository) EnsureInstanceID(ctx context.Context) (db.InstanceMetadata, error) {
+	const op = "postgres.InstanceRepository.EnsureInstanceID"
+	if err := ctx.Err(); err != nil {
+		return db.InstanceMetadata{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, false, nil)
+	if err != nil {
+		return db.InstanceMetadata{}, err
+	}
+
+	candidateID, vErr := uuid.NewV7()
+	if vErr != nil || candidateID == uuid.Nil {
+		candidateID = uuid.New()
+	}
+	now := time.Now().UTC()
+	if err := q.InsertInstanceMetadataIfAbsent(ctx, sqlcgen.InsertInstanceMetadataIfAbsentParams{
+		InstanceID: candidateID,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}); err != nil {
+		return db.InstanceMetadata{}, db.MapSQLDriverError(op, err)
+	}
+	row, err := q.GetInstanceMetadata(ctx)
+	if err != nil {
+		return db.InstanceMetadata{}, db.MapSQLDriverError(op, err)
+	}
+	return mapPostgresInstanceMetadata(row), nil
+}
+
+// GetInstanceMetadata retrieves the singleton instance metadata row, returning
+// errs.ErrNotFound when EnsureInstanceID has not yet initialized it.
+func (r *InstanceRepository) GetInstanceMetadata(ctx context.Context) (db.InstanceMetadata, error) {
+	const op = "postgres.InstanceRepository.GetInstanceMetadata"
+	if err := ctx.Err(); err != nil {
+		return db.InstanceMetadata{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, false, nil)
+	if err != nil {
+		return db.InstanceMetadata{}, err
+	}
+	row, err := q.GetInstanceMetadata(ctx)
+	if err != nil {
+		return db.InstanceMetadata{}, db.MapSQLDriverError(op, err)
+	}
+	return mapPostgresInstanceMetadata(row), nil
+}
+
+// RecordSyncMetadata records sourceInstanceID and syncedAt on the singleton
+// instance_metadata row inside an optional enclosing transaction scope without
+// ever modifying the permanent instance_id.
+func (r *InstanceRepository) RecordSyncMetadata(
+	ctx context.Context,
+	scope tx.Scope,
+	sourceInstanceID uuid.UUID,
+	syncedAt time.Time,
+) (db.InstanceMetadata, error) {
+	const op = "postgres.InstanceRepository.RecordSyncMetadata"
+	if err := ctx.Err(); err != nil {
+		return db.InstanceMetadata{}, fmt.Errorf("%s: %w", op, err)
+	}
+	if sourceInstanceID == uuid.Nil {
+		return db.InstanceMetadata{}, errs.Validation(op, "source instance ID is required", errs.FieldViolation{
+			Field:       "source_instance_id",
+			Description: "sourceInstanceID must not be uuid.Nil",
+		})
+	}
+	if syncedAt.IsZero() {
+		syncedAt = time.Now().UTC()
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, scope != nil, scope)
+	if err != nil {
+		return db.InstanceMetadata{}, err
+	}
+	syncedUTC := syncedAt.UTC()
+	srcCopy := sourceInstanceID
+	row, err := q.UpdateInstanceSyncMetadata(ctx, sqlcgen.UpdateInstanceSyncMetadataParams{
+		LastSyncedFromInstanceID: &srcCopy,
+		LastSyncedAt:             &syncedUTC,
+		UpdatedAt:                time.Now().UTC(),
+	})
+	if err != nil {
+		return db.InstanceMetadata{}, db.MapSQLDriverError(op, err)
+	}
+	return mapPostgresInstanceMetadata(row), nil
 }

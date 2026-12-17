@@ -123,6 +123,49 @@ type QuestionRepoProvider interface {
 	QuestionRepository() question.Repository
 }
 
+// InstanceMetadata holds the permanent immutable UUID of a Flowsk database node
+// together with optional provenance metadata from the most recent peer sync import.
+type InstanceMetadata struct {
+	// InstanceID is the permanent immutable UUID identifying this Flowsk database instance.
+	InstanceID uuid.UUID
+
+	// LastSyncedFromInstanceID is the optional UUID of the source peer instance from the latest sync import.
+	LastSyncedFromInstanceID *uuid.UUID
+
+	// LastSyncedAt is the optional UTC timestamp recording when the latest sync import completed.
+	LastSyncedAt *time.Time
+
+	// CreatedAt is the UTC timestamp when this instance identity was minted.
+	CreatedAt time.Time
+
+	// UpdatedAt is the UTC timestamp of the most recent instance metadata update.
+	UpdatedAt time.Time
+}
+
+// InstanceRepository manages the permanent singleton `instance_metadata` identity
+// and peer-sync tracking fields for either SQLite or PostgreSQL.
+type InstanceRepository interface {
+	// EnsureInstanceID idempotently returns the singleton instance metadata, atomically
+	// minting a permanent UUIDv7 on first initialization without ever overwriting an
+	// existing instance_id across concurrent startups or restarts.
+	EnsureInstanceID(ctx context.Context) (InstanceMetadata, error)
+
+	// GetInstanceMetadata retrieves the singleton instance metadata row, returning
+	// errs.ErrNotFound if EnsureInstanceID has not yet initialized it.
+	GetInstanceMetadata(ctx context.Context) (InstanceMetadata, error)
+
+	// RecordSyncMetadata updates the last peer sync provenance (sourceInstanceID and
+	// syncedAt) inside an optional enclosing transaction scope without ever modifying
+	// the permanent instance_id.
+	RecordSyncMetadata(ctx context.Context, scope tx.Scope, sourceInstanceID uuid.UUID, syncedAt time.Time) (InstanceMetadata, error)
+}
+
+// InstanceRepoProvider is a single-method DI accessor exposing the dialect-backed
+// `InstanceRepository`.
+type InstanceRepoProvider interface {
+	InstanceRepository() InstanceRepository
+}
+
 // MigrationRunnerProvider is a single-method DI accessor exposing the dialect-specific
 // Goose `MigrationRunner`.
 type MigrationRunnerProvider interface {
@@ -161,6 +204,7 @@ type DatabaseConnection interface {
 	TaskRepoProvider
 	AuditRepoProvider
 	QuestionRepoProvider
+	InstanceRepoProvider
 	MigrationRunnerProvider
 }
 

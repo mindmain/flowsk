@@ -37,6 +37,7 @@ var (
 	_ task.Repository                 = (*TaskRepository)(nil)
 	_ question.Repository             = (*QuestionRepository)(nil)
 	_ audit.Repository                = (*AuditRepository)(nil)
+	_ db.InstanceRepository           = (*InstanceRepository)(nil)
 )
 
 // resolveReadQuerier selects either the active transaction Querier or the concurrent read pool.
@@ -3770,4 +3771,134 @@ func (r *QuestionRepository) CountOpenByProject(ctx context.Context, workspaceID
 		return 0, db.MapSQLDriverError(op, err)
 	}
 	return count, nil
+}
+
+// =============================================================================
+// 7. INSTANCE METADATA REPOSITORY (SQLite)
+// =============================================================================
+
+// InstanceRepository implements `db.InstanceRepository` over SQLite sqlc queries.
+type InstanceRepository struct {
+	adapter *Adapter
+}
+
+func mapSQLiteInstanceMetadata(op string, row sqlcgen.InstanceMetadatum) (db.InstanceMetadata, error) {
+	instanceID, err := uuid.Parse(strings.TrimSpace(row.InstanceID))
+	if err != nil {
+		return db.InstanceMetadata{}, fmt.Errorf("%s: parse instance_id: %w", op, err)
+	}
+	var lastSyncedFrom *uuid.UUID
+	if row.LastSyncedFromInstanceID != nil && strings.TrimSpace(*row.LastSyncedFromInstanceID) != "" {
+		parsed, parseErr := uuid.Parse(strings.TrimSpace(*row.LastSyncedFromInstanceID))
+		if parseErr != nil {
+			return db.InstanceMetadata{}, fmt.Errorf("%s: parse last_synced_from_instance_id: %w", op, parseErr)
+		}
+		lastSyncedFrom = &parsed
+	}
+	var lastSyncedAt *time.Time
+	if row.LastSyncedAt != nil && strings.TrimSpace(*row.LastSyncedAt) != "" {
+		parsed := db.ParseSQLiteTime(*row.LastSyncedAt)
+		if !parsed.IsZero() {
+			lastSyncedAt = &parsed
+		}
+	}
+	return db.InstanceMetadata{
+		InstanceID:               instanceID,
+		LastSyncedFromInstanceID: lastSyncedFrom,
+		LastSyncedAt:             lastSyncedAt,
+		CreatedAt:                db.ParseSQLiteTime(row.CreatedAt),
+		UpdatedAt:                db.ParseSQLiteTime(row.UpdatedAt),
+	}, nil
+}
+
+// EnsureInstanceID idempotently returns the singleton instance metadata, atomically
+// minting a permanent UUIDv7 when absent without overwriting any existing instance_id.
+func (r *InstanceRepository) EnsureInstanceID(ctx context.Context) (db.InstanceMetadata, error) {
+	const op = "sqlite.InstanceRepository.EnsureInstanceID"
+	if err := ctx.Err(); err != nil {
+		return db.InstanceMetadata{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, release, err := resolveWriteQuerier(ctx, op, r.adapter, false, nil)
+	if err != nil {
+		return db.InstanceMetadata{}, err
+	}
+	defer release()
+
+	candidateID, vErr := uuid.NewV7()
+	if vErr != nil || candidateID == uuid.Nil {
+		candidateID = uuid.New()
+	}
+	nowStr := db.FormatSQLiteTime(time.Now().UTC())
+	if err := q.InsertInstanceMetadataIfAbsent(ctx, sqlcgen.InsertInstanceMetadataIfAbsentParams{
+		InstanceID: candidateID.String(),
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		return db.InstanceMetadata{}, db.MapSQLDriverError(op, err)
+	}
+	row, err := q.GetInstanceMetadata(ctx)
+	if err != nil {
+		return db.InstanceMetadata{}, db.MapSQLDriverError(op, err)
+	}
+	return mapSQLiteInstanceMetadata(op, row)
+}
+
+// GetInstanceMetadata retrieves the singleton instance metadata row, returning
+// errs.ErrNotFound when EnsureInstanceID has not yet initialized it.
+func (r *InstanceRepository) GetInstanceMetadata(ctx context.Context) (db.InstanceMetadata, error) {
+	const op = "sqlite.InstanceRepository.GetInstanceMetadata"
+	if err := ctx.Err(); err != nil {
+		return db.InstanceMetadata{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolveReadQuerier(r.adapter, false, nil)
+	if err != nil {
+		return db.InstanceMetadata{}, err
+	}
+	row, err := q.GetInstanceMetadata(ctx)
+	if err != nil {
+		return db.InstanceMetadata{}, db.MapSQLDriverError(op, err)
+	}
+	return mapSQLiteInstanceMetadata(op, row)
+}
+
+// RecordSyncMetadata records sourceInstanceID and syncedAt on the singleton
+// instance_metadata row inside an optional enclosing transaction scope without
+// ever modifying the permanent instance_id.
+func (r *InstanceRepository) RecordSyncMetadata(
+	ctx context.Context,
+	scope tx.Scope,
+	sourceInstanceID uuid.UUID,
+	syncedAt time.Time,
+) (db.InstanceMetadata, error) {
+	const op = "sqlite.InstanceRepository.RecordSyncMetadata"
+	if err := ctx.Err(); err != nil {
+		return db.InstanceMetadata{}, fmt.Errorf("%s: %w", op, err)
+	}
+	if sourceInstanceID == uuid.Nil {
+		return db.InstanceMetadata{}, errs.Validation(op, "source instance ID is required", errs.FieldViolation{
+			Field:       "source_instance_id",
+			Description: "sourceInstanceID must not be uuid.Nil",
+		})
+	}
+	if syncedAt.IsZero() {
+		syncedAt = time.Now().UTC()
+	}
+	q, release, err := resolveWriteQuerier(ctx, op, r.adapter, scope != nil, scope)
+	if err != nil {
+		return db.InstanceMetadata{}, err
+	}
+	defer release()
+
+	srcStr := sourceInstanceID.String()
+	syncedStr := db.FormatSQLiteTime(syncedAt)
+	updatedStr := db.FormatSQLiteTime(time.Now().UTC())
+	row, err := q.UpdateInstanceSyncMetadata(ctx, sqlcgen.UpdateInstanceSyncMetadataParams{
+		LastSyncedFromInstanceID: &srcStr,
+		LastSyncedAt:             &syncedStr,
+		UpdatedAt:                updatedStr,
+	})
+	if err != nil {
+		return db.InstanceMetadata{}, db.MapSQLDriverError(op, err)
+	}
+	return mapSQLiteInstanceMetadata(op, row)
 }

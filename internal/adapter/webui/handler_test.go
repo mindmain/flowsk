@@ -70,6 +70,8 @@ func TestSPAHandler_RoutesAndSecurityHeaders(t *testing.T) {
 func TestBootstrapHandler(t *testing.T) {
 	t.Parallel()
 	h := webui.NewBootstrapHandler(webui.RuntimeBootstrap{
+		InstanceID:    "33333333-3333-7333-8333-333333333333",
+		ServerVersion: "v1.2.0",
 		WorkspaceID:   "11111111-1111-4111-8111-111111111111",
 		WorkspaceSlug: "default",
 		ProjectSlug:   "flowsk",
@@ -87,7 +89,9 @@ func TestBootstrapHandler(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("unmarshal bootstrap JSON: %v", err)
 	}
-	if got.WorkspaceID != "11111111-1111-4111-8111-111111111111" ||
+	if got.InstanceID != "33333333-3333-7333-8333-333333333333" ||
+		got.ServerVersion != "v1.2.0" ||
+		got.WorkspaceID != "11111111-1111-4111-8111-111111111111" ||
 		got.WorkspaceSlug != "default" ||
 		got.ProjectSlug != "flowsk" ||
 		got.ActorID != "22222222-2222-4222-8222-222222222222" ||
@@ -102,6 +106,8 @@ func TestDynamicBootstrapHandler_AuthStateAndZeroLeakage(t *testing.T) {
 	h := webui.NewDynamicBootstrapHandler(func(r *http.Request) webui.RuntimeBootstrap {
 		authed := r.Header.Get("Authorization") == "Bearer secret"
 		return webui.RuntimeBootstrap{
+			InstanceID:    "33333333-3333-7333-8333-333333333333",
+			ServerVersion: "v1.2.0",
 			WorkspaceID:   "11111111-1111-4111-8111-111111111111",
 			WorkspaceSlug: "prod",
 			ActorID:       "22222222-2222-4222-8222-222222222222",
@@ -111,7 +117,7 @@ func TestDynamicBootstrapHandler_AuthStateAndZeroLeakage(t *testing.T) {
 		}
 	})
 
-	// 1. Unauthenticated caller sees authRequired=true, authenticated=false, and NEVER receives WorkspaceID or ActorID.
+	// 1. Unauthenticated caller sees authRequired=true, authenticated=false, and NEVER receives InstanceID, ServerVersion, WorkspaceID, or ActorID.
 	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/ui-config", nil)
 	recUnauth := httptest.NewRecorder()
 	h.ServeHTTP(recUnauth, reqUnauth)
@@ -125,8 +131,8 @@ func TestDynamicBootstrapHandler_AuthStateAndZeroLeakage(t *testing.T) {
 	if !unauthPayload.AuthRequired || unauthPayload.Authenticated {
 		t.Fatalf("unexpected auth flags on unauth request: %+v", unauthPayload)
 	}
-	if unauthPayload.WorkspaceID != "" || unauthPayload.ActorID != "" {
-		t.Fatalf("leaked WorkspaceID/ActorID to unauthenticated caller: %+v", unauthPayload)
+	if unauthPayload.InstanceID != "" || unauthPayload.ServerVersion != "" || unauthPayload.WorkspaceID != "" || unauthPayload.ActorID != "" {
+		t.Fatalf("leaked InstanceID/ServerVersion/WorkspaceID/ActorID to unauthenticated caller: %+v", unauthPayload)
 	}
 
 	// 2. Authenticated caller receives full logical bootstrap metadata.
@@ -139,6 +145,8 @@ func TestDynamicBootstrapHandler_AuthStateAndZeroLeakage(t *testing.T) {
 		t.Fatalf("unmarshal auth payload: %v", err)
 	}
 	if !authPayload.AuthRequired || !authPayload.Authenticated ||
+		authPayload.InstanceID != "33333333-3333-7333-8333-333333333333" ||
+		authPayload.ServerVersion != "v1.2.0" ||
 		authPayload.WorkspaceID != "11111111-1111-4111-8111-111111111111" ||
 		authPayload.ActorID != "22222222-2222-4222-8222-222222222222" {
 		t.Fatalf("unexpected auth bootstrap payload: %+v", authPayload)

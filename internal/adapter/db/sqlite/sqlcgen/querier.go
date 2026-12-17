@@ -81,6 +81,10 @@ type Querier interface {
 	// GetDSLExecutionBatchByIdempotencyKey looks up a previously recorded DSL batch inside a workspace
 	// to guarantee safe idempotent replay without re-mutating domain state.
 	GetDSLExecutionBatchByIdempotencyKey(ctx context.Context, arg GetDSLExecutionBatchByIdempotencyKeyParams) (DslExecutionBatch, error)
+	// SQLite queries for the singleton instance_metadata identity and peer-sync ledger.
+	// The permanent instance_id is minted once on initialization and never mutated by sync updates.
+	// GetInstanceMetadata retrieves the singleton instance metadata row.
+	GetInstanceMetadata(ctx context.Context) (InstanceMetadatum, error)
 	// GetLabelByID retrieves an active label within a workspace by its UUID string.
 	GetLabelByID(ctx context.Context, arg GetLabelByIDParams) (Label, error)
 	// GetObjectiveByID retrieves an active objective within an active project by its UUID string.
@@ -117,6 +121,9 @@ type Querier interface {
 	// Audit log records are never updated or deleted; all reads scope strictly by workspace_id.
 	// InsertAuditLog appends an immutable audit event capturing old/new JSON snapshots of a domain mutation.
 	InsertAuditLog(ctx context.Context, arg InsertAuditLogParams) (AuditLog, error)
+	// InsertInstanceMetadataIfAbsent atomically initializes the permanent singleton instance_id if absent.
+	// Concurrent startups settle safely via ON CONFLICT (singleton_key) DO NOTHING without overwriting instance_id.
+	InsertInstanceMetadataIfAbsent(ctx context.Context, arg InsertInstanceMetadataIfAbsentParams) error
 	// ListActorsByWorkspace lists active actors in a workspace with optional kind filtering ('human' or 'agent').
 	ListActorsByWorkspace(ctx context.Context, arg ListActorsByWorkspaceParams) ([]Actor, error)
 	// ListAgentClaimableTasks discovers actionable, unblocked tasks eligible to be claimed by an autonomous agent.
@@ -206,6 +213,9 @@ type Querier interface {
 	TransitionTaskState(ctx context.Context, arg TransitionTaskStateParams) (Task, error)
 	// UpdateActor performs an atomic partial update on an active actor within a workspace.
 	UpdateActor(ctx context.Context, arg UpdateActorParams) (Actor, error)
+	// UpdateInstanceSyncMetadata records the source peer instance UUID and timestamp of the latest sync import.
+	// Never modifies the permanent instance_id column.
+	UpdateInstanceSyncMetadata(ctx context.Context, arg UpdateInstanceSyncMetadataParams) (InstanceMetadatum, error)
 	// UpdateObjective performs an atomic update on an active objective (including nullable dates and parent_objective_id).
 	UpdateObjective(ctx context.Context, arg UpdateObjectiveParams) (Objective, error)
 	// UpdateProject performs an atomic partial update on an active project within a workspace.

@@ -67,6 +67,7 @@ func TestNewAdapterOfflineAndScopeBridge(t *testing.T) {
 		adapter.TaskRepository() == nil ||
 		adapter.QuestionRepository() == nil ||
 		adapter.AuditRepository() == nil ||
+		adapter.InstanceRepository() == nil ||
 		adapter.Migrations() == nil {
 		t.Fatal("expected all DatabaseAdapter providers on postgres.Adapter to return non-nil implementations")
 	}
@@ -350,5 +351,42 @@ func TestLivePostgresIntegration(t *testing.T) {
 	}
 	if _, err := qRepo.GetByID(ctx, ws.ID, q1ID); !errors.Is(err, errs.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after postgres Project.SoftDelete, got %v", err)
+	}
+
+	// Verify PostgreSQL InstanceRepository idempotent minting and immutable instance_id across RecordSyncMetadata.
+	instRepo := adapter.InstanceRepository()
+	firstMeta, err := instRepo.EnsureInstanceID(ctx)
+	if err != nil {
+		t.Fatalf("postgres EnsureInstanceID #1: %v", err)
+	}
+	if firstMeta.InstanceID == uuid.Nil {
+		t.Fatal("expected non-nil postgres instance_id")
+	}
+	secondMeta, err := instRepo.EnsureInstanceID(ctx)
+	if err != nil {
+		t.Fatalf("postgres EnsureInstanceID #2: %v", err)
+	}
+	if secondMeta.InstanceID != firstMeta.InstanceID {
+		t.Fatalf("postgres EnsureInstanceID overwrote instance_id: %s vs %s", secondMeta.InstanceID, firstMeta.InstanceID)
+	}
+	peerID := uuid.New()
+	syncedAt := time.Now().UTC().Truncate(time.Millisecond)
+	var syncedMeta db.InstanceMetadata
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		var sErr error
+		syncedMeta, sErr = instRepo.RecordSyncMetadata(txCtx, scope, peerID, syncedAt)
+		return sErr
+	}); err != nil {
+		t.Fatalf("postgres RecordSyncMetadata: %v", err)
+	}
+	if syncedMeta.InstanceID != firstMeta.InstanceID {
+		t.Fatalf("postgres RecordSyncMetadata mutated instance_id: got %s, want %s", syncedMeta.InstanceID, firstMeta.InstanceID)
+	}
+	if syncedMeta.LastSyncedFromInstanceID == nil || *syncedMeta.LastSyncedFromInstanceID != peerID {
+		t.Fatalf("postgres LastSyncedFromInstanceID = %v, want %s", syncedMeta.LastSyncedFromInstanceID, peerID)
+	}
+	fetchedMeta, err := instRepo.GetInstanceMetadata(ctx)
+	if err != nil || fetchedMeta.InstanceID != firstMeta.InstanceID {
+		t.Fatalf("postgres GetInstanceMetadata = %+v (err=%v), want instance_id=%s", fetchedMeta, err, firstMeta.InstanceID)
 	}
 }

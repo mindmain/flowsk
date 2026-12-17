@@ -120,6 +120,7 @@ type Adapter struct {
 	taskRepo      task.Repository
 	questionRepo  question.Repository
 	auditRepo     audit.Repository
+	instanceRepo  db.InstanceRepository
 }
 
 // Compile-time check ensuring *Adapter satisfies db.DatabaseAdapter.
@@ -251,6 +252,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 	a.taskRepo = &TaskRepository{adapter: a}
 	a.questionRepo = &QuestionRepository{adapter: a}
 	a.auditRepo = &AuditRepository{adapter: a}
+	a.instanceRepo = &InstanceRepository{adapter: a}
 	return a, nil
 }
 
@@ -362,6 +364,11 @@ func (a *Adapter) QuestionRepository() question.Repository {
 // AuditRepository returns the SQLite audit.Repository implementation.
 func (a *Adapter) AuditRepository() audit.Repository {
 	return a.auditRepo
+}
+
+// InstanceRepository returns the SQLite db.InstanceRepository implementation.
+func (a *Adapter) InstanceRepository() db.InstanceRepository {
+	return a.instanceRepo
 }
 
 // Migrations returns the Goose SQLite MigrationRunner backed by embedded SQL files.
