@@ -22,16 +22,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/errs"
-	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
 )
 
@@ -71,6 +72,59 @@ type SnapshotMetadata struct {
 	CreatedAt time.Time
 }
 
+// SnapshotVerification reports cryptographic SHA-256 checksum comparison and
+// read-only SQLite `PRAGMA integrity_check` verification results for a snapshot.
+type SnapshotVerification struct {
+	// ID is the canonical snapshot identifier (without the `.db` suffix).
+	ID string
+
+	// FilePath is the canonical path to the verified snapshot `.db` file.
+	FilePath string
+
+	// SizeBytes is the finalized byte size of the snapshot file on disk.
+	SizeBytes int64
+
+	// ExpectedSHA256 holds the expected hex SHA-256 recorded in the `.meta.json` sidecar, if present.
+	ExpectedSHA256 string
+
+	// ActualSHA256 holds the freshly computed read-only hex SHA-256 of the `.db` artifact.
+	ActualSHA256 string
+
+	// ChecksumMatch reports whether ActualSHA256 matches ExpectedSHA256 (or true when no sidecar exists).
+	ChecksumMatch bool
+
+	// IntegrityOK reports whether SQLite `PRAGMA integrity_check` returned `"ok"`.
+	IntegrityOK bool
+
+	// Valid is true only when both ChecksumMatch and IntegrityOK pass.
+	Valid bool
+
+	// CheckedAt is the UTC timestamp when verification completed.
+	CheckedAt time.Time
+}
+
+// SnapshotRestoreResult summarizes an atomic SQLite snapshot restore operation,
+// including the automatic pre-restore safety backup created before replacement.
+type SnapshotRestoreResult struct {
+	// RestoredID is the snapshot identifier whose verified contents replaced TargetPath.
+	RestoredID string
+
+	// TargetPath is the canonical SQLite database file path replaced on disk.
+	TargetPath string
+
+	// PreRestoreBackupID holds the snapshot ID of the automatic pre-restore backup, if TargetPath already existed.
+	PreRestoreBackupID string
+
+	// SizeBytes is the finalized byte size of the restored database file.
+	SizeBytes int64
+
+	// ChecksumSHA256 is the verified hex SHA-256 digest of the restored database file.
+	ChecksumSHA256 string
+
+	// RestoredAt is the UTC timestamp when the restore completed.
+	RestoredAt time.Time
+}
+
 // ReleaseFunc releases a held OS advisory file lock and closes its underlying descriptor.
 type ReleaseFunc func() error
 
@@ -106,6 +160,15 @@ type SnapshotExporter interface {
 
 	// ListSnapshots returns all finalized snapshots in SnapshotsDir ordered newest-first.
 	ListSnapshots(ctx context.Context) ([]SnapshotMetadata, error)
+
+	// VerifySnapshot checks the snapshot's SHA-256 digest against its `.meta.json`
+	// sidecar and runs read-only SQLite `PRAGMA integrity_check`.
+	VerifySnapshot(ctx context.Context, snapshotID string) (SnapshotVerification, error)
+
+	// RestoreSnapshot verifies snapshotID, creates an automatic pre-restore backup
+	// if the target SQLite file already exists, stages via `VACUUM INTO`, and atomically
+	// replaces the target SQLite database under the exclusive snapshots advisory lock.
+	RestoreSnapshot(ctx context.Context, snapshotID string) (SnapshotRestoreResult, error)
 
 	// PruneSnapshots deletes old snapshots exceeding keepLatest, returning the count removed.
 	PruneSnapshots(ctx context.Context, keepLatest int) (int, error)
@@ -284,12 +347,14 @@ func (a *Adapter) openAndTryFlock(op, cleanName string) (*os.File, bool, error) 
 		return nil, false, fmt.Errorf("%s: open lockfile: %w", op, err)
 	}
 
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	acquired, err := tryLockFile(f)
+	if err != nil {
 		_ = f.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return nil, false, nil
-		}
 		return nil, false, fmt.Errorf("%s: flock: %w", op, err)
+	}
+	if !acquired {
+		_ = f.Close()
+		return nil, false, nil
 	}
 	return f, true, nil
 }
@@ -297,7 +362,7 @@ func (a *Adapter) openAndTryFlock(op, cleanName string) (*os.File, bool, error) 
 // buildReleaseFunc wraps an acquired lockfile descriptor in an idempotent ReleaseFunc.
 func buildReleaseFunc(op string, f *os.File) ReleaseFunc {
 	return sync.OnceValue(func() error {
-		unlockErr := unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		unlockErr := unlockFile(f)
 		closeErr := f.Close()
 		if unlockErr != nil {
 			return fmt.Errorf("%s: unlock: %w", op, unlockErr)
@@ -462,6 +527,138 @@ func syncDirectory(dirPath string) error {
 	return closeErr
 }
 
+// validateSnapshotID enforces safe single-component snapshot identifiers inside SnapshotsDir,
+// stripping an optional `.db` extension while rejecting empty strings, path separators, and `..`.
+func validateSnapshotID(op, rawID string) (string, error) {
+	trimmed := strings.TrimSpace(rawID)
+	trimmed = strings.TrimSuffix(trimmed, ".db")
+	if trimmed == "" ||
+		strings.ContainsAny(trimmed, `/\`) ||
+		strings.ContainsRune(trimmed, 0) ||
+		trimmed == "." ||
+		trimmed == ".." ||
+		strings.Contains(trimmed, "..") {
+		return "", errs.Validation(op, "invalid snapshot identifier", errs.FieldViolation{
+			Field:       "snapshot_id",
+			Description: "snapshotID must be a non-empty snapshot identifier without path separators or '..'",
+		})
+	}
+	return trimmed, nil
+}
+
+// sqliteReadOnlyImmutableDSN builds a SQLite `file:` URI opening dbPath in strict
+// read-only immutable mode (`mode=ro&immutable=1`) so inspection never writes sidecars.
+func sqliteReadOnlyImmutableDSN(dbPath string) string {
+	resolved := dbPath
+	if abs, err := filepath.Abs(dbPath); err == nil {
+		resolved = abs
+	}
+	slashPath := filepath.ToSlash(resolved)
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     slashPath,
+		RawQuery: "mode=ro&immutable=1",
+	}
+	return u.String()
+}
+
+// checkSQLiteIntegrity opens dbPath in read-only immutable mode and runs
+// `PRAGMA integrity_check`, returning true only when SQLite emits a single `"ok"` row.
+func checkSQLiteIntegrity(ctx context.Context, dbPath string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	snapDB, err := sql.Open("sqlite", sqliteReadOnlyImmutableDSN(dbPath))
+	if err != nil {
+		return false, nil
+	}
+	snapDB.SetMaxOpenConns(1)
+	defer func() { _ = snapDB.Close() }()
+
+	rows, err := snapDB.QueryContext(ctx, "PRAGMA integrity_check")
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, nil
+	}
+	defer func() { _ = rows.Close() }()
+
+	var results []string
+	for rows.Next() {
+		var row string
+		if scanErr := rows.Scan(&row); scanErr != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, nil
+		}
+		results = append(results, strings.TrimSpace(row))
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, nil
+	}
+	return len(results) == 1 && strings.EqualFold(results[0], "ok"), nil
+}
+
+// replaceFileAtomic moves srcPath onto dstPath via os.Rename, falling back to a
+// same-directory temp copy + fsync + rename only when srcPath and dstPath span mounts (EXDEV).
+func replaceFileAtomic(srcPath, dstPath string) error {
+	err := os.Rename(srcPath, dstPath)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+
+	in, openErr := os.Open(filepath.Clean(srcPath))
+	if openErr != nil {
+		return openErr
+	}
+	defer func() { _ = in.Close() }()
+
+	dstDir := filepath.Dir(dstPath)
+	tmpDst, tmpErr := os.CreateTemp(dstDir, ".flowsk-restore-*.tmp")
+	if tmpErr != nil {
+		return tmpErr
+	}
+	tmpPath := tmpDst.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, copyErr := io.Copy(tmpDst, in); copyErr != nil {
+		_ = tmpDst.Close()
+		return copyErr
+	}
+	if syncErr := tmpDst.Sync(); syncErr != nil {
+		_ = tmpDst.Close()
+		return syncErr
+	}
+	if closeErr := tmpDst.Close(); closeErr != nil {
+		return closeErr
+	}
+	if chErr := os.Chmod(tmpPath, 0o600); chErr != nil {
+		return chErr
+	}
+	if renErr := os.Rename(tmpPath, dstPath); renErr != nil {
+		return renErr
+	}
+	cleanup = false
+	_ = os.Remove(srcPath)
+	return nil
+}
+
 // CreateSnapshot exports a consistent online backup of the volume's SQLite database
 // using `VACUUM INTO` into TempDir, computes its SHA-256 digest, fsyncs, and atomically
 // renames it into SnapshotsDir while holding the exclusive snapshots advisory lock.
@@ -477,6 +674,12 @@ func (a *Adapter) CreateSnapshot(ctx context.Context, label string) (SnapshotMet
 	}
 	defer func() { _ = release() }()
 
+	return a.createSnapshotLocked(ctx, op, label, "")
+}
+
+// createSnapshotLocked executes the `VACUUM INTO` export while the caller already
+// holds the exclusive `"snapshots"` advisory lock, preventing self-deadlock during RestoreSnapshot.
+func (a *Adapter) createSnapshotLocked(ctx context.Context, op, label, explicitSrcPath string) (SnapshotMetadata, error) {
 	if err := os.MkdirAll(a.layout.SnapshotsDir, 0o750); err != nil {
 		return SnapshotMetadata{}, fmt.Errorf("%s: create snapshots dir: %w", op, err)
 	}
@@ -484,9 +687,13 @@ func (a *Adapter) CreateSnapshot(ctx context.Context, label string) (SnapshotMet
 		return SnapshotMetadata{}, fmt.Errorf("%s: create temp dir: %w", op, err)
 	}
 
-	srcDBPath, err := a.resolveSourceSQLitePath(op)
-	if err != nil {
-		return SnapshotMetadata{}, err
+	srcDBPath := explicitSrcPath
+	if strings.TrimSpace(srcDBPath) == "" {
+		var err error
+		srcDBPath, err = a.resolveSourceSQLitePath(op)
+		if err != nil {
+			return SnapshotMetadata{}, err
+		}
 	}
 
 	createdAt := time.Now().UTC()
@@ -506,6 +713,7 @@ func (a *Adapter) CreateSnapshot(ctx context.Context, label string) (SnapshotMet
 	if err != nil {
 		return SnapshotMetadata{}, fmt.Errorf("%s: open source sqlite: %w", op, err)
 	}
+	srcSQLDB.SetMaxOpenConns(1)
 	defer func() { _ = srcSQLDB.Close() }()
 
 	escapedStagePath := strings.ReplaceAll(stagedDBPath, "'", "''")
@@ -552,6 +760,208 @@ func (a *Adapter) CreateSnapshot(ctx context.Context, label string) (SnapshotMet
 		SizeBytes:      sizeBytes,
 		ChecksumSHA256: checksumHex,
 		CreatedAt:      createdAt,
+	}, nil
+}
+
+// VerifySnapshot validates a finalized snapshot artifact by comparing its read-only
+// SHA-256 checksum against its `.meta.json` sidecar (when present) and running
+// SQLite `PRAGMA integrity_check` in read-only immutable mode. Missing files return
+// errs.ErrNotFound; corrupt or tampered files return SnapshotVerification with Valid=false.
+func (a *Adapter) VerifySnapshot(ctx context.Context, snapshotID string) (SnapshotVerification, error) {
+	const op = "volume.SnapshotExporter.VerifySnapshot"
+	if err := ctx.Err(); err != nil {
+		return SnapshotVerification{}, fmt.Errorf("%s: %w", op, err)
+	}
+	cleanID, err := validateSnapshotID(op, snapshotID)
+	if err != nil {
+		return SnapshotVerification{}, err
+	}
+	return a.verifySnapshotLocked(ctx, op, cleanID)
+}
+
+func (a *Adapter) verifySnapshotLocked(ctx context.Context, op, cleanID string) (SnapshotVerification, error) {
+	dbPath := filepath.Join(a.layout.SnapshotsDir, cleanID+".db")
+	metaPath := filepath.Join(a.layout.SnapshotsDir, cleanID+".meta.json")
+
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return SnapshotVerification{}, errs.New(errs.ErrNotFound, op, fmt.Sprintf("snapshot %q does not exist", cleanID))
+		}
+		return SnapshotVerification{}, fmt.Errorf("%s: stat snapshot %q: %w", op, cleanID, err)
+	}
+	if info.IsDir() {
+		return SnapshotVerification{}, errs.Validation(op, "snapshot path is a directory", errs.FieldViolation{
+			Field:       "snapshot_id",
+			Description: fmt.Sprintf("snapshot path %q is a directory", cleanID),
+		})
+	}
+
+	actualSum, err := computeFileSHA256ReadOnly(dbPath)
+	if err != nil {
+		return SnapshotVerification{}, fmt.Errorf("%s: compute snapshot sha256: %w", op, err)
+	}
+
+	expectedSum := ""
+	sidecarCorrupt := false
+	if rawSidecar, readErr := os.ReadFile(filepath.Clean(metaPath)); readErr == nil {
+		var sc snapshotSidecar
+		if jsonErr := json.Unmarshal(rawSidecar, &sc); jsonErr != nil {
+			sidecarCorrupt = true
+		} else {
+			expectedSum = strings.TrimSpace(sc.ChecksumSHA256)
+		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return SnapshotVerification{}, fmt.Errorf("%s: read snapshot metadata: %w", op, readErr)
+	}
+
+	checksumMatch := !sidecarCorrupt && (expectedSum == "" || strings.EqualFold(expectedSum, actualSum))
+	integrityOK, err := checkSQLiteIntegrity(ctx, dbPath)
+	if err != nil {
+		return SnapshotVerification{}, fmt.Errorf("%s: %w", op, err)
+	}
+
+	return SnapshotVerification{
+		ID:             cleanID,
+		FilePath:       dbPath,
+		SizeBytes:      info.Size(),
+		ExpectedSHA256: expectedSum,
+		ActualSHA256:   actualSum,
+		ChecksumMatch:  checksumMatch,
+		IntegrityOK:    integrityOK,
+		Valid:          checksumMatch && integrityOK,
+		CheckedAt:      time.Now().UTC(),
+	}, nil
+}
+
+// RestoreSnapshot acquires the exclusive `"snapshots"` advisory lock, verifies
+// snapshotID, creates an automatic `"pre-restore"` safety snapshot if the destination
+// database already exists, stages a clean copy via `VACUUM INTO` in TempDir,
+// truncates and removes stale WAL/SHM sidecars, atomically renames into targetPath,
+// and confirms `PRAGMA integrity_check == "ok"` on the restored database.
+func (a *Adapter) RestoreSnapshot(ctx context.Context, snapshotID string) (SnapshotRestoreResult, error) {
+	const op = "volume.SnapshotExporter.RestoreSnapshot"
+	if err := ctx.Err(); err != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: %w", op, err)
+	}
+	cleanID, err := validateSnapshotID(op, snapshotID)
+	if err != nil {
+		return SnapshotRestoreResult{}, err
+	}
+
+	release, err := a.Locker().AcquireExclusive(ctx, snapshotLockName)
+	if err != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: acquire snapshot lock: %w", op, err)
+	}
+	defer func() { _ = release() }()
+
+	ver, err := a.verifySnapshotLocked(ctx, op, cleanID)
+	if err != nil {
+		return SnapshotRestoreResult{}, err
+	}
+	if !ver.Valid {
+		return SnapshotRestoreResult{}, errs.Validation(
+			op,
+			fmt.Sprintf("snapshot %q failed verification (checksum_match=%t, integrity_ok=%t)", ver.ID, ver.ChecksumMatch, ver.IntegrityOK),
+			errs.FieldViolation{
+				Field:       "snapshot_id",
+				Description: "snapshot must pass SHA-256 checksum and SQLite PRAGMA integrity_check before restore",
+			},
+		)
+	}
+
+	targetPath := a.sqlitePath
+	if strings.TrimSpace(targetPath) == "" {
+		targetPath = filepath.Join(a.layout.DatabaseDir, "flowsk.db")
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o750); err != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: create target database directory: %w", op, err)
+	}
+	if err := os.MkdirAll(a.layout.TempDir, 0o750); err != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: create temp directory: %w", op, err)
+	}
+
+	var (
+		targetExisted bool
+		preBackupID   string
+	)
+	if info, statErr := os.Stat(targetPath); statErr == nil {
+		if info.IsDir() {
+			return SnapshotRestoreResult{}, errs.Validation(op, "target SQLite database path is a directory", errs.FieldViolation{
+				Field:       "target_path",
+				Description: fmt.Sprintf("%q is a directory", targetPath),
+			})
+		}
+		targetExisted = true
+		preMeta, preErr := a.createSnapshotLocked(ctx, op, "pre-restore", targetPath)
+		if preErr != nil {
+			return SnapshotRestoreResult{}, fmt.Errorf("%s: create automatic pre-restore backup: %w", op, preErr)
+		}
+		preBackupID = preMeta.ID
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: stat target database %q: %w", op, targetPath, statErr)
+	}
+
+	stagedPath := filepath.Join(a.layout.TempDir, fmt.Sprintf("restore-%s-%s.db.tmp", cleanID, uuid.NewString()[:8]))
+	_ = os.Remove(stagedPath)
+	cleanupStaged := true
+	defer func() {
+		if cleanupStaged {
+			_ = os.Remove(stagedPath)
+		}
+	}()
+
+	snapDB, err := sql.Open("sqlite", sqliteReadOnlyImmutableDSN(ver.FilePath))
+	if err != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: open verified snapshot: %w", op, err)
+	}
+	snapDB.SetMaxOpenConns(1)
+	escapedStagePath := strings.ReplaceAll(stagedPath, "'", "''")
+	_, vacuumErr := snapDB.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escapedStagePath))
+	closeSnapErr := snapDB.Close()
+	if vacuumErr != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: sqlite VACUUM INTO stage: %w", op, vacuumErr)
+	}
+	if closeSnapErr != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: close snapshot handle: %w", op, closeSnapErr)
+	}
+
+	checksumHex, sizeBytes, err := computeFileSHA256AndSync(stagedPath)
+	if err != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: checksum/fsync staged restore file: %w", op, err)
+	}
+
+	if targetExisted {
+		if tgtDB, openTgtErr := sql.Open("sqlite", targetPath+"?_busy_timeout=10000"); openTgtErr == nil {
+			tgtDB.SetMaxOpenConns(1)
+			_, _ = tgtDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+			_ = tgtDB.Close()
+		}
+		_ = os.Remove(targetPath + "-wal")
+		_ = os.Remove(targetPath + "-shm")
+	}
+
+	if err := replaceFileAtomic(stagedPath, targetPath); err != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: atomic replace target database: %w", op, err)
+	}
+	cleanupStaged = false
+	_ = syncDirectory(filepath.Dir(targetPath))
+
+	restoredOK, err := checkSQLiteIntegrity(ctx, targetPath)
+	if err != nil {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: verify restored database: %w", op, err)
+	}
+	if !restoredOK {
+		return SnapshotRestoreResult{}, fmt.Errorf("%s: restored database %q failed SQLite PRAGMA integrity_check", op, targetPath)
+	}
+
+	return SnapshotRestoreResult{
+		RestoredID:         ver.ID,
+		TargetPath:         targetPath,
+		PreRestoreBackupID: preBackupID,
+		SizeBytes:          sizeBytes,
+		ChecksumSHA256:     checksumHex,
+		RestoredAt:         time.Now().UTC(),
 	}, nil
 }
 
