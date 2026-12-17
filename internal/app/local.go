@@ -41,6 +41,7 @@ import (
 // pure domain services and the Cloudflare Code Mode JavaScript engine.
 type localEngine struct {
 	adapter       db.DatabaseAdapter
+	instanceID    uuid.UUID
 	workspaceRepo workspace.Repository
 	projectRepo   project.Repository
 	objectiveRepo objective.Repository
@@ -191,6 +192,20 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 		}
 	}
 
+	var instanceID uuid.UUID
+	if instRepo := adapter.InstanceRepository(); instRepo != nil {
+		if autoMigrate {
+			meta, instErr := instRepo.EnsureInstanceID(ctx)
+			if instErr != nil {
+				_ = adapter.Close()
+				return nil, fmt.Errorf("ensure instance metadata: %w", instErr)
+			}
+			instanceID = meta.InstanceID
+		} else if meta, instErr := instRepo.GetInstanceMetadata(ctx); instErr == nil {
+			instanceID = meta.InstanceID
+		}
+	}
+
 	txMgr := adapter.TxManager()
 	wsRepo := adapter.WorkspaceRepository()
 	projRepo := adapter.ProjectRepository()
@@ -223,6 +238,7 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 
 	eng := &localEngine{
 		adapter:       adapter,
+		instanceID:    instanceID,
 		workspaceRepo: wsRepo,
 		projectRepo:   projRepo,
 		objectiveRepo: objRepo,
@@ -283,6 +299,14 @@ func (e *localEngine) CodeExecutor() languagehandler.CodeExecutor { return e.cod
 
 // GuideProvider satisfies languagehandler ServicesDependencies.
 func (e *localEngine) GuideProvider() language.GuideProvider { return e.guideProv }
+
+// InstanceID returns the permanent immutable UUID of this Flowsk database instance.
+func (e *localEngine) InstanceID() uuid.UUID {
+	if e == nil {
+		return uuid.Nil
+	}
+	return e.instanceID
+}
 
 // ensureWorkspaceAndActor resolves a workspace by UUID or slug (auto-creating
 // "default" when absent) and ensures the caller's actor handle is enrolled in

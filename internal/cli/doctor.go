@@ -4,12 +4,15 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mindmain/flowsk/internal/config"
 	"github.com/mindmain/flowsk/internal/skill"
 	"github.com/mindmain/flowsk/internal/version"
 	"github.com/spf13/cobra"
@@ -31,6 +34,7 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 		taskClient TaskClient
 		localPaths LocalPathRegistry
 		dbAdmin    DatabaseAdmin
+		syncClient SyncClient
 		formatter  OutputFormatter
 	)
 	if deps != nil {
@@ -39,6 +43,9 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 		localPaths = deps.LocalPathRegistry()
 		dbAdmin = deps.DatabaseAdmin()
 		formatter = deps.OutputFormatter()
+		if sDep, ok := deps.(SyncDependency); ok {
+			syncClient = sDep.SyncClient()
+		}
 	}
 
 	var (
@@ -131,6 +138,7 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 
 			// 2. Database & Migrations check.
 			dbHealthy := false
+			dbDriver := ""
 			if mode == "remote" {
 				if wsClient == nil {
 					addCheck(DoctorCheckView{
@@ -155,6 +163,7 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 				}
 			} else {
 				driver, dsn, resolveErr := resolveDoctorDBDriverAndDSN(v, opts)
+				dbDriver = driver
 				if resolveErr != nil {
 					addCheck(DoctorCheckView{
 						Name:    "database",
@@ -213,6 +222,65 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 							})
 						}
 					}
+				}
+			}
+
+			// 2b. Permanent instance_id resolution & profile cache verification.
+			activeProfileName := ""
+			if opts != nil {
+				activeProfileName = strings.TrimSpace(opts.Profile)
+			}
+			cachedInstanceID := ""
+			if activeProfileName != "" {
+				if store, loadErr := config.LoadProfileStore(cfgFile); loadErr == nil {
+					if prof, ok := store.Profiles[activeProfileName]; ok {
+						cachedInstanceID = strings.TrimSpace(prof.InstanceID)
+					}
+				}
+			}
+			report.InstanceID = cachedInstanceID
+			canQueryLiveIdentity := mode == "remote" || dbDriver == "sqlite"
+			if syncClient != nil {
+				if dbHealthy && canQueryLiveIdentity {
+					probeCtx, cancelProbe := context.WithTimeout(ctx, 2*time.Second)
+					info, infoErr := syncClient.GetInstanceInfo(probeCtx, SyncEndpointRef{}, "")
+					cancelProbe()
+					if infoErr != nil {
+						addCheck(DoctorCheckView{
+							Name:    "identity",
+							Status:  "warn",
+							Summary: fmt.Sprintf("Could not resolve live instance_id: %v", infoErr),
+							Hint:    "Ensure database migrations are up to date ('flowsk db migrate up')",
+						})
+					} else if liveID := strings.TrimSpace(info.InstanceID); liveID != "" {
+						report.InstanceID = liveID
+						if cachedInstanceID != "" && !strings.EqualFold(liveID, cachedInstanceID) {
+							addCheck(DoctorCheckView{
+								Name:    "identity",
+								Status:  "warn",
+								Summary: fmt.Sprintf("Live instance_id %s differs from cached profile %q instance-id %s", liveID, activeProfileName, cachedInstanceID),
+								Hint:    fmt.Sprintf("Run 'flowsk config set instance-id %s --profile %s' to update cached profile identity", liveID, activeProfileName),
+							})
+						} else if cachedInstanceID != "" {
+							addCheck(DoctorCheckView{
+								Name:    "identity",
+								Status:  "ok",
+								Summary: fmt.Sprintf("Instance ID %s verified (matches cached profile %q)", liveID, activeProfileName),
+							})
+						} else {
+							addCheck(DoctorCheckView{
+								Name:    "identity",
+								Status:  "ok",
+								Summary: fmt.Sprintf("Instance ID %s active", liveID),
+							})
+						}
+					}
+				} else {
+					addCheck(DoctorCheckView{
+						Name:    "identity",
+						Status:  "skip",
+						Summary: "Skipped live instance_id inspection (database not initialized or unreachable)",
+					})
 				}
 			}
 
@@ -442,11 +510,16 @@ func fileExistsOnDisk(path string) bool {
 }
 
 func renderHumanDoctorReport(w io.Writer, v DoctorReportView) error {
+	subtitle := fmt.Sprintf("%s • mode:%s • skill sha256:%s", v.Version, v.Mode, skill.ShortHash(v.EmbeddedSkillSHA256))
+	if strings.TrimSpace(v.InstanceID) != "" {
+		subtitle = fmt.Sprintf("%s • mode:%s • id:%s • skill sha256:%s",
+			v.Version, v.Mode, shortConfigInstanceID(v.InstanceID), skill.ShortHash(v.EmbeddedSkillSHA256))
+	}
 	header := lipgloss.JoinHorizontal(
 		lipgloss.Center,
 		tuiTitleBadgeStyle.Render("FLOWSK DOCTOR"),
 		"  ",
-		tuiSubtitleStyle.Render(fmt.Sprintf("%s • mode:%s • skill sha256:%s", v.Version, v.Mode, skill.ShortHash(v.EmbeddedSkillSHA256))),
+		tuiSubtitleStyle.Render(subtitle),
 	)
 
 	var b strings.Builder

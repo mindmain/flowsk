@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
+	"github.com/mindmain/flowsk/internal/config"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -85,6 +87,9 @@ const (
 type GlobalOptions struct {
 	// ConfigFile overrides the default ~/.flowsk/config.yaml path.
 	ConfigFile string
+
+	// Profile selects a named instance profile from ~/.flowsk/config.yaml (FLOWSK_PROFILE).
+	Profile string
 
 	// DBPath is the local SQLite database file path used in Local Embedded Mode
 	// when ServerURL is empty (FLOWSK_DB_PATH, default ~/.flowsk/flowsk.db).
@@ -210,6 +215,7 @@ func BindGlobalFlags(rootCmd *cobra.Command, v *viper.Viper, opts *GlobalOptions
 	defaultDB, _ := DefaultLocalDBFile()
 
 	pflags.StringVar(&opts.ConfigFile, "config", "", "Path to client config file (default ~/.flowsk/config.yaml; never reads target repo)")
+	pflags.String("profile", "", "Named instance profile from ~/.flowsk/config.yaml (env FLOWSK_PROFILE)")
 	pflags.String("db-path", defaultDB, "Local SQLite database path used when --server-url is empty (env FLOWSK_DB_PATH)")
 	pflags.String("server-url", "", "Optional remote Flowsk ConnectRPC server URL; empty uses local SQLite directly (env FLOWSK_SERVER_URL)")
 	pflags.String("auth-token", "", "Optional bearer token for remote ConnectRPC servers (env FLOWSK_AUTH_TOKEN)")
@@ -227,6 +233,7 @@ func BindGlobalFlags(rootCmd *cobra.Command, v *viper.Viper, opts *GlobalOptions
 
 	keys := []string{
 		"config",
+		"profile",
 		"db-path",
 		"server-url",
 		"auth-token",
@@ -246,46 +253,164 @@ func BindGlobalFlags(rootCmd *cobra.Command, v *viper.Viper, opts *GlobalOptions
 
 // LoadGlobalOptions loads user-level YAML configuration (strictly from
 // --config / FLOWSK_CONFIG or ~/.flowsk/config.yaml, never from the
-// target Git repository), merges FLOWSK_* environment variables and CLI flags,
-// and validates effective option invariants.
+// target Git repository), merges FLOWSK_* environment variables, active/selected
+// profile overrides, and CLI flags, and validates effective option invariants.
 func LoadGlobalOptions(v *viper.Viper, opts *GlobalOptions) error {
-	return loadGlobalOptionsInternal(v, opts, false)
+	return loadGlobalOptionsInternal(nil, v, opts, false)
 }
 
-func loadGlobalOptionsInternal(v *viper.Viper, opts *GlobalOptions, allowMissingExplicit bool) error {
-	explicitCfg := strings.TrimSpace(opts.ConfigFile)
-	if explicitCfg == "" {
-		explicitCfg = strings.TrimSpace(v.GetString("config"))
+func loadGlobalOptionsInternal(cmd *cobra.Command, v *viper.Viper, opts *GlobalOptions, allowMissingExplicit bool) error {
+	if opts == nil {
+		return errors.New("global options must not be nil")
 	}
 
+	explicitCfg := strings.TrimSpace(opts.ConfigFile)
+	if f := lookupCommandFlag(cmd, "config"); f != nil && f.Changed {
+		explicitCfg = strings.TrimSpace(f.Value.String())
+	} else {
+		if explicitCfg == "" && v != nil {
+			explicitCfg = strings.TrimSpace(v.GetString("config"))
+		}
+		if explicitCfg == "" {
+			explicitCfg = strings.TrimSpace(os.Getenv(envPrefix + "_CONFIG"))
+		}
+	}
+
+	cfgPath := explicitCfg
 	if explicitCfg != "" {
-		v.SetConfigFile(explicitCfg)
-		if err := v.ReadInConfig(); err != nil {
-			if !allowMissingExplicit || !os.IsNotExist(err) {
-				return fmt.Errorf("read config file %q: %w", explicitCfg, err)
+		cfgPath = filepath.Clean(explicitCfg)
+		if v != nil {
+			v.SetConfigFile(explicitCfg)
+			if err := v.ReadInConfig(); err != nil {
+				if !allowMissingExplicit || !os.IsNotExist(err) {
+					return fmt.Errorf("read config file %q: %w", explicitCfg, err)
+				}
 			}
 		}
 		opts.ConfigFile = explicitCfg
 	} else if defaultDir, err := DefaultConfigDir(); err == nil {
-		v.AddConfigPath(defaultDir)
-		v.SetConfigName("config")
-		v.SetConfigType("yaml")
-		if readErr := v.ReadInConfig(); readErr != nil {
-			var notFound viper.ConfigFileNotFoundError
-			if !errors.As(readErr, &notFound) && !os.IsNotExist(readErr) {
-				return fmt.Errorf("read default config in %q: %w", defaultDir, readErr)
+		cfgPath = filepath.Join(defaultDir, "config.yaml")
+		if v != nil {
+			v.AddConfigPath(defaultDir)
+			v.SetConfigName("config")
+			v.SetConfigType("yaml")
+			if readErr := v.ReadInConfig(); readErr != nil {
+				var notFound viper.ConfigFileNotFoundError
+				if !errors.As(readErr, &notFound) && !os.IsNotExist(readErr) {
+					return fmt.Errorf("read default config in %q: %w", defaultDir, readErr)
+				}
+			}
+			if used := strings.TrimSpace(v.ConfigFileUsed()); used != "" {
+				cfgPath = used
 			}
 		}
 	}
 
-	opts.DBPath = strings.TrimSpace(v.GetString("db-path"))
-	opts.ServerURL = strings.TrimSpace(v.GetString("server-url"))
-	opts.AuthToken = strings.TrimSpace(v.GetString("auth-token"))
-	opts.Workspace = strings.TrimSpace(v.GetString("workspace"))
-	opts.Project = strings.TrimSpace(v.GetString("project"))
-	opts.Actor = strings.TrimSpace(v.GetString("actor"))
-	opts.Format = OutputFormat(strings.ToLower(strings.TrimSpace(v.GetString("format"))))
-	opts.MaxTokens = v.GetInt("max-tokens")
+	store := config.ProfileStore{
+		Profiles: map[string]config.ProfileConfig{},
+		Extra:    map[string]any{},
+	}
+	if cfgPath != "" {
+		loaded, loadErr := config.LoadProfileStore(cfgPath)
+		if loadErr != nil {
+			return fmt.Errorf("load config %q: %w", cfgPath, loadErr)
+		}
+		store = loaded
+	}
+
+	var (
+		requestedProfile string
+		explicitProfile  bool
+		profileCleared   bool
+	)
+	if f := lookupCommandFlag(cmd, "profile"); f != nil && f.Changed {
+		requestedProfile = strings.TrimSpace(f.Value.String())
+		if requestedProfile == "" {
+			profileCleared = true
+		} else {
+			explicitProfile = true
+		}
+	} else if cmd == nil && strings.TrimSpace(opts.Profile) != "" {
+		requestedProfile = strings.TrimSpace(opts.Profile)
+		explicitProfile = true
+	} else if envProfile, ok := os.LookupEnv(envPrefix + "_PROFILE"); ok && strings.TrimSpace(envProfile) != "" {
+		requestedProfile = strings.TrimSpace(envProfile)
+		explicitProfile = true
+	}
+
+	var (
+		resolvedProfileName string
+		effProfile          config.ProfileConfig
+		fromProfile         bool
+	)
+	if profileCleared {
+		_, effProfile, fromProfile, _ = config.ResolveEffectiveProfile(config.ProfileStore{
+			Workspace: store.Workspace,
+			DBPath:    store.DBPath,
+			ServerURL: store.ServerURL,
+			AuthToken: store.AuthToken,
+			Project:   store.Project,
+			Actor:     store.Actor,
+			Format:    store.Format,
+			MaxTokens: store.MaxTokens,
+		}, "")
+	} else {
+		var resolveErr error
+		resolvedProfileName, effProfile, fromProfile, resolveErr = config.ResolveEffectiveProfile(store, requestedProfile)
+		if resolveErr != nil {
+			if explicitProfile || !isProfileRecoveryCommand(cmd) {
+				return resolveErr
+			}
+			// Allow `config init` / `config use` to recover from a dangling active-profile.
+			resolvedProfileName = ""
+			effProfile = config.ProfileConfig{}
+			fromProfile = false
+		}
+	}
+	opts.Profile = resolvedProfileName
+
+	defaultDB, _ := DefaultLocalDBFile()
+	legacyDBPath := firstNonEmptyCLI(store.DBPath, extraString(store.Extra, "db_path", "local_sqlite_path"))
+	legacyServerURL := firstNonEmptyCLI(store.ServerURL, extraString(store.Extra, "server_url"))
+	legacyAuthToken := firstNonEmptyCLI(store.AuthToken, extraString(store.Extra, "auth_token"))
+	legacyWorkspace := firstNonEmptyCLI(store.Workspace, extraString(store.Extra, "default_workspace_slug"))
+	legacyProject := strings.TrimSpace(store.Project)
+	legacyActor := firstNonEmptyCLI(store.Actor, extraString(store.Extra, "actor_handle"))
+	legacyFormat := firstNonEmptyCLI(store.Format, extraString(store.Extra, "default_format"))
+	legacyMaxTokens := store.MaxTokens
+	if legacyMaxTokens == 0 {
+		if extraMT, ok := extraInt(store.Extra, "default_max_tokens"); ok {
+			legacyMaxTokens = extraMT
+		}
+	}
+
+	profileServerURL := ""
+	profileAuthToken := ""
+	if fromProfile {
+		if effProfile.Kind != config.ProfileKindLocal {
+			profileServerURL = strings.TrimSpace(effProfile.ServerURL)
+			profileAuthToken = strings.TrimSpace(effProfile.AuthToken)
+		}
+	}
+
+	opts.DBPath = resolveOptionString(cmd, "db-path", envPrefix+"_DB_PATH", fromProfile, effProfile.DBPath, true, legacyDBPath, defaultDB)
+	opts.ServerURL = resolveOptionString(cmd, "server-url", envPrefix+"_SERVER_URL", fromProfile, profileServerURL, !fromProfile, legacyServerURL, "")
+	opts.AuthToken = resolveOptionString(cmd, "auth-token", envPrefix+"_AUTH_TOKEN", fromProfile, profileAuthToken, !fromProfile, legacyAuthToken, "")
+	opts.Workspace = resolveOptionString(cmd, "workspace", envPrefix+"_WORKSPACE", fromProfile, effProfile.Workspace, true, legacyWorkspace, "default")
+	opts.Project = resolveOptionString(cmd, "project", envPrefix+"_PROJECT", fromProfile, effProfile.Project, true, legacyProject, "")
+	opts.Actor = resolveOptionString(cmd, "actor", envPrefix+"_ACTOR", fromProfile, effProfile.Actor, true, legacyActor, "")
+
+	rawFormat := resolveOptionString(cmd, "format", envPrefix+"_FORMAT", fromProfile, effProfile.Format, true, legacyFormat, string(FormatAuto))
+	if strings.TrimSpace(rawFormat) == "" {
+		rawFormat = string(FormatAuto)
+	}
+	opts.Format = OutputFormat(strings.ToLower(strings.TrimSpace(rawFormat)))
+
+	maxTokens, err := resolveOptionInt(cmd, "max-tokens", envPrefix+"_MAX_TOKENS", fromProfile, effProfile.MaxTokens, true, legacyMaxTokens, 0)
+	if err != nil {
+		return err
+	}
+	opts.MaxTokens = maxTokens
 
 	if !opts.Format.Valid() {
 		return fmt.Errorf("invalid --format %q: must be one of auto, human, compact, tsv, jsonl, json, md, markdown", opts.Format)
@@ -294,6 +419,104 @@ func loadGlobalOptionsInternal(v *viper.Viper, opts *GlobalOptions, allowMissing
 		return fmt.Errorf("invalid --max-tokens %d: must be >= 0", opts.MaxTokens)
 	}
 	return nil
+}
+
+func isProfileRecoveryCommand(cmd *cobra.Command) bool {
+	if cmd == nil || cmd.Parent() == nil {
+		return false
+	}
+	if cmd.Parent().Name() != "config" {
+		return false
+	}
+	return cmd.Name() == "init" || cmd.Name() == "use"
+}
+
+func resolveOptionString(
+	cmd *cobra.Command,
+	flagName, envName string,
+	fromProfile bool,
+	profileVal string,
+	allowLegacyFallback bool,
+	legacyVal, defaultVal string,
+) string {
+	// 1. Explicit CLI flag wins even when set to "".
+	if f := lookupCommandFlag(cmd, flagName); f != nil && f.Changed {
+		return strings.TrimSpace(f.Value.String())
+	}
+	// 2. Non-empty FLOWSK_* environment variable overrides profile and YAML config.
+	if val, ok := os.LookupEnv(envName); ok && strings.TrimSpace(val) != "" {
+		return strings.TrimSpace(val)
+	}
+	// 3. Selected profile value.
+	if fromProfile && strings.TrimSpace(profileVal) != "" {
+		return strings.TrimSpace(profileVal)
+	}
+	// 4. Legacy top-level YAML keys (when permitted).
+	if allowLegacyFallback && strings.TrimSpace(legacyVal) != "" {
+		return strings.TrimSpace(legacyVal)
+	}
+	// 5. Built-in default.
+	return defaultVal
+}
+
+func resolveOptionInt(
+	cmd *cobra.Command,
+	flagName, envName string,
+	fromProfile bool,
+	profileVal int,
+	allowLegacyFallback bool,
+	legacyVal, defaultVal int,
+) (int, error) {
+	if f := lookupCommandFlag(cmd, flagName); f != nil && f.Changed {
+		parsed, err := strconv.Atoi(strings.TrimSpace(f.Value.String()))
+		if err != nil {
+			return 0, fmt.Errorf("invalid --%s %q: %w", flagName, f.Value.String(), err)
+		}
+		return parsed, nil
+	}
+	if val, ok := os.LookupEnv(envName); ok && strings.TrimSpace(val) != "" {
+		parsed, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s %q: %w", envName, val, err)
+		}
+		return parsed, nil
+	}
+	if fromProfile && profileVal != 0 {
+		return profileVal, nil
+	}
+	if allowLegacyFallback && legacyVal != 0 {
+		return legacyVal, nil
+	}
+	return defaultVal, nil
+}
+
+func extraString(extra map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if raw, ok := extra[k]; ok {
+			if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func extraInt(extra map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		raw, ok := extra[k]
+		if !ok {
+			continue
+		}
+		switch v := raw.(type) {
+		case int:
+			return v, true
+		case int64:
+			return int(v), true
+		case float64:
+			return int(v), true
+		}
+	}
+	return 0, false
 }
 
 type globalOptionsContextKey struct{}

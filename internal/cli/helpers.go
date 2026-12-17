@@ -10,10 +10,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/mindmain/flowsk/internal/config"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -194,115 +194,36 @@ func persistWorkspaceInConfig(opts *GlobalOptions, workspaceSlug string) (string
 		return "", err
 	}
 
-	cfgViper := viper.New()
-	cfgViper.SetConfigType("yaml")
-	if existing, readErr := os.ReadFile(filepath.Clean(cfgFile)); readErr == nil { // #nosec G304 -- user-scoped config path resolved via DefaultConfigFile or --config
-		if err := cfgViper.ReadConfig(strings.NewReader(string(existing))); err != nil {
-			return "", fmt.Errorf("parse existing config %q: %w", cfgFile, err)
+	store, err := config.LoadProfileStore(cfgFile)
+	if err != nil {
+		return "", fmt.Errorf("load existing config %q: %w", cfgFile, err)
+	}
+
+	targetProfile := ""
+	if opts != nil && strings.TrimSpace(opts.Profile) != "" {
+		targetProfile = strings.TrimSpace(opts.Profile)
+	} else if strings.TrimSpace(store.ActiveProfile) != "" {
+		targetProfile = strings.TrimSpace(store.ActiveProfile)
+	}
+
+	if targetProfile != "" {
+		if prof, ok := store.Profiles[targetProfile]; ok {
+			prof.Workspace = workspaceSlug
+			store.Profiles[targetProfile] = prof
+		} else {
+			store.Workspace = workspaceSlug
 		}
-	} else if !os.IsNotExist(readErr) {
-		return "", fmt.Errorf("read config %q: %w", cfgFile, readErr)
-	}
-
-	var b strings.Builder
-	b.WriteString("# Flowsk user-level client configuration (never stored inside Git repositories)\n")
-	_, _ = fmt.Fprintf(&b, "workspace: %q\n", workspaceSlug)
-
-	dbVal := strings.TrimSpace(cfgViper.GetString("db-path"))
-	if dbVal == "" {
-		dbVal = dbFile
-	}
-	_, _ = fmt.Fprintf(&b, "db-path: %q\n", dbVal)
-
-	if srv := strings.TrimSpace(cfgViper.GetString("server-url")); srv != "" {
-		_, _ = fmt.Fprintf(&b, "server-url: %q\n", srv)
-	}
-	if authTok := strings.TrimSpace(cfgViper.GetString("auth-token")); authTok != "" {
-		_, _ = fmt.Fprintf(&b, "auth-token: %q\n", authTok)
-	}
-	if proj := strings.TrimSpace(cfgViper.GetString("project")); proj != "" {
-		_, _ = fmt.Fprintf(&b, "project: %q\n", proj)
-	}
-	if actor := strings.TrimSpace(cfgViper.GetString("actor")); actor != "" {
-		_, _ = fmt.Fprintf(&b, "actor: %q\n", actor)
-	}
-	if fmtVal := strings.TrimSpace(cfgViper.GetString("format")); fmtVal != "" {
-		_, _ = fmt.Fprintf(&b, "format: %q\n", fmtVal)
-	}
-	if mt := cfgViper.GetInt("max-tokens"); mt > 0 {
-		_, _ = fmt.Fprintf(&b, "max-tokens: %d\n", mt)
-	}
-
-	handled := map[string]bool{
-		"workspace":  true,
-		"db-path":    true,
-		"server-url": true,
-		"auth-token": true,
-		"project":    true,
-		"actor":      true,
-		"format":     true,
-		"max-tokens": true,
-	}
-	allSettings := cfgViper.AllSettings()
-	extraKeys := make([]string, 0, len(allSettings))
-	for k := range allSettings {
-		if !handled[strings.ToLower(k)] {
-			extraKeys = append(extraKeys, k)
+	} else {
+		store.Workspace = workspaceSlug
+		if strings.TrimSpace(store.DBPath) == "" && len(store.Profiles) == 0 {
+			store.DBPath = dbFile
 		}
 	}
-	slices.Sort(extraKeys)
-	for _, k := range extraKeys {
-		writeYAMLKeyValue(&b, k, allSettings[k], 0)
-	}
 
-	if err := writeSecureFile(cfgFile, []byte(b.String())); err != nil {
+	if err := config.SaveProfileStore(cfgFile, store); err != nil {
 		return "", err
 	}
 	return cfgFile, nil
-}
-
-func writeYAMLKeyValue(b *strings.Builder, key string, val any, indent int) {
-	pad := strings.Repeat("  ", indent)
-	switch v := val.(type) {
-	case nil:
-		return
-	case string:
-		_, _ = fmt.Fprintf(b, "%s%s: %q\n", pad, key, v)
-	case bool:
-		_, _ = fmt.Fprintf(b, "%s%s: %t\n", pad, key, v)
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
-		_, _ = fmt.Fprintf(b, "%s%s: %v\n", pad, key, v)
-	case []any:
-		if len(v) == 0 {
-			_, _ = fmt.Fprintf(b, "%s%s: []\n", pad, key)
-			return
-		}
-		_, _ = fmt.Fprintf(b, "%s%s:\n", pad, key)
-		for _, elem := range v {
-			switch ev := elem.(type) {
-			case string:
-				_, _ = fmt.Fprintf(b, "%s  - %q\n", pad, ev)
-			default:
-				_, _ = fmt.Fprintf(b, "%s  - %v\n", pad, ev)
-			}
-		}
-	case map[string]any:
-		if len(v) == 0 {
-			_, _ = fmt.Fprintf(b, "%s%s: {}\n", pad, key)
-			return
-		}
-		_, _ = fmt.Fprintf(b, "%s%s:\n", pad, key)
-		subKeys := make([]string, 0, len(v))
-		for sk := range v {
-			subKeys = append(subKeys, sk)
-		}
-		slices.Sort(subKeys)
-		for _, sk := range subKeys {
-			writeYAMLKeyValue(b, sk, v[sk], indent+1)
-		}
-	default:
-		_, _ = fmt.Fprintf(b, "%s%s: %q\n", pad, key, fmt.Sprint(v))
-	}
 }
 
 func readExclusiveFlagTextInput(cmd *cobra.Command, flagName, inlineText, filePath string, fromStdin bool, kindLabel string) (string, error) {

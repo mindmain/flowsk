@@ -102,15 +102,16 @@ Capabilities:
 			out := cmd.OutOrStdout()
 
 			effective := ServeConfig{
-				ListenAddr:  addr,
-				DBDriver:    driver,
-				DBDSN:       dsn,
-				VolumeDir:   strings.TrimSpace(volumeDir),
-				AutoMigrate: autoMigrate,
-				EnableUI:    true,
-				UIWorkspace: ws,
-				UIProject:   proj,
-				UIActor:     strings.TrimSpace(h.opts.Actor),
+				ListenAddr:            addr,
+				DBDriver:              driver,
+				DBDSN:                 dsn,
+				VolumeDir:             strings.TrimSpace(volumeDir),
+				AutoMigrate:           autoMigrate,
+				EnableUI:              true,
+				EnableProfileSwitcher: true,
+				UIWorkspace:           ws,
+				UIProject:             proj,
+				UIActor:               strings.TrimSpace(h.opts.Actor),
 				OnListen: func(boundAddr string) {
 					uiURL := formatBrowserURL(boundAddr)
 					_, _ = fmt.Fprintf(out, "Flowsk Web UI listening on %s (workspace=%s", uiURL, defaultWorkspace(ws))

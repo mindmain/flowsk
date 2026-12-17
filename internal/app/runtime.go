@@ -20,7 +20,9 @@ import (
 	"github.com/mindmain/flowsk/internal/adapter/db"
 	"github.com/mindmain/flowsk/internal/adapter/db/postgres"
 	"github.com/mindmain/flowsk/internal/adapter/db/sqlite"
+	"github.com/mindmain/flowsk/internal/adapter/dockerctl"
 	"github.com/mindmain/flowsk/internal/adapter/localpath"
+	"github.com/mindmain/flowsk/internal/adapter/registry"
 	"github.com/mindmain/flowsk/internal/adapter/volume"
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
@@ -211,6 +213,8 @@ func (d *runtimeDeps) LanguageClient() cli.LanguageClient       { return &dualMo
 func (d *runtimeDeps) AuditClient() cli.AuditClient             { return &dualModeClient{rt: d.rt} }
 func (d *runtimeDeps) DatabaseAdmin() cli.DatabaseAdmin         { return &dbAdminBridge{} }
 func (d *runtimeDeps) SnapshotAdmin() cli.SnapshotAdmin         { return &snapshotAdminBridge{rt: d.rt} }
+func (d *runtimeDeps) DockerManager() cli.DockerManager         { return &dockerManagerBridge{rt: d.rt} }
+func (d *runtimeDeps) SyncClient() cli.SyncClient               { return &syncBridge{rt: d.rt} }
 func (d *runtimeDeps) OutputFormatter() cli.OutputFormatter     { return nil }
 
 // localPathBridge adapts `internal/adapter/localpath.FileRegistry` to `cli.LocalPathRegistry`.
@@ -644,6 +648,170 @@ func countApplied(items []db.MigrationVersionStatus) int {
 		}
 	}
 	return n
+}
+
+// dockerManagerBridge implements `cli.DockerManager` using `internal/adapter/dockerctl`.
+type dockerManagerBridge struct {
+	rt *Runtime
+}
+
+func (b *dockerManagerBridge) newManager(ctx context.Context) *dockerctl.Manager {
+	opts := b.rt.optionsFromCtx(ctx)
+	flowskHome := ""
+	if strings.TrimSpace(opts.ConfigFile) != "" {
+		flowskHome = filepath.Dir(filepath.Clean(opts.ConfigFile))
+	} else if dir, err := cli.DefaultFlowskHomeDir(); err == nil {
+		flowskHome = dir
+	}
+	return dockerctl.NewManager(dockerctl.Config{
+		FlowskHome: flowskHome,
+	})
+}
+
+func (b *dockerManagerBridge) ListImages(ctx context.Context, imageRef string, includePrereleases bool) (cli.DockerImageListView, error) {
+	resolvedImage := strings.Trim(strings.TrimSpace(imageRef), "/")
+	if resolvedImage == "" {
+		resolvedImage = registry.DefaultGHCRImage
+	}
+
+	tags, err := b.newManager(ctx).ListImages(ctx, resolvedImage, includePrereleases)
+	if err != nil {
+		if errors.Is(err, registry.ErrUnpublished) {
+			return cli.DockerImageListView{
+				Image:              resolvedImage,
+				IncludePrereleases: includePrereleases,
+				Status:             "unpublished",
+				Message:            fmt.Sprintf("No public images published at %s yet (pass --local-image to 'flowsk docker install' for local builds).", resolvedImage),
+				Items:              []cli.DockerImageTagView{},
+			}, nil
+		}
+		return cli.DockerImageListView{}, err
+	}
+
+	views := make([]cli.DockerImageTagView, 0, len(tags))
+	for _, t := range tags {
+		views = append(views, cli.DockerImageTagView{
+			Image:        resolvedImage,
+			Tag:          t.Tag,
+			Available:    t.Available,
+			IsSemver:     t.IsSemver,
+			IsPrerelease: t.IsPrerelease,
+		})
+	}
+	return cli.DockerImageListView{
+		Image:              resolvedImage,
+		IncludePrereleases: includePrereleases,
+		Status:             "ok",
+		Items:              views,
+	}, nil
+}
+
+func (b *dockerManagerBridge) Install(ctx context.Context, in cli.DockerInstallInput) (cli.DockerInstallView, error) {
+	res, err := b.newManager(ctx).Install(ctx, dockerctl.InstallOptions{
+		Profile:          in.Profile,
+		Image:            in.Image,
+		Tag:              in.Tag,
+		Port:             in.Port,
+		BindHost:         in.BindHost,
+		DBDriver:         in.DBDriver,
+		EnableAuth:       in.EnableAuth,
+		AuthToken:        in.AuthToken,
+		DisableUI:        in.DisableUI,
+		LocalImage:       in.LocalImage,
+		DryRun:           in.DryRun,
+		ComposeDir:       in.ComposeDir,
+		DefaultWorkspace: in.DefaultWorkspace,
+	})
+	if err != nil {
+		return cli.DockerInstallView{}, err
+	}
+	return cli.DockerInstallView{
+		Profile:       res.Profile,
+		Image:         res.Image,
+		Tag:           res.Tag,
+		ContainerName: res.ContainerName,
+		StackPrefix:   res.StackPrefix,
+		ComposeDir:    res.ComposeDir,
+		Port:          res.Port,
+		BindHost:      res.BindHost,
+		DBDriver:      res.DBDriver,
+		ServerURL:     res.ServerURL,
+		AuthToken:     res.AuthToken,
+		HasAuth:       res.HasAuth,
+		InstanceID:    res.InstanceID,
+		UIEnabled:     res.UIEnabled,
+		LocalImage:    res.LocalImage,
+		DryRun:        res.DryRun,
+	}, nil
+}
+
+func (b *dockerManagerBridge) Status(ctx context.Context, in cli.DockerStatusInput) (cli.DockerStatusItemView, error) {
+	st, err := b.newManager(ctx).Status(ctx, in.Profile, in.ComposeDir, in.ServerURL, in.AuthToken)
+	if err != nil {
+		return cli.DockerStatusItemView{}, err
+	}
+	return cli.DockerStatusItemView{
+		Profile:       st.Profile,
+		Active:        in.Active,
+		Image:         st.Image,
+		Tag:           st.Tag,
+		ContainerName: st.ContainerName,
+		StackPrefix:   st.StackPrefix,
+		ComposeDir:    st.ComposeDir,
+		Port:          st.Port,
+		DBDriver:      st.DBDriver,
+		State:         st.State,
+		Health:        st.Health,
+		Running:       st.Running,
+		HealthzOK:     st.HealthzOK,
+		ServerURL:     st.ServerURL,
+		InstanceID:    st.InstanceID,
+		ServerVersion: st.ServerVersion,
+	}, nil
+}
+
+func (b *dockerManagerBridge) Start(ctx context.Context, composeDir string) error {
+	return b.newManager(ctx).Start(ctx, composeDir)
+}
+
+func (b *dockerManagerBridge) Stop(ctx context.Context, composeDir string) error {
+	return b.newManager(ctx).Stop(ctx, composeDir)
+}
+
+func (b *dockerManagerBridge) Remove(ctx context.Context, composeDir string, purgeVolumes bool) error {
+	_, err := b.newManager(ctx).Remove(ctx, composeDir, purgeVolumes)
+	return err
+}
+
+func (b *dockerManagerBridge) Upgrade(ctx context.Context, in cli.DockerUpgradeInput) (cli.DockerUpgradeView, error) {
+	res, err := b.newManager(ctx).Upgrade(ctx, dockerctl.UpgradeOptions{
+		Profile:                in.Profile,
+		ComposeDir:             in.ComposeDir,
+		Image:                  in.Image,
+		NewTag:                 in.NewTag,
+		DBDriver:               in.DBDriver,
+		Port:                   in.Port,
+		AuthToken:              in.AuthToken,
+		TakePreUpgradeSnapshot: in.TakePreUpgradeSnapshot,
+		LocalImage:             in.LocalImage,
+		DryRun:                 in.DryRun,
+	})
+	if err != nil {
+		return cli.DockerUpgradeView{}, err
+	}
+	return cli.DockerUpgradeView{
+		Profile:       res.Profile,
+		ComposeDir:    res.ComposeDir,
+		Image:         res.Image,
+		PreviousTag:   res.PreviousTag,
+		NewTag:        res.NewTag,
+		DBDriver:      res.DBDriver,
+		SnapshotID:    res.SnapshotID,
+		InstanceID:    res.InstanceID,
+		ServerURL:     res.ServerURL,
+		AlreadyLatest: res.AlreadyLatest,
+		DryRun:        res.DryRun,
+	}, nil
 }
 
 // dualModeClient routes every CLI client call either to the in-process local

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/mindmain/flowsk/internal/cli"
+	"github.com/mindmain/flowsk/internal/config"
 	"github.com/mindmain/flowsk/internal/transport/mcp"
 )
 
@@ -2478,5 +2479,213 @@ func TestQuestionCommandLifecycleAndBundleIntegration(t *testing.T) {
 		if !strings.Contains(delOut, key) {
 			t.Fatalf("delete question format=%s missing %s:\n%s", format, key, delOut)
 		}
+	}
+}
+
+// TestConfigProfilesAndPrecedence exercises `flowsk config add|set|use|list|show|remove`,
+// `--profile` / `FLOWSK_PROFILE` precedence (flag > env > profile > legacy YAML > defaults),
+// token redaction across output encodings, and profile preservation in `workspace use`.
+func TestConfigProfilesAndPrecedence(t *testing.T) {
+	tmp := t.TempDir()
+	flowskHome := filepath.Join(tmp, ".flowsk")
+	t.Setenv("HOME", tmp)
+	t.Setenv("FLOWSK_HOME", flowskHome)
+	t.Setenv("FLOWSK_PROFILE", "")
+	t.Setenv("FLOWSK_SERVER_URL", "")
+	t.Setenv("FLOWSK_AUTH_TOKEN", "")
+	t.Setenv("FLOWSK_WORKSPACE", "")
+	t.Setenv("FLOWSK_DB_PATH", "")
+
+	env := newInMemoryEnv()
+	cfgFile := filepath.Join(flowskHome, "config.yaml")
+
+	// 1. Add local, docker, and remote profiles; verify validation & duplicate rejection.
+	if _, _, err := execCLI(t, env, "", "config", "add", "Invalid Name"); err == nil {
+		t.Fatal("expected invalid profile name error")
+	}
+	if _, _, err := execCLI(t, env, "", "config", "add", "bad-remote", "--kind", "remote"); err == nil {
+		t.Fatal("expected missing --server-url error for remote profile")
+	}
+	if _, _, err := execCLI(t, env, "", "config", "add", "bad-scheme", "--kind", "docker", "--server-url", "ftp://127.0.0.1:8080"); err == nil {
+		t.Fatal("expected invalid URL scheme error")
+	}
+	if _, _, err := execCLI(t, env, "", "config", "add", "bad-local", "--kind", "local", "--server-url", "https://example.com"); err == nil {
+		t.Fatal("expected error when --server-url set on local profile")
+	}
+
+	customLocalDB := filepath.Join(tmp, "work.db")
+	if err := os.WriteFile(customLocalDB, []byte("keep-db-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustExecCLI(t, env, "", "config", "add", "work-local", "--kind", "local", "--db-path", customLocalDB, "--workspace", "local-ws")
+	mustExecCLI(t, env, "", "config", "add", "docker-dev", "--kind", "docker", "--server-url", "http://127.0.0.1:18080/", "--auth-token", "tok_docker_123", "--workspace", "docker-ws", "--instance-id", "019c8e12-4a20-7000-8000-000000000001")
+	mustExecCLI(t, env, "", "config", "add", "office", "--server-url", "https://office.example.com", "--auth-token", "tok_office_secret", "--workspace", "office-ws", "--project", "CORE", "--actor", "mario", "--use")
+
+	if _, _, err := execCLI(t, env, "", "config", "add", "office", "--kind", "remote", "--server-url", "https://dup.example.com"); err == nil {
+		t.Fatal("expected duplicate profile name error")
+	}
+
+	// Verify 0600 permissions on config.yaml.
+	info, err := os.Stat(cfgFile)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 config.yaml permissions, err=%v mode=%v", err, info.Mode().Perm())
+	}
+
+	// 2. Verify `config list` redacts auth tokens across all formats and `--redact=false` reveals them.
+	for _, format := range []string{"human", "compact", "tsv", "jsonl", "json", "md"} {
+		listOut := mustExecCLI(t, env, "", "--format", format, "config", "list")
+		if strings.Contains(listOut, "tok_office_secret") || strings.Contains(listOut, "tok_docker_123") {
+			t.Fatalf("config list format=%s leaked raw auth token:\n%s", format, listOut)
+		}
+		if !strings.Contains(listOut, "office") || !strings.Contains(listOut, "docker-dev") || !strings.Contains(listOut, "work-local") {
+			t.Fatalf("config list format=%s missing registered profiles:\n%s", format, listOut)
+		}
+	}
+	unredactedList := mustExecCLI(t, env, "", "--format", "json", "config", "list", "--redact=false")
+	if !strings.Contains(unredactedList, "tok_office_secret") || !strings.Contains(unredactedList, "tok_docker_123") {
+		t.Fatalf("expected raw tokens with --redact=false, got:\n%s", unredactedList)
+	}
+
+	// 3. Verify `config show` reflects active profile ("office") and redacts token by default.
+	showJSON := mustExecCLI(t, env, "", "--format", "json", "config", "show")
+	var showView cli.ConfigShowView
+	if err := json.Unmarshal([]byte(showJSON), &showView); err != nil {
+		t.Fatalf("unmarshal config show json: %v", err)
+	}
+	if showView.Mode != "remote" || showView.Profile != "office" || showView.ServerURL != "https://office.example.com" ||
+		showView.Workspace != "office-ws" || showView.Project != "CORE" || showView.Actor != "mario" || showView.AuthToken != "***REDACTED***" {
+		t.Fatalf("unexpected config show view for active profile office: %+v", showView)
+	}
+
+	// 4. Verify precedence:
+	//    a) Explicit `--server-url ""` forces local mode even when remote `office` is active!
+	forcedLocalJSON := mustExecCLI(t, env, "", "--server-url", "", "--format", "json", "config", "show")
+	var forcedLocal cli.ConfigShowView
+	if err := json.Unmarshal([]byte(forcedLocalJSON), &forcedLocal); err != nil {
+		t.Fatalf("unmarshal forced local show: %v", err)
+	}
+	if forcedLocal.Mode != "local" || forcedLocal.ServerURL != "" {
+		t.Fatalf("expected explicit --server-url \"\" to force local mode, got %+v", forcedLocal)
+	}
+
+	//    b) `--profile` selects another profile (and fails fast if nonexistent).
+	dockerShowJSON := mustExecCLI(t, env, "", "--profile", "docker-dev", "--format", "json", "config", "show")
+	var dockerShow cli.ConfigShowView
+	if err := json.Unmarshal([]byte(dockerShowJSON), &dockerShow); err != nil {
+		t.Fatalf("unmarshal docker-dev show: %v", err)
+	}
+	if dockerShow.Profile != "docker-dev" || dockerShow.InstanceID != "019c8e12-4a20-7000-8000-000000000001" ||
+		dockerShow.ServerURL != "http://127.0.0.1:18080" || dockerShow.Workspace != "docker-ws" {
+		t.Fatalf("unexpected --profile docker-dev show view: %+v", dockerShow)
+	}
+	if _, _, err := execCLI(t, env, "", "--profile", "nonexistent", "config", "show"); err == nil {
+		t.Fatal("expected error for nonexistent --profile")
+	}
+
+	//    c) FLOWSK_* env overrides selected profile, while empty FLOWSK_SERVER_URL="" does NOT override it!
+	t.Setenv("FLOWSK_PROFILE", "docker-dev")
+	t.Setenv("FLOWSK_WORKSPACE", "env-ws")
+	envShowJSON := mustExecCLI(t, env, "", "--format", "json", "config", "show")
+	var envShow cli.ConfigShowView
+	if err := json.Unmarshal([]byte(envShowJSON), &envShow); err != nil {
+		t.Fatalf("unmarshal env show: %v", err)
+	}
+	if envShow.Profile != "docker-dev" || envShow.Workspace != "env-ws" || envShow.ServerURL != "http://127.0.0.1:18080" {
+		t.Fatalf("expected FLOWSK_PROFILE + FLOWSK_WORKSPACE precedence, got %+v", envShow)
+	}
+	t.Setenv("FLOWSK_PROFILE", "")
+	t.Setenv("FLOWSK_WORKSPACE", "")
+
+	// 5. Verify `kind: local` profile never inherits a stray top-level `server-url`.
+	store, err := config.LoadProfileStore(cfgFile)
+	if err != nil {
+		t.Fatalf("LoadProfileStore: %v", err)
+	}
+	store.ServerURL = "https://stray-top-level.example.com"
+	store.Extra = map[string]any{"custom-flag": "keep-me"}
+	if err := config.SaveProfileStore(cfgFile, store); err != nil {
+		t.Fatalf("SaveProfileStore: %v", err)
+	}
+	localProfShowJSON := mustExecCLI(t, env, "", "--profile", "work-local", "--format", "json", "config", "show")
+	var localProfShow cli.ConfigShowView
+	if err := json.Unmarshal([]byte(localProfShowJSON), &localProfShow); err != nil {
+		t.Fatalf("unmarshal work-local show: %v", err)
+	}
+	if localProfShow.Mode != "local" || localProfShow.ServerURL != "" || localProfShow.DBPath != customLocalDB {
+		t.Fatalf("expected kind:local profile to stay local without stray server-url, got %+v", localProfShow)
+	}
+
+	// 6. Verify `workspace use` (persistWorkspaceInConfig) preserves profiles, active-profile, and extra keys.
+	mustExecCLI(t, env, "", "workspace", "use", "updated-office-ws")
+	afterWS, err := config.LoadProfileStore(cfgFile)
+	if err != nil {
+		t.Fatalf("LoadProfileStore after workspace use: %v", err)
+	}
+	if afterWS.ActiveProfile != "office" || afterWS.Profiles["office"].Workspace != "updated-office-ws" ||
+		len(afterWS.Profiles) != 3 || afterWS.Extra["custom-flag"] != "keep-me" {
+		t.Fatalf("expected workspace use to preserve profiles & update active profile workspace, got %+v", afterWS)
+	}
+
+	// 7. Verify `config set` on active profile, explicit `--profile`, and unknown key rejection.
+	mustExecCLI(t, env, "", "--format", "compact", "config", "set", "actor", "alice-updated")
+	mustExecCLI(t, env, "", "--format", "md", "config", "set", "max-tokens", "750", "--profile", "docker-dev")
+	if _, _, err := execCLI(t, env, "", "config", "set", "unknown-key", "val"); err == nil {
+		t.Fatal("expected unknown key error on config set")
+	}
+	afterSet, err := config.LoadProfileStore(cfgFile)
+	if err != nil {
+		t.Fatalf("LoadProfileStore after set: %v", err)
+	}
+	if afterSet.Profiles["office"].Actor != "alice-updated" || afterSet.Profiles["docker-dev"].MaxTokens != 750 {
+		t.Fatalf("unexpected store after config set: %+v", afterSet.Profiles)
+	}
+
+	// 8. Verify `config use`, `config use local` / `--clear`, and `config remove` (never deleting DB files!).
+	mustExecCLI(t, env, "", "--format", "tsv", "config", "use", "work-local")
+	mustExecCLI(t, env, "", "config", "use", "local")
+	clearedStore, err := config.LoadProfileStore(cfgFile)
+	if err != nil {
+		t.Fatalf("LoadProfileStore after use local: %v", err)
+	}
+	if clearedStore.ActiveProfile != "" {
+		t.Fatalf("expected config use local to clear active-profile, got %q", clearedStore.ActiveProfile)
+	}
+
+	mustExecCLI(t, env, "", "config", "use", "docker-dev")
+	mustExecCLI(t, env, "", "config", "use", "--clear")
+	clearedStore2, err := config.LoadProfileStore(cfgFile)
+	if err != nil {
+		t.Fatalf("LoadProfileStore after use --clear: %v", err)
+	}
+	if clearedStore2.ActiveProfile != "" {
+		t.Fatalf("expected config use --clear to clear active-profile, got %q", clearedStore2.ActiveProfile)
+	}
+
+	mustExecCLI(t, env, "", "config", "use", "work-local")
+	mustExecCLI(t, env, "", "--format", "human", "config", "rm", "work-local")
+	afterRM, err := config.LoadProfileStore(cfgFile)
+	if err != nil {
+		t.Fatalf("LoadProfileStore after rm: %v", err)
+	}
+	if afterRM.ActiveProfile != "" {
+		t.Fatalf("expected active-profile cleared when removing active profile, got %q", afterRM.ActiveProfile)
+	}
+	if _, exists := afterRM.Profiles["work-local"]; exists {
+		t.Fatal("expected work-local removed from config.yaml")
+	}
+	if _, statErr := os.Stat(customLocalDB); statErr != nil {
+		t.Fatalf("config remove MUST NEVER delete local .db files: %v", statErr)
+	}
+
+	// 9. Verify explicit `--config` path works for `config add` even when file doesn't exist yet.
+	customCfg := filepath.Join(tmp, "custom", "my-config.yaml")
+	mustExecCLI(t, env, "", "--config", customCfg, "config", "add", "alt", "--kind", "remote", "--server-url", "https://alt.example.com", "--use")
+	altShowJSON := mustExecCLI(t, env, "", "--config", customCfg, "--format", "json", "config", "show")
+	var altShow cli.ConfigShowView
+	if err := json.Unmarshal([]byte(altShowJSON), &altShow); err != nil {
+		t.Fatalf("unmarshal alt config show: %v", err)
+	}
+	if altShow.Profile != "alt" || altShow.ServerURL != "https://alt.example.com" {
+		t.Fatalf("unexpected alt --config show view: %+v", altShow)
 	}
 }

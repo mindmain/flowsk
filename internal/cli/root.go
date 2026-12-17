@@ -2,7 +2,7 @@
 // persistent flags, and mounts all local/remote subcommands (`init`, `install`,
 // `doctor`, `update`, `board`/`status`, `ui`/`web`, `prune`, `search`, `code`,
 // `serve`, `mcp`, `workspace`, `project`, `objective`/`goal`, `task`,
-// `question`, `audit`, `db`, and `config`).
+// `question`, `audit`, `db`, `config`, `docker`, and `sync`).
 package cli
 
 import (
@@ -55,7 +55,7 @@ Core Capabilities:
 				return fmt.Errorf("context canceled: %w", err)
 			}
 			allowMissing := isConfigBootstrapCommand(cmd)
-			if err := loadGlobalOptionsInternal(v, opts, allowMissing); err != nil {
+			if err := loadGlobalOptionsInternal(cmd, v, opts, allowMissing); err != nil {
 				return fmt.Errorf("load configuration: %w", err)
 			}
 			cmd.SetContext(WithGlobalOptions(cmd.Context(), *opts))
@@ -88,6 +88,8 @@ Core Capabilities:
 		newAuditCommand(opts, deps),
 		newDBCommand(v, opts, deps),
 		newConfigCommand(v, opts, deps),
+		newDockerCommand(v, opts, deps),
+		newSyncCommand(opts, deps),
 	)
 
 	return rootCmd
@@ -103,11 +105,11 @@ func isConfigBootstrapCommand(cmd *cobra.Command) bool {
 	}
 	if parent.Parent() == nil {
 		switch cmd.Name() {
-		case "install", "uninstall", "doctor", "update", "config":
+		case "install", "uninstall", "doctor", "update", "config", "docker":
 			return true
 		}
 	}
-	if parent.Name() == "config" && (cmd.Name() == "init" || cmd.Name() == "paths") {
+	if parent.Name() == "config" || parent.Name() == "docker" {
 		return true
 	}
 	if parent.Name() == "workspace" && cmd.Name() == "use" {

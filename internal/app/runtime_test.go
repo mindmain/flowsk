@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,9 +20,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/app"
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/transport/mcp"
+	"github.com/mindmain/flowsk/internal/version"
 )
 
 func runCLI(t *testing.T, rt *app.Runtime, args ...string) string {
@@ -682,6 +685,8 @@ func TestWebUIEmbeddedServerArchivePurgeMarkdownDocsAndOrphanPrune(t *testing.T)
 	cfgBody, _ := io.ReadAll(cfgResp.Body)
 	_ = cfgResp.Body.Close()
 	var bootPayload struct {
+		InstanceID    string `json:"instanceId"`
+		ServerVersion string `json:"serverVersion"`
 		WorkspaceID   string `json:"workspaceId"`
 		WorkspaceSlug string `json:"workspaceSlug"`
 		ProjectSlug   string `json:"projectSlug"`
@@ -690,6 +695,15 @@ func TestWebUIEmbeddedServerArchivePurgeMarkdownDocsAndOrphanPrune(t *testing.T)
 	}
 	if err := json.Unmarshal(cfgBody, &bootPayload); err != nil {
 		t.Fatalf("unmarshal /api/ui-config: %v (body=%s)", err, string(cfgBody))
+	}
+	if parsedInst, parseErr := uuid.Parse(bootPayload.InstanceID); parseErr != nil || parsedInst == uuid.Nil {
+		t.Fatalf("expected valid non-nil instanceId in /api/ui-config, got %q (body=%s)", bootPayload.InstanceID, string(cfgBody))
+	}
+	if bootPayload.ServerVersion != version.NormalizedTag() {
+		t.Fatalf("expected serverVersion=%q, got %q", version.NormalizedTag(), bootPayload.ServerVersion)
+	}
+	if strings.Contains(string(cfgBody), tmpHome) {
+		t.Fatalf("/api/ui-config leaked host path %q: %s", tmpHome, string(cfgBody))
 	}
 	if bootPayload.WorkspaceID != proj.WorkspaceID || bootPayload.WorkspaceSlug != "default" || bootPayload.ProjectSlug != "" {
 		t.Fatalf("expected unbound /api/ui-config to have workspaceId=%s, workspaceSlug=default, empty projectSlug, got: %+v", proj.WorkspaceID, bootPayload)
@@ -1165,4 +1179,211 @@ func TestCLIDBSnapshotLifecycleAndCodeModeRestoreIntegration(t *testing.T) {
 func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+// TestInstanceIDPersistenceAndUIConfigAuthExposure verifies that:
+//  1. Starting `flowsk serve --ui` auto-mints a permanent UUIDv7 instance_id.
+//  2. Unauthenticated `GET /api/ui-config` when FLOWSK_AUTH_TOKEN is configured
+//     omits `instanceId` and `serverVersion`.
+//  3. Authenticated `GET /api/ui-config` exposes `instanceId` and `serverVersion`
+//     without exposing any host filesystem paths.
+//  4. Restarting against the same database (both `--auto-migrate=true` and
+//     `--auto-migrate=false`) preserves the exact same `instanceId`.
+func TestInstanceIDPersistenceAndUIConfigAuthExposure(t *testing.T) {
+	tmpRoot := t.TempDir()
+	fakeHome := filepath.Join(tmpRoot, "home")
+	srvVol := filepath.Join(tmpRoot, "srv-vol")
+	srvDB := filepath.Join(srvVol, "flowsk.db")
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("FLOWSK_HOME", filepath.Join(fakeHome, ".flowsk"))
+	const secretToken = "flw_instance_test_token"
+	t.Setenv("FLOWSK_AUTH_TOKEN", secretToken)
+
+	startServer := func(autoMigrate bool) (string, func()) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen ephemeral port: %v", err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+
+		rt := app.NewRuntime()
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		autoArg := "--auto-migrate=true"
+		if !autoMigrate {
+			autoArg = "--auto-migrate=false"
+		}
+		go func() {
+			cmd := cli.NewRootCommand(rt.CLIDependencies())
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+			cmd.SetArgs([]string{
+				"serve",
+				"--ui",
+				"--listen", addr,
+				"--db-driver", "sqlite",
+				"--db-dsn", srvDB,
+				"--volume-dir", srvVol,
+				autoArg,
+			})
+			errCh <- cmd.ExecuteContext(ctx)
+		}()
+
+		baseURL := "http://" + addr
+		deadline := time.Now().Add(5 * time.Second)
+		healthy := false
+		for time.Now().Before(deadline) {
+			resp, gErr := http.Get(baseURL + "/healthz")
+			if gErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					healthy = true
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !healthy {
+			cancel()
+			_ = rt.Close()
+			t.Fatalf("server at %s did not become healthy", baseURL)
+		}
+
+		stop := func() {
+			cancel()
+			if sErr := <-errCh; sErr != nil {
+				t.Fatalf("server shutdown error: %v", sErr)
+			}
+			if cErr := rt.Close(); cErr != nil {
+				t.Fatalf("runtime close error: %v", cErr)
+			}
+		}
+		return baseURL, stop
+	}
+
+	// 1. First boot with auto-migrate=true.
+	srv1URL, stopSrv1 := startServer(true)
+
+	unauthResp, err := http.Get(srv1URL + "/api/ui-config")
+	if err != nil {
+		stopSrv1()
+		t.Fatalf("unauthenticated GET /api/ui-config: %v", err)
+	}
+	unauthBody, _ := io.ReadAll(unauthResp.Body)
+	_ = unauthResp.Body.Close()
+	var unauthMap map[string]any
+	if err := json.Unmarshal(unauthBody, &unauthMap); err != nil {
+		stopSrv1()
+		t.Fatalf("unmarshal unauth /api/ui-config: %v", err)
+	}
+	if _, leaked := unauthMap["instanceId"]; leaked {
+		stopSrv1()
+		t.Fatalf("unauthenticated /api/ui-config leaked instanceId: %s", string(unauthBody))
+	}
+	if _, leaked := unauthMap["serverVersion"]; leaked {
+		stopSrv1()
+		t.Fatalf("unauthenticated /api/ui-config leaked serverVersion: %s", string(unauthBody))
+	}
+
+	jar1, _ := cookiejar.New(nil)
+	client1 := &http.Client{Jar: jar1, Timeout: 5 * time.Second}
+	authResp1, err := client1.Post(srv1URL+"/api/ui-auth", "application/json", strings.NewReader(`{"token":"`+secretToken+`"}`))
+	if err != nil {
+		stopSrv1()
+		t.Fatalf("POST /api/ui-auth #1: %v", err)
+	}
+	_ = authResp1.Body.Close()
+	if authResp1.StatusCode != http.StatusOK {
+		stopSrv1()
+		t.Fatalf("POST /api/ui-auth #1 status = %d", authResp1.StatusCode)
+	}
+
+	cfgResp1, err := client1.Get(srv1URL + "/api/ui-config")
+	if err != nil {
+		stopSrv1()
+		t.Fatalf("authenticated GET /api/ui-config #1: %v", err)
+	}
+	cfgRaw1, _ := io.ReadAll(cfgResp1.Body)
+	_ = cfgResp1.Body.Close()
+	stopSrv1()
+
+	var cfg1 struct {
+		InstanceID    string `json:"instanceId"`
+		ServerVersion string `json:"serverVersion"`
+		Authenticated bool   `json:"authenticated"`
+	}
+	if err := json.Unmarshal(cfgRaw1, &cfg1); err != nil {
+		t.Fatalf("unmarshal auth /api/ui-config #1: %v (%s)", err, string(cfgRaw1))
+	}
+	parsedID1, err := uuid.Parse(cfg1.InstanceID)
+	if err != nil || parsedID1 == uuid.Nil || parsedID1.Version() != 7 {
+		t.Fatalf("expected valid UUIDv7 instanceId, got %q (err=%v)", cfg1.InstanceID, err)
+	}
+	if !cfg1.Authenticated || cfg1.ServerVersion != version.NormalizedTag() {
+		t.Fatalf("unexpected /api/ui-config #1 payload: %+v", cfg1)
+	}
+	if strings.Contains(string(cfgRaw1), tmpRoot) {
+		t.Fatalf("/api/ui-config #1 leaked host path %q: %s", tmpRoot, string(cfgRaw1))
+	}
+
+	// 2. Restart with auto-migrate=true: instanceId must stay identical.
+	srv2URL, stopSrv2 := startServer(true)
+	jar2, _ := cookiejar.New(nil)
+	client2 := &http.Client{Jar: jar2, Timeout: 5 * time.Second}
+	authResp2, err := client2.Post(srv2URL+"/api/ui-auth", "application/json", strings.NewReader(`{"token":"`+secretToken+`"}`))
+	if err != nil {
+		stopSrv2()
+		t.Fatalf("POST /api/ui-auth #2: %v", err)
+	}
+	_ = authResp2.Body.Close()
+	cfgResp2, err := client2.Get(srv2URL + "/api/ui-config")
+	if err != nil {
+		stopSrv2()
+		t.Fatalf("authenticated GET /api/ui-config #2: %v", err)
+	}
+	cfgRaw2, _ := io.ReadAll(cfgResp2.Body)
+	_ = cfgResp2.Body.Close()
+	stopSrv2()
+
+	var cfg2 struct {
+		InstanceID    string `json:"instanceId"`
+		ServerVersion string `json:"serverVersion"`
+	}
+	if err := json.Unmarshal(cfgRaw2, &cfg2); err != nil {
+		t.Fatalf("unmarshal auth /api/ui-config #2: %v", err)
+	}
+	if cfg2.InstanceID != cfg1.InstanceID {
+		t.Fatalf("restart mutated instanceId: got %q, want %q", cfg2.InstanceID, cfg1.InstanceID)
+	}
+
+	// 3. Restart with auto-migrate=false against existing migrated DB: reads existing instanceId cleanly.
+	srv3URL, stopSrv3 := startServer(false)
+	jar3, _ := cookiejar.New(nil)
+	client3 := &http.Client{Jar: jar3, Timeout: 5 * time.Second}
+	authResp3, err := client3.Post(srv3URL+"/api/ui-auth", "application/json", strings.NewReader(`{"token":"`+secretToken+`"}`))
+	if err != nil {
+		stopSrv3()
+		t.Fatalf("POST /api/ui-auth #3: %v", err)
+	}
+	_ = authResp3.Body.Close()
+	cfgResp3, err := client3.Get(srv3URL + "/api/ui-config")
+	if err != nil {
+		stopSrv3()
+		t.Fatalf("authenticated GET /api/ui-config #3: %v", err)
+	}
+	cfgRaw3, _ := io.ReadAll(cfgResp3.Body)
+	_ = cfgResp3.Body.Close()
+	stopSrv3()
+
+	var cfg3 struct {
+		InstanceID    string `json:"instanceId"`
+		ServerVersion string `json:"serverVersion"`
+	}
+	if err := json.Unmarshal(cfgRaw3, &cfg3); err != nil {
+		t.Fatalf("unmarshal auth /api/ui-config #3: %v", err)
+	}
+	if cfg3.InstanceID != cfg1.InstanceID || cfg3.ServerVersion != version.NormalizedTag() {
+		t.Fatalf("auto-migrate=false /api/ui-config = %+v, want instanceId=%q serverVersion=%q", cfg3, cfg1.InstanceID, version.NormalizedTag())
+	}
 }

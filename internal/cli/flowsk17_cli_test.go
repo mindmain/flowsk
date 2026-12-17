@@ -162,7 +162,7 @@ func TestUTF8SafeTruncationAndUpdateHints(t *testing.T) {
 		}
 	}
 
-	// 2. Verify `flowsk update` human output mentions go install, task install, and binary download.
+	// 2. Verify `flowsk update --check` human output mentions go install, task install, and binary download.
 	t.Setenv("FLOWSK_HOME", filepath.Join(t.TempDir(), ".flowsk"))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -173,9 +173,9 @@ func TestUTF8SafeTruncationAndUpdateHints(t *testing.T) {
 	root := cli.NewRootCommand(newInMemoryEnv())
 	var out bytes.Buffer
 	root.SetOut(&out)
-	root.SetArgs([]string{"update", "--api-base", srv.URL, "--format", "human"})
+	root.SetArgs([]string{"update", "--check", "--api-base", srv.URL, "--format", "human"})
 	if err := root.ExecuteContext(context.Background()); err != nil {
-		t.Fatalf("flowsk update --format human failed: %v", err)
+		t.Fatalf("flowsk update --check --format human failed: %v", err)
 	}
 	rendered := out.String()
 	for _, want := range []string{"go install", "task install", "Download binary"} {

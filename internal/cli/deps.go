@@ -24,6 +24,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/mindmain/flowsk/internal/config"
 	"github.com/mindmain/flowsk/internal/transport/mcp"
 )
 
@@ -50,6 +51,10 @@ type ServeConfig struct {
 
 	// EnableUI mounts the embedded Angular Web UI SPA and `/api/ui-config` bootstrap route.
 	EnableUI bool `json:"enable_ui,omitempty"`
+
+	// EnableProfileSwitcher enables loopback-only dynamic switching between
+	// `~/.flowsk/config.yaml` profiles (`flowsk ui` only; strictly disabled on `flowsk serve`).
+	EnableProfileSwitcher bool `json:"enable_profile_switcher,omitempty"`
 
 	// UIWorkspace seeds the initial default workspace slug/UUID for the Web UI bootstrap endpoint.
 	UIWorkspace string `json:"ui_workspace,omitempty"`
@@ -1819,6 +1824,12 @@ type ConfigShowView struct {
 	// Mode reports "local" (embedded SQLite) or "remote" (ConnectRPC server).
 	Mode string `json:"mode"`
 
+	// Profile is the active or selected named profile from config.yaml, if any.
+	Profile string `json:"profile,omitempty"`
+
+	// InstanceID is the cached permanent Flowsk instance UUID for the active profile, if recorded.
+	InstanceID string `json:"instance_id,omitempty"`
+
 	// ConfigFile is the active config.yaml path.
 	ConfigFile string `json:"config_file"`
 
@@ -1860,6 +1871,70 @@ type ConfigInitView struct {
 
 	// Overwritten reports whether an existing config.yaml was overwritten via --force.
 	Overwritten bool `json:"overwritten"`
+}
+
+// ConfigProfileView summarizes one named instance profile or profile mutation
+// outcome for `flowsk config add|set|use|list|remove`.
+type ConfigProfileView struct {
+	// Action optionally identifies the config mutation performed (`added`, `updated`, `activated`, `cleared`, `removed`).
+	Action string `json:"action,omitempty"`
+
+	// Name is the validated profile slug (or empty when updating top-level legacy settings).
+	Name string `json:"name"`
+
+	// Kind identifies the runtime topology (`local`, `docker`, or `remote`).
+	Kind string `json:"kind"`
+
+	// Active reports whether this profile is currently set as active-profile in config.yaml.
+	Active bool `json:"active"`
+
+	// InstanceID is the cached permanent Flowsk instance UUID, if known.
+	InstanceID string `json:"instance_id,omitempty"`
+
+	// DBPath is the configured local SQLite database file path.
+	DBPath string `json:"db_path,omitempty"`
+
+	// ServerURL is the configured HTTP/ConnectRPC endpoint for docker or remote profiles.
+	ServerURL string `json:"server_url,omitempty"`
+
+	// AuthToken is either empty, redacted ("***REDACTED***"), or raw when --redact=false.
+	AuthToken string `json:"auth_token,omitempty"`
+
+	// HasAuth reports whether an authentication token is configured on this profile.
+	HasAuth bool `json:"has_auth"`
+
+	// Workspace is the default workspace slug override on this profile, if set.
+	Workspace string `json:"workspace,omitempty"`
+
+	// Project is the default logical project key/UUID override on this profile, if set.
+	Project string `json:"project,omitempty"`
+
+	// Actor is the default actor handle override on this profile, if set.
+	Actor string `json:"actor,omitempty"`
+
+	// Format is the default CLI output format override on this profile, if set.
+	Format string `json:"format,omitempty"`
+
+	// MaxTokens is the default output token budget override on this profile, if set.
+	MaxTokens int `json:"max_tokens,omitempty"`
+
+	// Docker carries optional managed container metadata when Kind is `docker`.
+	Docker *config.DockerProfileMeta `json:"docker,omitempty"`
+
+	// ConfigFile is the resolved config.yaml file path inspected or modified.
+	ConfigFile string `json:"config_file,omitempty"`
+}
+
+// ConfigProfileListView lists all named instance profiles stored in config.yaml.
+type ConfigProfileListView struct {
+	// ConfigFile is the resolved config.yaml file path inspected.
+	ConfigFile string `json:"config_file"`
+
+	// ActiveProfile is the currently active profile name in config.yaml (empty for default local mode).
+	ActiveProfile string `json:"active_profile,omitempty"`
+
+	// Items holds the deterministically sorted registered profile summaries.
+	Items []ConfigProfileView `json:"items"`
 }
 
 // MCPToolItemView summarizes a canonical Flowsk MCP tool for `flowsk mcp tools`.
@@ -2642,6 +2717,9 @@ type DoctorReportView struct {
 	// Mode indicates "local" or "remote".
 	Mode string `json:"mode"`
 
+	// InstanceID holds the resolved permanent immutable Flowsk instance UUID, if available.
+	InstanceID string `json:"instance_id,omitempty"`
+
 	// EmbeddedSkillSHA256 is the hex SHA-256 digest of the embedded `SKILL.md`.
 	EmbeddedSkillSHA256 string `json:"embedded_skill_sha256"`
 
@@ -2689,6 +2767,699 @@ type UpdateCheckView struct {
 
 	// Message provides a human-readable summary of the update check.
 	Message string `json:"message"`
+}
+
+// DockerImageTagView describes one public GHCR image tag inspected by `flowsk docker images`.
+type DockerImageTagView struct {
+	// Image is the OCI image repository name (for example, "ghcr.io/mindmain/flowsk").
+	Image string `json:"image"`
+
+	// Tag is the OCI image tag string (for example, "v1.2.0" or "latest").
+	Tag string `json:"tag"`
+
+	// Available reports whether the tag is pullable from the registry.
+	Available bool `json:"available"`
+
+	// IsSemver reports whether Tag parses as a semantic version.
+	IsSemver bool `json:"is_semver"`
+
+	// IsPrerelease reports whether Tag carries a semver prerelease suffix.
+	IsPrerelease bool `json:"is_prerelease"`
+
+	// UsedBy lists registered `kind: docker` profile names in `~/.flowsk/config.yaml` pinning this tag.
+	UsedBy []string `json:"used_by,omitempty"`
+}
+
+// DockerImageListView aggregates GHCR image discovery results for `flowsk docker images`.
+type DockerImageListView struct {
+	// Image is the inspected OCI image repository name.
+	Image string `json:"image"`
+
+	// IncludePrereleases reports whether prerelease tags were included in Items.
+	IncludePrereleases bool `json:"include_prereleases,omitempty"`
+
+	// Status is "ok" or "unpublished".
+	Status string `json:"status"`
+
+	// Message provides an optional status or remediation hint (such as when unpublished).
+	Message string `json:"message,omitempty"`
+
+	// Items holds the discovered image tags sorted newest semver first.
+	Items []DockerImageTagView `json:"items"`
+}
+
+// DockerInstallInput carries validated parameters for `flowsk docker install`.
+type DockerInstallInput struct {
+	// Profile is the validated profile slug (defaults to "docker").
+	Profile string `json:"profile"`
+
+	// Image is the OCI image repository without tag.
+	Image string `json:"image,omitempty"`
+
+	// Tag is the explicit image tag (empty resolves latest stable semver from GHCR).
+	Tag string `json:"tag,omitempty"`
+
+	// Port is the host TCP port bound to container port 8080.
+	Port int `json:"port"`
+
+	// BindHost is the host loopback or interface address bound on the host.
+	BindHost string `json:"bind_host,omitempty"`
+
+	// DBDriver selects "sqlite" or "postgres" persistence inside the container.
+	DBDriver string `json:"db_driver"`
+
+	// EnableAuth requests an auto-generated bearer secret when AuthToken is empty.
+	EnableAuth bool `json:"enable_auth,omitempty"`
+
+	// AuthToken specifies an explicit bearer authentication secret.
+	AuthToken string `json:"auth_token,omitempty"`
+
+	// DisableUI disables the embedded Angular Web UI when true.
+	DisableUI bool `json:"disable_ui,omitempty"`
+
+	// LocalImage skips GHCR registry verification and `docker compose pull` when true.
+	LocalImage bool `json:"local_image,omitempty"`
+
+	// DryRun computes the deployment plan without writing files or invoking Docker.
+	DryRun bool `json:"dry_run,omitempty"`
+
+	// ComposeDir specifies the client-local managed compose directory (`~/.flowsk/docker/<profile>`).
+	ComposeDir string `json:"compose_dir,omitempty"`
+
+	// DefaultWorkspace sets the container's FLOWSK_DEFAULT_WORKSPACE when explicitly configured.
+	DefaultWorkspace string `json:"default_workspace,omitempty"`
+}
+
+// DockerInstallView summarizes the outcome of `flowsk docker install`.
+type DockerInstallView struct {
+	// Profile is the registered (or simulated) Flowsk profile slug.
+	Profile string `json:"profile"`
+
+	// Image is the OCI image repository deployed.
+	Image string `json:"image"`
+
+	// Tag is the resolved OCI image tag deployed.
+	Tag string `json:"tag"`
+
+	// ContainerName is the primary Flowsk container name (`flowsk-<profile>-server`).
+	ContainerName string `json:"container_name"`
+
+	// StackPrefix is the isolated Docker Compose project name (`flowsk-<profile>`).
+	StackPrefix string `json:"stack_prefix"`
+
+	// ComposeDir is the client-local directory holding `docker-compose.yml` and `.env`.
+	ComposeDir string `json:"compose_dir"`
+
+	// Port is the bound host TCP port.
+	Port int `json:"port"`
+
+	// BindHost is the host interface address bound for the published port.
+	BindHost string `json:"bind_host"`
+
+	// DBDriver is the configured container database backend ("sqlite" or "postgres").
+	DBDriver string `json:"db_driver"`
+
+	// ServerURL is the reachable ConnectRPC/Web UI HTTP base URL persisted in config.yaml.
+	ServerURL string `json:"server_url"`
+
+	// AuthToken is either empty, redacted (`***REDACTED***`), or raw when `--redact=false`.
+	AuthToken string `json:"auth_token,omitempty"`
+
+	// HasAuth reports whether bearer authentication is configured on the stack.
+	HasAuth bool `json:"has_auth"`
+
+	// InstanceID holds the permanent UUID captured from `/api/ui-config`, if available.
+	InstanceID string `json:"instance_id,omitempty"`
+
+	// UIEnabled reports whether the embedded Web UI is enabled inside the container.
+	UIEnabled bool `json:"ui_enabled"`
+
+	// LocalImage reports whether `--local-image` was used without GHCR pull.
+	LocalImage bool `json:"local_image,omitempty"`
+
+	// DryRun reports whether `--dry-run` simulated installation without mutations.
+	DryRun bool `json:"dry_run,omitempty"`
+
+	// Active reports whether this profile is currently `active-profile` in config.yaml.
+	Active bool `json:"active"`
+
+	// ConfigFile is the `~/.flowsk/config.yaml` path updated on disk.
+	ConfigFile string `json:"config_file,omitempty"`
+
+	// SwitchCommand provides the exact `flowsk config use <name>` command when Active is false.
+	SwitchCommand string `json:"switch_command,omitempty"`
+}
+
+// DockerStatusInput carries registered profile metadata for `flowsk docker status`.
+type DockerStatusInput struct {
+	// Profile is the Flowsk Docker profile slug.
+	Profile string `json:"profile"`
+
+	// Active reports whether Profile is currently set as `active-profile` in config.yaml.
+	Active bool `json:"active"`
+
+	// Image is the configured OCI image repository from config.yaml.
+	Image string `json:"image,omitempty"`
+
+	// Tag is the configured OCI image tag from config.yaml.
+	Tag string `json:"tag,omitempty"`
+
+	// ContainerName is the primary container name from config.yaml.
+	ContainerName string `json:"container_name,omitempty"`
+
+	// StackPrefix is the Docker Compose project prefix from config.yaml.
+	StackPrefix string `json:"stack_prefix,omitempty"`
+
+	// ComposeDir is the managed compose directory path from config.yaml.
+	ComposeDir string `json:"compose_dir,omitempty"`
+
+	// Port is the mapped host TCP port from config.yaml.
+	Port int `json:"port,omitempty"`
+
+	// DBDriver is the configured container database backend from config.yaml.
+	DBDriver string `json:"db_driver,omitempty"`
+
+	// ServerURL is the ConnectRPC/Web UI base URL from config.yaml.
+	ServerURL string `json:"server_url,omitempty"`
+
+	// AuthToken is the optional bearer secret used to probe `/api/ui-config`.
+	AuthToken string `json:"auth_token,omitempty"`
+
+	// InstanceID is the cached permanent UUID stored in config.yaml.
+	InstanceID string `json:"instance_id,omitempty"`
+}
+
+// DockerStatusItemView reports live container state and HTTP `/healthz` reachability
+// for one registered Flowsk Docker profile.
+type DockerStatusItemView struct {
+	// Profile is the Flowsk Docker profile slug.
+	Profile string `json:"profile"`
+
+	// Active reports whether Profile is currently `active-profile` in config.yaml.
+	Active bool `json:"active"`
+
+	// Image is the OCI image repository.
+	Image string `json:"image,omitempty"`
+
+	// Tag is the OCI image tag.
+	Tag string `json:"tag,omitempty"`
+
+	// ContainerName is the primary Docker container name.
+	ContainerName string `json:"container_name,omitempty"`
+
+	// StackPrefix is the Docker Compose project prefix.
+	StackPrefix string `json:"stack_prefix,omitempty"`
+
+	// ComposeDir is the client-local managed compose directory.
+	ComposeDir string `json:"compose_dir,omitempty"`
+
+	// Port is the mapped host TCP port.
+	Port int `json:"port,omitempty"`
+
+	// DBDriver is the configured container database backend ("sqlite" or "postgres").
+	DBDriver string `json:"db_driver,omitempty"`
+
+	// State is the runtime state reported by Docker (`running`, `exited`, `stopped`, `missing`, etc.).
+	State string `json:"state"`
+
+	// Health is the Docker container health status (`healthy`, `starting`, `unhealthy`, etc.), if reported.
+	Health string `json:"health,omitempty"`
+
+	// Running reports whether the primary Flowsk container is running.
+	Running bool `json:"running"`
+
+	// HealthzOK reports whether `GET <serverURL>/healthz` succeeded with HTTP 200 OK.
+	HealthzOK bool `json:"healthz_ok"`
+
+	// ServerURL is the configured HTTP/ConnectRPC base URL.
+	ServerURL string `json:"server_url,omitempty"`
+
+	// InstanceID holds the permanent instance UUID reported by `/api/ui-config` or cached in config.yaml.
+	InstanceID string `json:"instance_id,omitempty"`
+
+	// ServerVersion holds the running container binary version tag reported by `/api/ui-config`, if reachable.
+	ServerVersion string `json:"server_version,omitempty"`
+}
+
+// DockerStatusListView wraps inspected status entries for `flowsk docker status`.
+type DockerStatusListView struct {
+	// ConfigFile is the resolved `~/.flowsk/config.yaml` file inspected.
+	ConfigFile string `json:"config_file,omitempty"`
+
+	// Items holds status projections for the inspected Docker profile(s).
+	Items []DockerStatusItemView `json:"items"`
+}
+
+// DockerActionView summarizes lifecycle mutations performed by `flowsk docker start|stop|remove`.
+type DockerActionView struct {
+	// Action identifies the operation completed ("started", "stopped", or "removed").
+	Action string `json:"action"`
+
+	// Profile is the target Flowsk Docker profile slug.
+	Profile string `json:"profile"`
+
+	// ContainerName is the primary container name associated with the profile.
+	ContainerName string `json:"container_name,omitempty"`
+
+	// ComposeDir is the client-local managed compose directory acted upon.
+	ComposeDir string `json:"compose_dir,omitempty"`
+
+	// ServerURL is the configured ConnectRPC/Web UI base URL for this profile.
+	ServerURL string `json:"server_url,omitempty"`
+
+	// PurgedVolumes reports whether named Docker volumes were destroyed (`--purge-volumes`).
+	PurgedVolumes bool `json:"purged_volumes,omitempty"`
+
+	// ConfigFile is the `~/.flowsk/config.yaml` file updated during `remove`, if applicable.
+	ConfigFile string `json:"config_file,omitempty"`
+}
+
+// DockerUpgradeInput carries parameters for upgrading an existing managed Docker
+// stack via `flowsk update --docker`.
+type DockerUpgradeInput struct {
+	// Profile is the Flowsk Docker profile slug owning the stack.
+	Profile string `json:"profile"`
+
+	// ComposeDir is the client-local directory holding `docker-compose.yml` and `.env`.
+	ComposeDir string `json:"compose_dir"`
+
+	// Image optionally overrides the OCI image repository; empty reads the compose file.
+	Image string `json:"image,omitempty"`
+
+	// NewTag selects the target OCI image tag; empty resolves the latest stable GHCR tag.
+	NewTag string `json:"new_tag,omitempty"`
+
+	// DBDriver optionally specifies "sqlite" or "postgres"; empty reads compose/`.env`.
+	DBDriver string `json:"db_driver,omitempty"`
+
+	// Port optionally overrides the `/healthz` probe port.
+	Port int `json:"port,omitempty"`
+
+	// AuthToken optionally supplies the bearer token for `/api/ui-config` probes.
+	AuthToken string `json:"auth_token,omitempty"`
+
+	// TakePreUpgradeSnapshot requests a pre-upgrade SQLite snapshot before upgrading.
+	TakePreUpgradeSnapshot bool `json:"take_pre_upgrade_snapshot,omitempty"`
+
+	// LocalImage skips GHCR tag checks and `docker compose pull` when true.
+	LocalImage bool `json:"local_image,omitempty"`
+
+	// DryRun resolves the target tag without mutating files or containers.
+	DryRun bool `json:"dry_run,omitempty"`
+}
+
+// DockerUpgradeView summarizes upgrading a managed Flowsk Docker stack.
+type DockerUpgradeView struct {
+	// Profile is the Flowsk Docker profile slug.
+	Profile string `json:"profile"`
+
+	// ComposeDir is the managed compose directory updated.
+	ComposeDir string `json:"compose_dir"`
+
+	// Image is the OCI image repository.
+	Image string `json:"image"`
+
+	// PreviousTag is the image tag before upgrading.
+	PreviousTag string `json:"previous_tag"`
+
+	// NewTag is the target image tag after upgrading.
+	NewTag string `json:"new_tag"`
+
+	// DBDriver is the active database driver ("sqlite" or "postgres").
+	DBDriver string `json:"db_driver"`
+
+	// SnapshotID holds the pre-upgrade SQLite snapshot ID, if captured.
+	SnapshotID string `json:"snapshot_id,omitempty"`
+
+	// InstanceID caches the permanent container UUID from `/api/ui-config`, if reachable.
+	InstanceID string `json:"instance_id,omitempty"`
+
+	// ServerURL is the HTTP base URL of the upgraded container.
+	ServerURL string `json:"server_url,omitempty"`
+
+	// AlreadyLatest reports whether PreviousTag already matched NewTag.
+	AlreadyLatest bool `json:"already_latest,omitempty"`
+
+	// DryRun reports whether Upgrade simulated without mutating state.
+	DryRun bool `json:"dry_run,omitempty"`
+}
+
+// SyncEndpointRef identifies a source or target Flowsk peer endpoint for
+// `flowsk sync` and live instance identity inspection.
+type SyncEndpointRef struct {
+	// Ref holds a named profile from `~/.flowsk/config.yaml`, an HTTP/HTTPS
+	// ConnectRPC server URL, a local SQLite database file path, or empty for
+	// the currently active CLI target.
+	Ref string `json:"ref,omitempty"`
+
+	// AuthToken optionally overrides the bearer token when connecting to a remote endpoint.
+	AuthToken string `json:"auth_token,omitempty"`
+}
+
+// SyncEntityCountsView summarizes row and Markdown document counts across all
+// 14 mirrored Flowsk collections (12 SQL tables + project/task mdstore docs).
+type SyncEntityCountsView struct {
+	// Workspaces is the count of rows in `workspaces`.
+	Workspaces int64 `json:"workspaces"`
+
+	// Actors is the count of rows in `actors`.
+	Actors int64 `json:"actors"`
+
+	// Projects is the count of rows in `projects`.
+	Projects int64 `json:"projects"`
+
+	// ProjectBindings is the count of rows in `project_bindings`.
+	ProjectBindings int64 `json:"project_bindings"`
+
+	// WorkflowStates is the count of rows in `workflow_states`.
+	WorkflowStates int64 `json:"workflow_states"`
+
+	// Labels is the count of rows in `labels`.
+	Labels int64 `json:"labels"`
+
+	// Objectives is the count of rows in `objectives`.
+	Objectives int64 `json:"objectives"`
+
+	// Tasks is the count of rows in `tasks`.
+	Tasks int64 `json:"tasks"`
+
+	// TaskLabels is the count of rows in `task_labels`.
+	TaskLabels int64 `json:"task_labels"`
+
+	// TaskRelations is the count of rows in `task_relations`.
+	TaskRelations int64 `json:"task_relations"`
+
+	// TaskComments is the count of rows in `task_comments`.
+	TaskComments int64 `json:"task_comments"`
+
+	// Questions is the count of rows in `questions`.
+	Questions int64 `json:"questions"`
+
+	// ProjectDocs is the count of extended project Markdown files in mdstore.
+	ProjectDocs int64 `json:"project_docs"`
+
+	// TaskDocs is the count of extended task Markdown files in mdstore.
+	TaskDocs int64 `json:"task_docs"`
+}
+
+// Total returns the combined count across all 14 mirrored collections.
+func (c SyncEntityCountsView) Total() int64 {
+	return c.Workspaces +
+		c.Actors +
+		c.Projects +
+		c.ProjectBindings +
+		c.WorkflowStates +
+		c.Labels +
+		c.Objectives +
+		c.Tasks +
+		c.TaskLabels +
+		c.TaskRelations +
+		c.TaskComments +
+		c.Questions +
+		c.ProjectDocs +
+		c.TaskDocs
+}
+
+// SyncEntityDiffCountsView breaks down created, updated, and deleted counts
+// for one mirrored collection.
+type SyncEntityDiffCountsView struct {
+	// Created is the count of records present in source and absent in target.
+	Created int64 `json:"created"`
+
+	// Updated is the count of records present in both with different canonical fields.
+	Updated int64 `json:"updated"`
+
+	// Deleted is the count of records present in target scope and absent in source.
+	Deleted int64 `json:"deleted"`
+}
+
+// SyncDiffSummaryView aggregates total and per-collection mutation counts and
+// affected sample keys between a source snapshot and a target instance.
+type SyncDiffSummaryView struct {
+	// Created is the sum of created records across all 14 collections.
+	Created int64 `json:"created"`
+
+	// Updated is the sum of updated records across all 14 collections.
+	Updated int64 `json:"updated"`
+
+	// Deleted is the sum of deleted records across all 14 collections.
+	Deleted int64 `json:"deleted"`
+
+	// Workspaces breaks down workspace row diffs.
+	Workspaces SyncEntityDiffCountsView `json:"workspaces"`
+
+	// Actors breaks down actor row diffs.
+	Actors SyncEntityDiffCountsView `json:"actors"`
+
+	// Projects breaks down project row diffs.
+	Projects SyncEntityDiffCountsView `json:"projects"`
+
+	// ProjectBindings breaks down project_bindings row diffs.
+	ProjectBindings SyncEntityDiffCountsView `json:"project_bindings"`
+
+	// WorkflowStates breaks down workflow_states row diffs.
+	WorkflowStates SyncEntityDiffCountsView `json:"workflow_states"`
+
+	// Labels breaks down labels row diffs.
+	Labels SyncEntityDiffCountsView `json:"labels"`
+
+	// Objectives breaks down objectives row diffs.
+	Objectives SyncEntityDiffCountsView `json:"objectives"`
+
+	// Tasks breaks down tasks row diffs.
+	Tasks SyncEntityDiffCountsView `json:"tasks"`
+
+	// TaskLabels breaks down task_labels row diffs.
+	TaskLabels SyncEntityDiffCountsView `json:"task_labels"`
+
+	// TaskRelations breaks down task_relations row diffs.
+	TaskRelations SyncEntityDiffCountsView `json:"task_relations"`
+
+	// TaskComments breaks down task_comments row diffs.
+	TaskComments SyncEntityDiffCountsView `json:"task_comments"`
+
+	// Questions breaks down questions row diffs.
+	Questions SyncEntityDiffCountsView `json:"questions"`
+
+	// ProjectDocs breaks down project Markdown doc diffs.
+	ProjectDocs SyncEntityDiffCountsView `json:"project_docs"`
+
+	// TaskDocs breaks down task Markdown doc diffs.
+	TaskDocs SyncEntityDiffCountsView `json:"task_docs"`
+
+	// SampleKeys lists affected entity descriptors (+/~/-) up to 50 items.
+	SampleKeys []string `json:"sample_keys,omitempty"`
+}
+
+// HasChanges reports whether any created, updated, or deleted entities exist.
+func (d SyncDiffSummaryView) HasChanges() bool {
+	return d.Created > 0 || d.Updated > 0 || d.Deleted > 0
+}
+
+// SyncInstanceInfoView reports resolved permanent instance identity, endpoint
+// provenance, and entity counts for a single Flowsk node.
+type SyncInstanceInfoView struct {
+	// Endpoint labels the resolved endpoint (profile name, URL, or local DB label).
+	Endpoint string `json:"endpoint"`
+
+	// Kind identifies the endpoint topology ("local", "docker", or "remote").
+	Kind string `json:"kind"`
+
+	// InstanceID is the permanent immutable UUID of the Flowsk instance.
+	InstanceID string `json:"instance_id"`
+
+	// LastSyncedFromInstanceID records the peer UUID from the latest completed import, if any.
+	LastSyncedFromInstanceID string `json:"last_synced_from_instance_id,omitempty"`
+
+	// LastSyncedAt records the UTC timestamp of the latest completed import, if any.
+	LastSyncedAt *time.Time `json:"last_synced_at,omitempty"`
+
+	// ServerVersion holds the normalized version reported by the node, if available.
+	ServerVersion string `json:"server_version,omitempty"`
+
+	// WorkspaceSlug echoes the optional workspace scope applied to entity counts.
+	WorkspaceSlug string `json:"workspace_slug,omitempty"`
+
+	// Counts holds current entity counts across all 14 mirrored collections.
+	Counts SyncEntityCountsView `json:"counts"`
+}
+
+// SyncStatusInput carries parameters for `flowsk sync status`.
+type SyncStatusInput struct {
+	// From selects the source peer endpoint (`--from`).
+	From SyncEndpointRef `json:"from"`
+
+	// To selects the target peer endpoint (`--to`, empty uses active CLI target).
+	To SyncEndpointRef `json:"to"`
+
+	// WorkspaceSlug optionally scopes comparison to a single workspace slug.
+	WorkspaceSlug string `json:"workspace_slug,omitempty"`
+}
+
+// SyncStatusView compares two Flowsk instances without mutating either peer.
+type SyncStatusView struct {
+	// Status is "IDENTICAL" when SHA-256 fingerprints match, else "DRIFTED".
+	Status string `json:"status"`
+
+	// Identical reports whether SourceFingerprintSHA256 == TargetFingerprintSHA256.
+	Identical bool `json:"identical"`
+
+	// SelfSync reports whether SourceInstanceID == TargetInstanceID.
+	SelfSync bool `json:"self_sync,omitempty"`
+
+	// WorkspaceSlug echoes the optional workspace scope filter.
+	WorkspaceSlug string `json:"workspace_slug,omitempty"`
+
+	// SourceEndpoint describes the resolved source endpoint label.
+	SourceEndpoint string `json:"source_endpoint"`
+
+	// SourceKind describes the resolved source kind ("local", "docker", or "remote").
+	SourceKind string `json:"source_kind"`
+
+	// SourceInstanceID is the source node's permanent immutable UUID.
+	SourceInstanceID string `json:"source_instance_id"`
+
+	// SourceFingerprintSHA256 is the source node's canonical SHA-256 digest.
+	SourceFingerprintSHA256 string `json:"source_fingerprint_sha256"`
+
+	// SourceCounts holds entity counts on the source node.
+	SourceCounts SyncEntityCountsView `json:"source_counts"`
+
+	// TargetEndpoint describes the resolved target endpoint label.
+	TargetEndpoint string `json:"target_endpoint"`
+
+	// TargetKind describes the resolved target kind ("local", "docker", or "remote").
+	TargetKind string `json:"target_kind"`
+
+	// TargetInstanceID is the target node's permanent immutable UUID.
+	TargetInstanceID string `json:"target_instance_id"`
+
+	// TargetFingerprintSHA256 is the target node's canonical SHA-256 digest.
+	TargetFingerprintSHA256 string `json:"target_fingerprint_sha256"`
+
+	// TargetCounts holds entity counts on the target node.
+	TargetCounts SyncEntityCountsView `json:"target_counts"`
+
+	// CheckedAt is the UTC timestamp when the comparison completed.
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+// SyncDiffInput carries parameters for `flowsk sync diff`.
+type SyncDiffInput struct {
+	// From selects the source peer endpoint (`--from`).
+	From SyncEndpointRef `json:"from"`
+
+	// To selects the target peer endpoint (`--to`, empty uses active CLI target).
+	To SyncEndpointRef `json:"to"`
+
+	// WorkspaceSlug optionally scopes diff preview to a single workspace slug.
+	WorkspaceSlug string `json:"workspace_slug,omitempty"`
+}
+
+// SyncDiffView previews exact created, updated, and deleted mutations required
+// to mirror source onto target without mutating either instance.
+type SyncDiffView struct {
+	// Identical reports whether source and target already share the exact same canonical state.
+	Identical bool `json:"identical"`
+
+	// WorkspaceSlug echoes the optional workspace scope filter.
+	WorkspaceSlug string `json:"workspace_slug,omitempty"`
+
+	// SourceEndpoint describes the resolved source endpoint label.
+	SourceEndpoint string `json:"source_endpoint"`
+
+	// SourceKind describes the resolved source kind ("local", "docker", or "remote").
+	SourceKind string `json:"source_kind"`
+
+	// SourceInstanceID is the source node's permanent immutable UUID.
+	SourceInstanceID string `json:"source_instance_id"`
+
+	// SourceFingerprintSHA256 is the source node's canonical SHA-256 digest.
+	SourceFingerprintSHA256 string `json:"source_fingerprint_sha256"`
+
+	// TargetEndpoint describes the resolved target endpoint label.
+	TargetEndpoint string `json:"target_endpoint"`
+
+	// TargetKind describes the resolved target kind ("local", "docker", or "remote").
+	TargetKind string `json:"target_kind"`
+
+	// TargetInstanceID is the target node's permanent immutable UUID.
+	TargetInstanceID string `json:"target_instance_id"`
+
+	// TargetFingerprintBeforeSHA256 is the target's canonical digest before mirroring.
+	TargetFingerprintBeforeSHA256 string `json:"target_fingerprint_before_sha256"`
+
+	// TargetFingerprintAfterSHA256 is the projected canonical digest after mirroring.
+	TargetFingerprintAfterSHA256 string `json:"target_fingerprint_after_sha256"`
+
+	// Diff captures created/updated/deleted breakdown and sample keys.
+	Diff SyncDiffSummaryView `json:"diff"`
+
+	// CheckedAt is the UTC timestamp when the diff preview was computed.
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+// SyncImportInput carries parameters for `flowsk sync import`.
+type SyncImportInput struct {
+	// From selects the source peer endpoint (`--from`).
+	From SyncEndpointRef `json:"from"`
+
+	// To selects the target peer endpoint (`--to`, empty uses active CLI target).
+	To SyncEndpointRef `json:"to"`
+
+	// WorkspaceSlug optionally scopes mirroring strictly to one workspace slug.
+	WorkspaceSlug string `json:"workspace_slug,omitempty"`
+
+	// DryRun simulates the import inside a rolled-back transaction without creating snapshots or modifying mdstore.
+	DryRun bool `json:"dry_run,omitempty"`
+}
+
+// SyncImportView reports the outcome of a full-mirror `flowsk sync import`.
+type SyncImportView struct {
+	// WorkspaceSlug echoes the optional workspace scope filter.
+	WorkspaceSlug string `json:"workspace_slug,omitempty"`
+
+	// SourceEndpoint describes the resolved source endpoint label.
+	SourceEndpoint string `json:"source_endpoint"`
+
+	// SourceKind describes the resolved source kind ("local", "docker", or "remote").
+	SourceKind string `json:"source_kind"`
+
+	// SourceInstanceID is the source node's permanent immutable UUID.
+	SourceInstanceID string `json:"source_instance_id"`
+
+	// SourceFingerprintSHA256 is the source node's canonical SHA-256 digest.
+	SourceFingerprintSHA256 string `json:"source_fingerprint_sha256"`
+
+	// TargetEndpoint describes the resolved target endpoint label.
+	TargetEndpoint string `json:"target_endpoint"`
+
+	// TargetKind describes the resolved target kind ("local", "docker", or "remote").
+	TargetKind string `json:"target_kind"`
+
+	// TargetInstanceID is the target node's permanent immutable UUID (never overwritten).
+	TargetInstanceID string `json:"target_instance_id"`
+
+	// TargetFingerprintBeforeSHA256 is the target's digest immediately before import.
+	TargetFingerprintBeforeSHA256 string `json:"target_fingerprint_before_sha256"`
+
+	// TargetFingerprintAfterSHA256 is the target's digest after import (or projected in dry-run).
+	TargetFingerprintAfterSHA256 string `json:"target_fingerprint_after_sha256"`
+
+	// PreSyncSnapshotID holds the automatic SQLite pre-sync backup ID when target is local SQLite and !DryRun.
+	PreSyncSnapshotID string `json:"pre_sync_snapshot_id,omitempty"`
+
+	// Diff captures created/updated/deleted breakdown and sample keys.
+	Diff SyncDiffSummaryView `json:"diff"`
+
+	// DryRun reports whether import simulated without persisting changes.
+	DryRun bool `json:"dry_run"`
+
+	// Applied reports whether SQL and Markdown changes were committed to target.
+	Applied bool `json:"applied"`
+
+	// ImportedAt is the UTC timestamp when the import completed or was simulated.
+	ImportedAt time.Time `json:"imported_at"`
 }
 
 // ProjectClient defines the local/remote client port for logical projects,
@@ -2999,6 +3770,69 @@ type SnapshotDependency interface {
 	SnapshotAdmin() SnapshotAdmin
 }
 
+// DockerManager defines GHCR image discovery, managed Docker Compose stack
+// provisioning, status inspection, lifecycle control, and teardown operations
+// required by `flowsk docker`.
+type DockerManager interface {
+	// ListImages queries public GHCR tags for imageRef (defaulting to ghcr.io/mindmain/flowsk).
+	ListImages(ctx context.Context, imageRef string, includePrereleases bool) (DockerImageListView, error)
+
+	// Install provisions a managed Docker Compose stack under ~/.flowsk/docker/<profile>/
+	// and verifies `/healthz` and `/api/ui-config` readiness.
+	Install(ctx context.Context, in DockerInstallInput) (DockerInstallView, error)
+
+	// Status inspects container runtime state and `/healthz` reachability for a registered Docker profile.
+	Status(ctx context.Context, in DockerStatusInput) (DockerStatusItemView, error)
+
+	// Start starts an existing stopped Docker Compose stack at composeDir.
+	Start(ctx context.Context, composeDir string) error
+
+	// Stop stops a running Docker Compose stack at composeDir without removing volumes.
+	Stop(ctx context.Context, composeDir string) error
+
+	// Remove tears down a Docker Compose stack at composeDir (optionally purging volumes)
+	// and removes the managed compose directory from disk.
+	Remove(ctx context.Context, composeDir string, purgeVolumes bool) error
+}
+
+// DockerDependency optionally provides Docker stack lifecycle administration to `flowsk docker`.
+type DockerDependency interface {
+	DockerManager() DockerManager
+}
+
+// DockerUpgrader is an optional extension interface on `DockerManager` for
+// upgrading managed Docker Compose stacks during `flowsk update --docker`.
+type DockerUpgrader interface {
+	// Upgrade snapshots SQLite when applicable, updates the OCI image tag, pulls,
+	// recreates the container, and verifies `/healthz`.
+	Upgrade(ctx context.Context, in DockerUpgradeInput) (DockerUpgradeView, error)
+}
+
+// SyncClient defines peer-to-peer instance inspection, drift detection, diff
+// preview, and atomic full-mirror import operations for `flowsk sync`, `doctor`,
+// and `config show`.
+type SyncClient interface {
+	// GetInstanceInfo resolves target (or the active CLI target when target.Ref is empty)
+	// and retrieves its permanent instance_id, sync provenance, and entity counts.
+	GetInstanceInfo(ctx context.Context, target SyncEndpointRef, workspaceSlug string) (SyncInstanceInfoView, error)
+
+	// Status compares canonical SHA-256 fingerprints and counts between two peers without mutating either.
+	Status(ctx context.Context, in SyncStatusInput) (SyncStatusView, error)
+
+	// Diff previews exact +created, ~updated, and -deleted entities without mutating either peer.
+	Diff(ctx context.Context, in SyncDiffInput) (SyncDiffView, error)
+
+	// Import exports source and atomically mirrors it onto target (creating a pre-sync
+	// SQLite snapshot on local targets when !DryRun and rejecting self-sync).
+	Import(ctx context.Context, in SyncImportInput) (SyncImportView, error)
+}
+
+// SyncDependency optionally provides peer sync and instance identity inspection
+// to `flowsk sync`, `flowsk doctor`, and `flowsk config show`.
+type SyncDependency interface {
+	SyncClient() SyncClient
+}
+
 // FormatterDependency provides the token-aware output encoder shared across
 // client commands.
 type FormatterDependency interface {
@@ -3068,6 +3902,12 @@ func (defaultDependencies) DatabaseAdmin() DatabaseAdmin { return nil }
 
 // SnapshotAdmin returns nil until concrete SQLite volume snapshot administration is wired.
 func (defaultDependencies) SnapshotAdmin() SnapshotAdmin { return nil }
+
+// DockerManager returns nil until concrete Docker stack administration is wired.
+func (defaultDependencies) DockerManager() DockerManager { return nil }
+
+// SyncClient returns nil until concrete peer sync and instance identity wiring is active.
+func (defaultDependencies) SyncClient() SyncClient { return nil }
 
 // OutputFormatter returns nil so commands fall back to the built-in CLI renderer
 // when no external OutputFormatter adapter is injected.

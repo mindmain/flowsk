@@ -191,6 +191,12 @@ func extractSliceItems(payload any) ([]any, bool) {
 		return toAnySlice(v.Items), true
 	case SnapshotListResult:
 		return toAnySlice(v.Items), true
+	case ConfigProfileListView:
+		return toAnySlice(v.Items), true
+	case DockerImageListView:
+		return toAnySlice(v.Items), true
+	case DockerStatusListView:
+		return toAnySlice(v.Items), true
 	case WorkspaceOverviewView:
 		return toAnySlice(flattenProjectSummaries(v.Projects)), true
 	case InstallSkillView:
@@ -569,13 +575,46 @@ func renderCompactAt(w io.Writer, payload any, now time.Time) error {
 			v.ConfigDir, v.ConfigFile, v.LocalPathsFile, v.LocalDBFile)
 		return err
 	case ConfigShowView:
-		_, err := fmt.Fprintf(w, "mode=%s workspace=%s project=%s actor=%s format=%s auth_token=%s db=%s server=%s\n",
-			v.Mode, v.Workspace, v.Project, v.Actor, v.Format, v.AuthToken, v.DBPath, v.ServerURL)
+		_, err := fmt.Fprintf(w, "mode=%s profile=%s instance_id=%s workspace=%s project=%s actor=%s format=%s auth_token=%s db=%s server=%s\n",
+			v.Mode, firstNonEmptyCLI(v.Profile, "-"), firstNonEmptyCLI(v.InstanceID, "-"), v.Workspace, v.Project, v.Actor, v.Format, v.AuthToken, v.DBPath, v.ServerURL)
 		return err
 	case ConfigInitView:
 		_, err := fmt.Fprintf(w, "initialized config=%s local_paths=%s overwritten=%t\n",
 			v.ConfigFile, v.LocalPathsFile, v.Overwritten)
 		return err
+	case ConfigProfileView:
+		_, err := fmt.Fprintf(w, "profile=%s kind=%s active=%t action=%s target=%s instance_id=%s auth=%s workspace=%s project=%s actor=%s\n",
+			firstNonEmptyCLI(v.Name, "default"),
+			firstNonEmptyCLI(v.Kind, "local"),
+			v.Active,
+			firstNonEmptyCLI(v.Action, "show"),
+			configProfileTarget(v),
+			shortConfigInstanceID(v.InstanceID),
+			configProfileAuthDisplay(v, "-"),
+			firstNonEmptyCLI(v.Workspace, "-"),
+			firstNonEmptyCLI(v.Project, "-"),
+			firstNonEmptyCLI(v.Actor, "-"),
+		)
+		return err
+	case ConfigProfileListView:
+		_, _ = fmt.Fprintf(w, "profiles count=%d active=%s config=%s\n",
+			len(v.Items), firstNonEmptyCLI(v.ActiveProfile, "-"), v.ConfigFile)
+		for _, p := range v.Items {
+			marker := "-"
+			if p.Active {
+				marker = "*"
+			}
+			_, _ = fmt.Fprintf(w, "  %s %s kind=%s target=%s instance_id=%s auth=%s workspace=%s\n",
+				marker,
+				p.Name,
+				firstNonEmptyCLI(p.Kind, "local"),
+				configProfileTarget(p),
+				shortConfigInstanceID(p.InstanceID),
+				configProfileAuthDisplay(p, "-"),
+				firstNonEmptyCLI(p.Workspace, "-"),
+			)
+		}
+		return nil
 	case MCPToolsView:
 		for _, t := range v.Tools {
 			_, _ = fmt.Fprintf(w, "tool %s readonly=%t idempotent=%t\n", t.Name, t.ReadOnly, t.Idempotent)
@@ -637,8 +676,12 @@ func renderCompactAt(w io.Writer, payload any, now time.Time) error {
 		}
 		return nil
 	case DoctorReportView:
-		_, _ = fmt.Fprintf(w, "doctor version=%s mode=%s ok=%d warn=%d fail=%d skill_sha256=%s\n",
-			v.Version, v.Mode, v.OKCount, v.WarnCount, v.FailCount, v.EmbeddedSkillSHA256[:min(len(v.EmbeddedSkillSHA256), 12)])
+		instPart := ""
+		if strings.TrimSpace(v.InstanceID) != "" {
+			instPart = " instance_id=" + strings.TrimSpace(v.InstanceID)
+		}
+		_, _ = fmt.Fprintf(w, "doctor version=%s mode=%s%s ok=%d warn=%d fail=%d skill_sha256=%s\n",
+			v.Version, v.Mode, instPart, v.OKCount, v.WarnCount, v.FailCount, v.EmbeddedSkillSHA256[:min(len(v.EmbeddedSkillSHA256), 12)])
 		for _, c := range v.Checks {
 			_, _ = fmt.Fprintf(w, "  [%s] %s: %s\n", c.Status, c.Name, c.Summary)
 		}
@@ -647,6 +690,78 @@ func renderCompactAt(w io.Writer, payload any, now time.Time) error {
 		_, err := fmt.Fprintf(w, "update repo=%s status=%s current=%s latest=%s update_available=%t\n",
 			v.Repo, v.Status, v.CurrentVersion, v.LatestVersion, v.UpdateAvailable)
 		return err
+	case DockerImageTagView:
+		used := "-"
+		if len(v.UsedBy) > 0 {
+			used = strings.Join(v.UsedBy, ",")
+		}
+		_, err := fmt.Fprintf(w, "%s:%s\tsemver=%t\tprerelease=%t\tused_by=%s\n",
+			v.Image, v.Tag, v.IsSemver, v.IsPrerelease, used)
+		return err
+	case DockerImageListView:
+		if v.Status == "unpublished" {
+			_, err := fmt.Fprintf(w, "images %s status=unpublished (%s)\n", v.Image, v.Message)
+			return err
+		}
+		if len(v.Items) == 0 {
+			_, err := fmt.Fprintf(w, "images %s count=0\n", v.Image)
+			return err
+		}
+		for _, it := range v.Items {
+			used := "-"
+			if len(it.UsedBy) > 0 {
+				used = strings.Join(it.UsedBy, ",")
+			}
+			_, _ = fmt.Fprintf(w, "%s:%s\tsemver=%t\tprerelease=%t\tused_by=%s\n",
+				it.Image, it.Tag, it.IsSemver, it.IsPrerelease, used)
+		}
+		return nil
+	case DockerInstallView:
+		_, err := fmt.Fprintf(w, "docker_install profile=%s image=%s:%s url=%s db=%s instance_id=%s auth=%t active=%t dry_run=%t\n",
+			v.Profile, v.Image, v.Tag, v.ServerURL, v.DBDriver, shortConfigInstanceID(v.InstanceID), v.HasAuth, v.Active, v.DryRun)
+		return err
+	case DockerStatusItemView:
+		_, err := fmt.Fprintf(w, "%s\tstate=%s\thealth=%s\thealthz=%t\turl=%s\timage=%s:%s\tinstance_id=%s\tactive=%t\n",
+			v.Profile,
+			firstNonEmptyCLI(v.State, "unknown"),
+			firstNonEmptyCLI(v.Health, "-"),
+			v.HealthzOK,
+			firstNonEmptyCLI(v.ServerURL, "-"),
+			firstNonEmptyCLI(v.Image, "-"),
+			firstNonEmptyCLI(v.Tag, "-"),
+			shortConfigInstanceID(v.InstanceID),
+			v.Active,
+		)
+		return err
+	case DockerStatusListView:
+		if len(v.Items) == 0 {
+			_, err := fmt.Fprintln(w, "docker_status none")
+			return err
+		}
+		for _, it := range v.Items {
+			_, _ = fmt.Fprintf(w, "%s\tstate=%s\thealth=%s\thealthz=%t\turl=%s\timage=%s:%s\tinstance_id=%s\tactive=%t\n",
+				it.Profile,
+				firstNonEmptyCLI(it.State, "unknown"),
+				firstNonEmptyCLI(it.Health, "-"),
+				it.HealthzOK,
+				firstNonEmptyCLI(it.ServerURL, "-"),
+				firstNonEmptyCLI(it.Image, "-"),
+				firstNonEmptyCLI(it.Tag, "-"),
+				shortConfigInstanceID(it.InstanceID),
+				it.Active,
+			)
+		}
+		return nil
+	case DockerActionView:
+		_, err := fmt.Fprintf(w, "docker_%s profile=%s container=%s purged_volumes=%t\n",
+			v.Action, v.Profile, firstNonEmptyCLI(v.ContainerName, "-"), v.PurgedVolumes)
+		return err
+	case SyncStatusView:
+		return renderCompactSyncStatus(w, v)
+	case SyncDiffView:
+		return renderCompactSyncDiff(w, v)
+	case SyncImportView:
+		return renderCompactSyncImport(w, v)
 	default:
 		data, err := json.Marshal(payload)
 		if err != nil {
@@ -913,6 +1028,121 @@ func renderTSV(w io.Writer, payload any) error {
 			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", ev.ID, ev.Action, ev.EntityType, ev.EntityID, ev.Actor)
 		}
 		return nil
+	case ConfigProfileView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%t\t%s\t%s\t%s\t%s\t%s\n",
+			firstNonEmptyCLI(v.Name, "default"),
+			firstNonEmptyCLI(v.Kind, "local"),
+			v.Active,
+			firstNonEmptyCLI(v.Action, "show"),
+			configProfileTarget(v),
+			shortConfigInstanceID(v.InstanceID),
+			configProfileAuthDisplay(v, "-"),
+			firstNonEmptyCLI(v.Workspace, "-"),
+		)
+		return err
+	case ConfigProfileListView:
+		for _, p := range v.Items {
+			marker := "-"
+			if p.Active {
+				marker = "*"
+			}
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%t\t%s\t%s\t%s\t%s\n",
+				marker,
+				p.Name,
+				firstNonEmptyCLI(p.Kind, "local"),
+				p.Active,
+				configProfileTarget(p),
+				shortConfigInstanceID(p.InstanceID),
+				configProfileAuthDisplay(p, "-"),
+				firstNonEmptyCLI(p.Workspace, "-"),
+			)
+		}
+		return nil
+	case DockerImageTagView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%t\t%t\t%s\n",
+			v.Image, v.Tag, v.IsSemver, v.IsPrerelease, firstNonEmptyCLI(strings.Join(v.UsedBy, ","), "-"))
+		return err
+	case DockerImageListView:
+		for _, it := range v.Items {
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%t\t%t\t%s\n",
+				it.Image, it.Tag, it.IsSemver, it.IsPrerelease, firstNonEmptyCLI(strings.Join(it.UsedBy, ","), "-"))
+		}
+		return nil
+	case DockerInstallView:
+		_, err := fmt.Fprintf(w, "%s\t%s:%s\t%s\t%s\t%s\t%t\t%t\n",
+			v.Profile, v.Image, v.Tag, v.DBDriver, v.ServerURL, shortConfigInstanceID(v.InstanceID), v.Active, v.DryRun)
+		return err
+	case DockerStatusItemView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%s\t%t\t%s\t%s:%s\t%s\t%t\n",
+			v.Profile,
+			firstNonEmptyCLI(v.State, "unknown"),
+			firstNonEmptyCLI(v.Health, "-"),
+			v.HealthzOK,
+			firstNonEmptyCLI(v.ServerURL, "-"),
+			firstNonEmptyCLI(v.Image, "-"),
+			firstNonEmptyCLI(v.Tag, "-"),
+			shortConfigInstanceID(v.InstanceID),
+			v.Active,
+		)
+		return err
+	case DockerStatusListView:
+		for _, it := range v.Items {
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%t\t%s\t%s:%s\t%s\t%t\n",
+				it.Profile,
+				firstNonEmptyCLI(it.State, "unknown"),
+				firstNonEmptyCLI(it.Health, "-"),
+				it.HealthzOK,
+				firstNonEmptyCLI(it.ServerURL, "-"),
+				firstNonEmptyCLI(it.Image, "-"),
+				firstNonEmptyCLI(it.Tag, "-"),
+				shortConfigInstanceID(it.InstanceID),
+				it.Active,
+			)
+		}
+		return nil
+	case DockerActionView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%s\t%t\n",
+			v.Action, v.Profile, firstNonEmptyCLI(v.ContainerName, "-"), v.PurgedVolumes)
+		return err
+	case SyncStatusView:
+		_, err := fmt.Fprintf(w, "%s\t%t\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%d\n",
+			v.Status,
+			v.Identical,
+			v.SourceEndpoint,
+			v.SourceInstanceID,
+			v.SourceFingerprintSHA256,
+			v.SourceCounts.Total(),
+			v.TargetEndpoint,
+			v.TargetInstanceID,
+			v.TargetFingerprintSHA256,
+			v.TargetCounts.Total(),
+		)
+		return err
+	case SyncDiffView:
+		_, err := fmt.Fprintf(w, "%t\t%d\t%d\t%d\t%s\t%s\t%s\t%s\n",
+			v.Identical,
+			v.Diff.Created,
+			v.Diff.Updated,
+			v.Diff.Deleted,
+			v.SourceInstanceID,
+			v.TargetInstanceID,
+			v.SourceFingerprintSHA256,
+			v.TargetFingerprintAfterSHA256,
+		)
+		return err
+	case SyncImportView:
+		_, err := fmt.Fprintf(w, "%t\t%t\t%d\t%d\t%d\t%s\t%s\t%s\t%s\n",
+			v.Applied,
+			v.DryRun,
+			v.Diff.Created,
+			v.Diff.Updated,
+			v.Diff.Deleted,
+			firstNonEmptyCLI(v.PreSyncSnapshotID, "-"),
+			v.SourceInstanceID,
+			v.TargetInstanceID,
+			v.TargetFingerprintAfterSHA256,
+		)
+		return err
 	default:
 		return renderCompact(w, payload)
 	}
@@ -983,6 +1213,38 @@ func renderMarkdownAt(w io.Writer, payload any, now time.Time) error {
 				escapeCLITableCell(s.ID), s.SizeBytes, escapeCLITableCell(s.ChecksumSHA256), s.CreatedAt.UTC().Format(time.RFC3339))
 		}
 		return nil
+	case ConfigProfileView:
+		return renderMarkdownConfigProfile(w, v)
+	case ConfigProfileListView:
+		return renderMarkdownConfigProfileList(w, v)
+	case DockerImageTagView:
+		return renderMarkdownDockerImageList(w, DockerImageListView{
+			Image:  v.Image,
+			Status: "ok",
+			Items:  []DockerImageTagView{v},
+		})
+	case DockerImageListView:
+		return renderMarkdownDockerImageList(w, v)
+	case DockerInstallView:
+		return renderMarkdownDockerInstall(w, v)
+	case DockerStatusItemView:
+		return renderMarkdownDockerStatusList(w, DockerStatusListView{
+			Items: []DockerStatusItemView{v},
+		})
+	case DockerStatusListView:
+		return renderMarkdownDockerStatusList(w, v)
+	case DockerActionView:
+		return renderMarkdownDockerAction(w, v)
+	case ConfigShowView:
+		return renderMarkdownConfigShow(w, v)
+	case DoctorReportView:
+		return renderMarkdownDoctorReport(w, v)
+	case SyncStatusView:
+		return renderMarkdownSyncStatus(w, v)
+	case SyncDiffView:
+		return renderMarkdownSyncDiff(w, v)
+	case SyncImportView:
+		return renderMarkdownSyncImport(w, v)
 	default:
 		return renderHumanAt(w, payload, now)
 	}
@@ -1572,13 +1834,17 @@ func renderHumanAdminAndSystem(w io.Writer, payload any) error {
 			v.ConfigDir, v.ConfigFile, v.LocalPathsFile, v.LocalDBFile)
 		return err
 	case ConfigShowView:
-		_, err := fmt.Fprintf(w, "Mode:             %s\nConfig File:      %s\nLocal Paths File: %s\nLocal SQLite DB:  %s\nServer URL:       %s\nAuth Token:       %s\nWorkspace:        %s\nProject:          %s\nActor:            %s\nFormat:           %s\nMax Tokens:       %d\n",
-			v.Mode, v.ConfigFile, v.LocalPathsFile, v.DBPath, v.ServerURL, v.AuthToken, v.Workspace, v.Project, v.Actor, v.Format, v.MaxTokens)
+		_, err := fmt.Fprintf(w, "Mode:             %s\nProfile:          %s\nInstance ID:      %s\nConfig File:      %s\nLocal Paths File: %s\nLocal SQLite DB:  %s\nServer URL:       %s\nAuth Token:       %s\nWorkspace:        %s\nProject:          %s\nActor:            %s\nFormat:           %s\nMax Tokens:       %d\n",
+			v.Mode, firstNonEmptyCLI(v.Profile, "(default)"), firstNonEmptyCLI(v.InstanceID, "-"), v.ConfigFile, v.LocalPathsFile, v.DBPath, v.ServerURL, v.AuthToken, v.Workspace, v.Project, v.Actor, v.Format, v.MaxTokens)
 		return err
 	case ConfigInitView:
 		_, err := fmt.Fprintf(w, "Initialized Flowsk user configuration:\n  Config File:      %s\n  Local Paths File: %s\n",
 			v.ConfigFile, v.LocalPathsFile)
 		return err
+	case ConfigProfileView:
+		return renderHumanConfigProfile(w, v)
+	case ConfigProfileListView:
+		return renderHumanConfigProfileList(w, v)
 	case MCPToolsView:
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprintln(tw, "TOOL\tREAD-ONLY\tIDEMPOTENT\tTITLE")
@@ -1659,9 +1925,636 @@ func renderHumanAdminAndSystem(w io.Writer, payload any) error {
 		return renderHumanDoctorReport(w, v)
 	case UpdateCheckView:
 		return renderHumanUpdateCheck(w, v)
+	case DockerImageTagView:
+		return renderHumanDockerImageList(w, DockerImageListView{
+			Image:  v.Image,
+			Status: "ok",
+			Items:  []DockerImageTagView{v},
+		})
+	case DockerImageListView:
+		return renderHumanDockerImageList(w, v)
+	case DockerInstallView:
+		return renderHumanDockerInstall(w, v)
+	case DockerStatusItemView:
+		return renderHumanDockerStatusList(w, DockerStatusListView{
+			Items: []DockerStatusItemView{v},
+		})
+	case DockerStatusListView:
+		return renderHumanDockerStatusList(w, v)
+	case DockerActionView:
+		return renderHumanDockerAction(w, v)
+	case SyncStatusView:
+		return renderHumanSyncStatus(w, v)
+	case SyncDiffView:
+		return renderHumanSyncDiff(w, v)
+	case SyncImportView:
+		return renderHumanSyncImport(w, v)
 	default:
 		return renderJSON(w, payload)
 	}
+}
+
+func shortConfigInstanceID(id string) string {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return "-"
+	}
+	return trimmed[:min(len(trimmed), 12)]
+}
+
+func configProfileTarget(v ConfigProfileView) string {
+	return firstNonEmptyCLI(v.ServerURL, v.DBPath, "-")
+}
+
+func configProfileAuthDisplay(v ConfigProfileView, emptyLabel string) string {
+	if !v.HasAuth {
+		return emptyLabel
+	}
+	return firstNonEmptyCLI(v.AuthToken, "***REDACTED***")
+}
+
+func renderHumanConfigProfile(w io.Writer, v ConfigProfileView) error {
+	title := firstNonEmptyCLI(v.Name, "(default)")
+	activeLabel := ""
+	if v.Active {
+		activeLabel = " [active]"
+	}
+	actionPrefix := ""
+	if v.Action != "" {
+		actionPrefix = fmt.Sprintf(" (%s)", v.Action)
+	}
+	_, err := fmt.Fprintf(
+		w,
+		"Profile:     %s%s%s\nKind:        %s\nInstance ID: %s\nTarget:      %s\nAuth Token:  %s\nWorkspace:   %s\nProject:     %s\nActor:       %s\nFormat:      %s\nMax Tokens:  %d\nConfig File: %s\n",
+		title,
+		activeLabel,
+		actionPrefix,
+		firstNonEmptyCLI(v.Kind, "local"),
+		firstNonEmptyCLI(v.InstanceID, "-"),
+		configProfileTarget(v),
+		configProfileAuthDisplay(v, "(none)"),
+		firstNonEmptyCLI(v.Workspace, "-"),
+		firstNonEmptyCLI(v.Project, "-"),
+		firstNonEmptyCLI(v.Actor, "-"),
+		firstNonEmptyCLI(v.Format, "-"),
+		v.MaxTokens,
+		firstNonEmptyCLI(v.ConfigFile, "-"),
+	)
+	return err
+}
+
+func renderHumanConfigProfileList(w io.Writer, v ConfigProfileListView) error {
+	if len(v.Items) == 0 {
+		_, err := fmt.Fprintf(w, "No named profiles registered in %s (using default local mode).\n", v.ConfigFile)
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ACTIVE\tNAME\tKIND\tENDPOINT / DB PATH\tINSTANCE ID\tAUTH\tWORKSPACE")
+	for _, p := range v.Items {
+		marker := ""
+		if p.Active {
+			marker = "*"
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			marker,
+			p.Name,
+			firstNonEmptyCLI(p.Kind, "local"),
+			configProfileTarget(p),
+			shortConfigInstanceID(p.InstanceID),
+			configProfileAuthDisplay(p, "-"),
+			firstNonEmptyCLI(p.Workspace, "-"),
+		)
+	}
+	return tw.Flush()
+}
+
+func renderMarkdownConfigProfile(w io.Writer, v ConfigProfileView) error {
+	_, _ = fmt.Fprintf(w, "## Profile: `%s`\n\n", escapeCLITableCell(firstNonEmptyCLI(v.Name, "default")))
+	if v.Action != "" {
+		_, _ = fmt.Fprintf(w, "- **Action**: `%s`\n", escapeCLITableCell(v.Action))
+	}
+	_, _ = fmt.Fprintf(w, "- **Kind**: `%s` | **Active**: `%t`\n", escapeCLITableCell(firstNonEmptyCLI(v.Kind, "local")), v.Active)
+	_, _ = fmt.Fprintf(w, "- **Target**: `%s`\n", escapeCLITableCell(configProfileTarget(v)))
+	_, _ = fmt.Fprintf(w, "- **Instance ID**: `%s`\n", escapeCLITableCell(firstNonEmptyCLI(v.InstanceID, "-")))
+	_, _ = fmt.Fprintf(w, "- **Auth**: `%s`\n", escapeCLITableCell(configProfileAuthDisplay(v, "-")))
+	_, _ = fmt.Fprintf(w, "- **Workspace**: `%s` | **Project**: `%s` | **Actor**: `%s`\n",
+		escapeCLITableCell(firstNonEmptyCLI(v.Workspace, "-")),
+		escapeCLITableCell(firstNonEmptyCLI(v.Project, "-")),
+		escapeCLITableCell(firstNonEmptyCLI(v.Actor, "-")),
+	)
+	if v.ConfigFile != "" {
+		_, _ = fmt.Fprintf(w, "- **Config File**: `%s`\n", escapeCLITableCell(v.ConfigFile))
+	}
+	return nil
+}
+
+func renderMarkdownConfigProfileList(w io.Writer, v ConfigProfileListView) error {
+	if len(v.Items) == 0 {
+		_, err := fmt.Fprintln(w, "_No profiles registered._")
+		return err
+	}
+	_, _ = fmt.Fprintln(w, "## Profiles\n\n| Active | Name | Kind | Target | Instance ID | Auth | Workspace |")
+	_, _ = fmt.Fprintln(w, "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+	for _, p := range v.Items {
+		marker := ""
+		if p.Active {
+			marker = "*"
+		}
+		_, _ = fmt.Fprintf(w, "| %s | `%s` | `%s` | `%s` | `%s` | `%s` | `%s` |\n",
+			marker,
+			escapeCLITableCell(p.Name),
+			escapeCLITableCell(firstNonEmptyCLI(p.Kind, "local")),
+			escapeCLITableCell(configProfileTarget(p)),
+			escapeCLITableCell(shortConfigInstanceID(p.InstanceID)),
+			escapeCLITableCell(configProfileAuthDisplay(p, "-")),
+			escapeCLITableCell(firstNonEmptyCLI(p.Workspace, "-")),
+		)
+	}
+	return nil
+}
+
+func renderHumanDockerImageList(w io.Writer, v DockerImageListView) error {
+	if v.Status == "unpublished" {
+		_, err := fmt.Fprintf(w, "GHCR image %s has no published tags yet.\n%s\n", v.Image, v.Message)
+		return err
+	}
+	if len(v.Items) == 0 {
+		_, err := fmt.Fprintf(w, "No public tags found for %s.\n", v.Image)
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "IMAGE\tTAG\tSEMVER\tPRERELEASE\tUSED BY")
+	for _, it := range v.Items {
+		used := "-"
+		if len(it.UsedBy) > 0 {
+			used = strings.Join(it.UsedBy, ", ")
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%t\t%t\t%s\n",
+			it.Image, it.Tag, it.IsSemver, it.IsPrerelease, used)
+	}
+	return tw.Flush()
+}
+
+func renderHumanDockerInstall(w io.Writer, v DockerInstallView) error {
+	modeLabel := "Installed"
+	if v.DryRun {
+		modeLabel = "Dry-Run"
+	}
+	authDisplay := "(none)"
+	if v.HasAuth {
+		authDisplay = firstNonEmptyCLI(v.AuthToken, "REDACTED")
+	}
+	_, _ = fmt.Fprintf(
+		w,
+		"Docker Stack (%s): %s\nImage:         %s:%s\nContainer:     %s\nStack Prefix:  %s\nCompose Dir:   %s\nServer URL:    %s\nDB Driver:     %s\nWeb UI:        %t\nAuth Token:    %s\nInstance ID:   %s\nActive:        %t\n",
+		modeLabel,
+		v.Profile,
+		v.Image,
+		v.Tag,
+		v.ContainerName,
+		v.StackPrefix,
+		v.ComposeDir,
+		v.ServerURL,
+		v.DBDriver,
+		v.UIEnabled,
+		authDisplay,
+		firstNonEmptyCLI(v.InstanceID, "-"),
+		v.Active,
+	)
+	if v.ConfigFile != "" {
+		_, _ = fmt.Fprintf(w, "Config File:   %s\n", v.ConfigFile)
+	}
+	if !v.Active && v.SwitchCommand != "" {
+		_, _ = fmt.Fprintf(w, "\nSwitch active profile: %s\n", v.SwitchCommand)
+	}
+	return nil
+}
+
+func renderHumanDockerStatusList(w io.Writer, v DockerStatusListView) error {
+	if len(v.Items) == 0 {
+		_, err := fmt.Fprintf(w, "No Docker profiles registered in %s (run 'flowsk docker install' to deploy one).\n",
+			firstNonEmptyCLI(v.ConfigFile, "~/.flowsk/config.yaml"))
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ACTIVE\tPROFILE\tSTATE\tHEALTH\tHEALTHZ\tIMAGE\tDB\tENDPOINT\tINSTANCE ID")
+	for _, it := range v.Items {
+		marker := ""
+		if it.Active {
+			marker = "*"
+		}
+		imgRef := "-"
+		if it.Image != "" {
+			imgRef = it.Image
+			if it.Tag != "" {
+				imgRef += ":" + it.Tag
+			}
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\t%s\n",
+			marker,
+			it.Profile,
+			firstNonEmptyCLI(it.State, "unknown"),
+			firstNonEmptyCLI(it.Health, "-"),
+			it.HealthzOK,
+			imgRef,
+			firstNonEmptyCLI(it.DBDriver, "-"),
+			firstNonEmptyCLI(it.ServerURL, "-"),
+			shortConfigInstanceID(it.InstanceID),
+		)
+	}
+	return tw.Flush()
+}
+
+func renderHumanDockerAction(w io.Writer, v DockerActionView) error {
+	containerInfo := ""
+	if v.ContainerName != "" {
+		containerInfo = fmt.Sprintf(" (%s)", v.ContainerName)
+	}
+	extra := ""
+	if v.Action == "removed" && v.PurgedVolumes {
+		extra = " (volumes purged)"
+	}
+	_, err := fmt.Fprintf(w, "Docker stack %q%s %s%s.\n", v.Profile, containerInfo, v.Action, extra)
+	return err
+}
+
+func renderMarkdownDockerImageList(w io.Writer, v DockerImageListView) error {
+	if v.Status == "unpublished" {
+		_, err := fmt.Fprintf(w, "_GHCR image `%s` has no published tags yet: %s_\n", escapeCLITableCell(v.Image), escapeCLITableCell(v.Message))
+		return err
+	}
+	if len(v.Items) == 0 {
+		_, err := fmt.Fprintf(w, "_No public tags found for `%s`._\n", escapeCLITableCell(v.Image))
+		return err
+	}
+	_, _ = fmt.Fprintf(w, "## Docker Images: `%s`\n\n| Tag | Semver | Prerelease | Used By |\n", escapeCLITableCell(v.Image))
+	_, _ = fmt.Fprintln(w, "| :--- | :--- | :--- | :--- |")
+	for _, it := range v.Items {
+		used := "-"
+		if len(it.UsedBy) > 0 {
+			used = strings.Join(it.UsedBy, ", ")
+		}
+		_, _ = fmt.Fprintf(w, "| `%s` | `%t` | `%t` | %s |\n",
+			escapeCLITableCell(it.Tag), it.IsSemver, it.IsPrerelease, escapeCLITableCell(used))
+	}
+	return nil
+}
+
+func renderMarkdownDockerInstall(w io.Writer, v DockerInstallView) error {
+	_, _ = fmt.Fprintf(w, "## Docker Profile: `%s`\n\n", escapeCLITableCell(v.Profile))
+	_, _ = fmt.Fprintf(w, "- **Image**: `%s:%s`\n", escapeCLITableCell(v.Image), escapeCLITableCell(v.Tag))
+	_, _ = fmt.Fprintf(w, "- **Server URL**: `%s` | **DB**: `%s` | **UI**: `%t`\n", escapeCLITableCell(v.ServerURL), escapeCLITableCell(v.DBDriver), v.UIEnabled)
+	_, _ = fmt.Fprintf(w, "- **Compose Dir**: `%s` | **Instance ID**: `%s`\n", escapeCLITableCell(v.ComposeDir), escapeCLITableCell(firstNonEmptyCLI(v.InstanceID, "-")))
+	_, _ = fmt.Fprintf(w, "- **Active**: `%t` | **Dry Run**: `%t`\n", v.Active, v.DryRun)
+	if !v.Active && v.SwitchCommand != "" {
+		_, _ = fmt.Fprintf(w, "\nRun `%s` to activate this profile.\n", escapeCLITableCell(v.SwitchCommand))
+	}
+	return nil
+}
+
+func renderMarkdownDockerStatusList(w io.Writer, v DockerStatusListView) error {
+	if len(v.Items) == 0 {
+		_, err := fmt.Fprintln(w, "_No Docker profiles registered._")
+		return err
+	}
+	_, _ = fmt.Fprintln(w, "## Docker Stacks\n\n| Active | Profile | State | Health | Healthz | Image | Endpoint | Instance ID |")
+	_, _ = fmt.Fprintln(w, "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+	for _, it := range v.Items {
+		marker := ""
+		if it.Active {
+			marker = "*"
+		}
+		imgRef := "-"
+		if it.Image != "" {
+			imgRef = it.Image
+			if it.Tag != "" {
+				imgRef += ":" + it.Tag
+			}
+		}
+		_, _ = fmt.Fprintf(w, "| %s | `%s` | `%s` | `%s` | `%t` | `%s` | `%s` | `%s` |\n",
+			marker,
+			escapeCLITableCell(it.Profile),
+			escapeCLITableCell(firstNonEmptyCLI(it.State, "unknown")),
+			escapeCLITableCell(firstNonEmptyCLI(it.Health, "-")),
+			it.HealthzOK,
+			escapeCLITableCell(imgRef),
+			escapeCLITableCell(firstNonEmptyCLI(it.ServerURL, "-")),
+			escapeCLITableCell(shortConfigInstanceID(it.InstanceID)),
+		)
+	}
+	return nil
+}
+
+func renderMarkdownDockerAction(w io.Writer, v DockerActionView) error {
+	_, err := fmt.Fprintf(w, "Docker profile `%s` **%s** (`purged_volumes=%t`).\n",
+		escapeCLITableCell(v.Profile), escapeCLITableCell(v.Action), v.PurgedVolumes)
+	return err
+}
+
+type syncCountRow struct {
+	name string
+	src  int64
+	dst  int64
+}
+
+func syncCountRows(src, dst SyncEntityCountsView) []syncCountRow {
+	return []syncCountRow{
+		{name: "workspaces", src: src.Workspaces, dst: dst.Workspaces},
+		{name: "actors", src: src.Actors, dst: dst.Actors},
+		{name: "projects", src: src.Projects, dst: dst.Projects},
+		{name: "project_bindings", src: src.ProjectBindings, dst: dst.ProjectBindings},
+		{name: "workflow_states", src: src.WorkflowStates, dst: dst.WorkflowStates},
+		{name: "labels", src: src.Labels, dst: dst.Labels},
+		{name: "objectives", src: src.Objectives, dst: dst.Objectives},
+		{name: "tasks", src: src.Tasks, dst: dst.Tasks},
+		{name: "task_labels", src: src.TaskLabels, dst: dst.TaskLabels},
+		{name: "task_relations", src: src.TaskRelations, dst: dst.TaskRelations},
+		{name: "task_comments", src: src.TaskComments, dst: dst.TaskComments},
+		{name: "questions", src: src.Questions, dst: dst.Questions},
+		{name: "project_docs", src: src.ProjectDocs, dst: dst.ProjectDocs},
+		{name: "task_docs", src: src.TaskDocs, dst: dst.TaskDocs},
+	}
+}
+
+type syncDiffRow struct {
+	name   string
+	counts SyncEntityDiffCountsView
+}
+
+func syncDiffRows(d SyncDiffSummaryView) []syncDiffRow {
+	all := []syncDiffRow{
+		{name: "workspaces", counts: d.Workspaces},
+		{name: "actors", counts: d.Actors},
+		{name: "projects", counts: d.Projects},
+		{name: "project_bindings", counts: d.ProjectBindings},
+		{name: "workflow_states", counts: d.WorkflowStates},
+		{name: "labels", counts: d.Labels},
+		{name: "objectives", counts: d.Objectives},
+		{name: "tasks", counts: d.Tasks},
+		{name: "task_labels", counts: d.TaskLabels},
+		{name: "task_relations", counts: d.TaskRelations},
+		{name: "task_comments", counts: d.TaskComments},
+		{name: "questions", counts: d.Questions},
+		{name: "project_docs", counts: d.ProjectDocs},
+		{name: "task_docs", counts: d.TaskDocs},
+	}
+	var changed []syncDiffRow
+	for _, r := range all {
+		if r.counts.Created > 0 || r.counts.Updated > 0 || r.counts.Deleted > 0 {
+			changed = append(changed, r)
+		}
+	}
+	return changed
+}
+
+func shortSyncDigest(hexDigest string) string {
+	trimmed := strings.TrimSpace(hexDigest)
+	if trimmed == "" {
+		return "-"
+	}
+	return trimmed[:min(len(trimmed), 12)]
+}
+
+func renderCompactSyncStatus(w io.Writer, v SyncStatusView) error {
+	_, err := fmt.Fprintf(w, "sync_status status=%s identical=%t self_sync=%t ws=%s src=%q src_id=%s src_fp=%s src_total=%d dst=%q dst_id=%s dst_fp=%s dst_total=%d\n",
+		v.Status,
+		v.Identical,
+		v.SelfSync,
+		firstNonEmptyCLI(v.WorkspaceSlug, "-"),
+		v.SourceEndpoint,
+		v.SourceInstanceID,
+		shortSyncDigest(v.SourceFingerprintSHA256),
+		v.SourceCounts.Total(),
+		v.TargetEndpoint,
+		v.TargetInstanceID,
+		shortSyncDigest(v.TargetFingerprintSHA256),
+		v.TargetCounts.Total(),
+	)
+	return err
+}
+
+func renderCompactSyncDiff(w io.Writer, v SyncDiffView) error {
+	_, _ = fmt.Fprintf(w, "sync_diff identical=%t created=%d updated=%d deleted=%d ws=%s src_id=%s dst_id=%s tasks=+%d/~%d/-%d docs=+%d/~%d/-%d\n",
+		v.Identical,
+		v.Diff.Created,
+		v.Diff.Updated,
+		v.Diff.Deleted,
+		firstNonEmptyCLI(v.WorkspaceSlug, "-"),
+		v.SourceInstanceID,
+		v.TargetInstanceID,
+		v.Diff.Tasks.Created, v.Diff.Tasks.Updated, v.Diff.Tasks.Deleted,
+		v.Diff.ProjectDocs.Created+v.Diff.TaskDocs.Created,
+		v.Diff.ProjectDocs.Updated+v.Diff.TaskDocs.Updated,
+		v.Diff.ProjectDocs.Deleted+v.Diff.TaskDocs.Deleted,
+	)
+	for _, key := range v.Diff.SampleKeys {
+		_, _ = fmt.Fprintf(w, "  %s\n", key)
+	}
+	return nil
+}
+
+func renderCompactSyncImport(w io.Writer, v SyncImportView) error {
+	_, _ = fmt.Fprintf(w, "sync_import applied=%t dry_run=%t created=%d updated=%d deleted=%d pre_sync_snapshot=%s ws=%s src_id=%s dst_id=%s target_after_fp=%s\n",
+		v.Applied,
+		v.DryRun,
+		v.Diff.Created,
+		v.Diff.Updated,
+		v.Diff.Deleted,
+		firstNonEmptyCLI(v.PreSyncSnapshotID, "-"),
+		firstNonEmptyCLI(v.WorkspaceSlug, "-"),
+		v.SourceInstanceID,
+		v.TargetInstanceID,
+		shortSyncDigest(v.TargetFingerprintAfterSHA256),
+	)
+	return nil
+}
+
+func renderHumanSyncStatus(w io.Writer, v SyncStatusView) error {
+	badge := "OUT OF SYNC (DRIFTED)"
+	if v.Identical {
+		badge = "IN SYNC (IDENTICAL)"
+	}
+	_, _ = fmt.Fprintf(w, "Sync Status: %s\n", badge)
+	_, _ = fmt.Fprintf(w, "Workspace:   %s\n", firstNonEmptyCLI(v.WorkspaceSlug, "(all workspaces)"))
+	_, _ = fmt.Fprintf(w, "Source:      %s (%s)\n  Instance:  %s\n  SHA-256:   %s\n",
+		v.SourceEndpoint, firstNonEmptyCLI(v.SourceKind, "local"), v.SourceInstanceID, v.SourceFingerprintSHA256)
+	_, _ = fmt.Fprintf(w, "Target:      %s (%s)\n  Instance:  %s\n  SHA-256:   %s\n",
+		v.TargetEndpoint, firstNonEmptyCLI(v.TargetKind, "local"), v.TargetInstanceID, v.TargetFingerprintSHA256)
+	if v.SelfSync {
+		_, _ = fmt.Fprintln(w, "Warning:     Source and target share the same instance_id (self-sync is rejected).")
+	}
+	_, _ = fmt.Fprintln(w)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "COLLECTION\tSOURCE\tTARGET")
+	for _, row := range syncCountRows(v.SourceCounts, v.TargetCounts) {
+		_, _ = fmt.Fprintf(tw, "%s\t%d\t%d\n", row.name, row.src, row.dst)
+	}
+	_, _ = fmt.Fprintf(tw, "TOTAL\t%d\t%d\n", v.SourceCounts.Total(), v.TargetCounts.Total())
+	return tw.Flush()
+}
+
+func renderHumanSyncDiff(w io.Writer, v SyncDiffView) error {
+	_, _ = fmt.Fprintf(w, "Sync Diff Preview: +%d created / ~%d updated / -%d deleted\n",
+		v.Diff.Created, v.Diff.Updated, v.Diff.Deleted)
+	_, _ = fmt.Fprintf(w, "Workspace:         %s\n", firstNonEmptyCLI(v.WorkspaceSlug, "(all workspaces)"))
+	_, _ = fmt.Fprintf(w, "Source:            %s (%s) [instance %s]\n",
+		v.SourceEndpoint, firstNonEmptyCLI(v.SourceKind, "local"), v.SourceInstanceID)
+	_, _ = fmt.Fprintf(w, "Target:            %s (%s) [instance %s]\n",
+		v.TargetEndpoint, firstNonEmptyCLI(v.TargetKind, "local"), v.TargetInstanceID)
+	_, _ = fmt.Fprintf(w, "Source SHA-256:    %s\nTarget Before:     %s\nTarget Projected:  %s\n",
+		v.SourceFingerprintSHA256, v.TargetFingerprintBeforeSHA256, v.TargetFingerprintAfterSHA256)
+	return renderHumanSyncDiffBody(w, v.Diff)
+}
+
+func renderHumanSyncImport(w io.Writer, v SyncImportView) error {
+	mode := "COMMITTED"
+	if v.DryRun || !v.Applied {
+		mode = "DRY-RUN (rolled back)"
+	}
+	_, _ = fmt.Fprintf(w, "Sync Import [%s]: +%d created / ~%d updated / -%d deleted\n",
+		mode, v.Diff.Created, v.Diff.Updated, v.Diff.Deleted)
+	_, _ = fmt.Fprintf(w, "Workspace:         %s\n", firstNonEmptyCLI(v.WorkspaceSlug, "(all workspaces)"))
+	_, _ = fmt.Fprintf(w, "Source:            %s (%s) [instance %s]\n",
+		v.SourceEndpoint, firstNonEmptyCLI(v.SourceKind, "local"), v.SourceInstanceID)
+	_, _ = fmt.Fprintf(w, "Target:            %s (%s) [instance %s]\n",
+		v.TargetEndpoint, firstNonEmptyCLI(v.TargetKind, "local"), v.TargetInstanceID)
+	if strings.TrimSpace(v.PreSyncSnapshotID) != "" {
+		_, _ = fmt.Fprintf(w, "Pre-Sync Snapshot: %s (rollback: flowsk db snapshot restore %s)\n",
+			v.PreSyncSnapshotID, v.PreSyncSnapshotID)
+	}
+	_, _ = fmt.Fprintf(w, "Target Digest:     %s -> %s\n",
+		v.TargetFingerprintBeforeSHA256, v.TargetFingerprintAfterSHA256)
+	return renderHumanSyncDiffBody(w, v.Diff)
+}
+
+func renderHumanSyncDiffBody(w io.Writer, d SyncDiffSummaryView) error {
+	if !d.HasChanges() {
+		_, err := fmt.Fprintln(w, "\nNo differences — source and target match.")
+		return err
+	}
+	_, _ = fmt.Fprintln(w)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "COLLECTION\t+CREATED\t~UPDATED\t-DELETED")
+	for _, r := range syncDiffRows(d) {
+		_, _ = fmt.Fprintf(tw, "%s\t%d\t%d\t%d\n", r.name, r.counts.Created, r.counts.Updated, r.counts.Deleted)
+	}
+	_, _ = fmt.Fprintf(tw, "TOTAL\t%d\t%d\t%d\n", d.Created, d.Updated, d.Deleted)
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(d.SampleKeys) > 0 {
+		_, _ = fmt.Fprintln(w, "\nAffected Sample Keys:")
+		for _, k := range d.SampleKeys {
+			_, _ = fmt.Fprintf(w, "  %s\n", k)
+		}
+	}
+	return nil
+}
+
+func renderMarkdownConfigShow(w io.Writer, v ConfigShowView) error {
+	_, _ = fmt.Fprintln(w, "## Flowsk Effective Configuration")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintf(w, "- **Mode**: `%s` | **Profile**: `%s` | **Instance ID**: `%s`\n",
+		escapeCLITableCell(v.Mode),
+		escapeCLITableCell(firstNonEmptyCLI(v.Profile, "(default)")),
+		escapeCLITableCell(firstNonEmptyCLI(v.InstanceID, "-")),
+	)
+	_, _ = fmt.Fprintf(w, "- **Workspace**: `%s` | **Project**: `%s` | **Actor**: `%s`\n",
+		escapeCLITableCell(v.Workspace),
+		escapeCLITableCell(firstNonEmptyCLI(v.Project, "-")),
+		escapeCLITableCell(firstNonEmptyCLI(v.Actor, "-")),
+	)
+	_, _ = fmt.Fprintf(w, "- **Config File**: `%s`\n", escapeCLITableCell(v.ConfigFile))
+	if v.DBPath != "" {
+		_, _ = fmt.Fprintf(w, "- **Local SQLite DB**: `%s`\n", escapeCLITableCell(v.DBPath))
+	}
+	if v.ServerURL != "" {
+		_, _ = fmt.Fprintf(w, "- **Server URL**: `%s`\n", escapeCLITableCell(v.ServerURL))
+	}
+	return nil
+}
+
+func renderMarkdownDoctorReport(w io.Writer, v DoctorReportView) error {
+	_, _ = fmt.Fprintf(w, "## Flowsk Doctor (`%s`)\n\n", escapeCLITableCell(v.Version))
+	_, _ = fmt.Fprintf(w, "- **Mode**: `%s` | **Instance ID**: `%s` | **Summary**: `%d ok`, `%d warn`, `%d fail`\n\n",
+		escapeCLITableCell(v.Mode),
+		escapeCLITableCell(firstNonEmptyCLI(v.InstanceID, "-")),
+		v.OKCount, v.WarnCount, v.FailCount,
+	)
+	_, _ = fmt.Fprintln(w, "| Status | Check | Summary |")
+	_, _ = fmt.Fprintln(w, "| :--- | :--- | :--- |")
+	for _, c := range v.Checks {
+		_, _ = fmt.Fprintf(w, "| `%s` | `%s` | %s |\n",
+			escapeCLITableCell(c.Status), escapeCLITableCell(c.Name), escapeCLITableCell(c.Summary))
+	}
+	return nil
+}
+
+func renderMarkdownSyncStatus(w io.Writer, v SyncStatusView) error {
+	_, _ = fmt.Fprintf(w, "## Sync Status: `%s`\n\n", escapeCLITableCell(v.Status))
+	_, _ = fmt.Fprintf(w, "- **Workspace**: `%s`\n", escapeCLITableCell(firstNonEmptyCLI(v.WorkspaceSlug, "(all)")))
+	_, _ = fmt.Fprintf(w, "- **Source**: `%s` (`%s`) — instance `%s`, sha256 `%s`\n",
+		escapeCLITableCell(v.SourceEndpoint), escapeCLITableCell(firstNonEmptyCLI(v.SourceKind, "local")),
+		escapeCLITableCell(v.SourceInstanceID), escapeCLITableCell(v.SourceFingerprintSHA256))
+	_, _ = fmt.Fprintf(w, "- **Target**: `%s` (`%s`) — instance `%s`, sha256 `%s`\n\n",
+		escapeCLITableCell(v.TargetEndpoint), escapeCLITableCell(firstNonEmptyCLI(v.TargetKind, "local")),
+		escapeCLITableCell(v.TargetInstanceID), escapeCLITableCell(v.TargetFingerprintSHA256))
+	_, _ = fmt.Fprintln(w, "| Collection | Source | Target |")
+	_, _ = fmt.Fprintln(w, "| :--- | ---: | ---: |")
+	for _, row := range syncCountRows(v.SourceCounts, v.TargetCounts) {
+		_, _ = fmt.Fprintf(w, "| `%s` | %d | %d |\n", row.name, row.src, row.dst)
+	}
+	_, _ = fmt.Fprintf(w, "| **total** | **%d** | **%d** |\n", v.SourceCounts.Total(), v.TargetCounts.Total())
+	return nil
+}
+
+func renderMarkdownSyncDiff(w io.Writer, v SyncDiffView) error {
+	_, _ = fmt.Fprintf(w, "## Sync Diff Preview (`+%d / ~%d / -%d`)\n\n", v.Diff.Created, v.Diff.Updated, v.Diff.Deleted)
+	_, _ = fmt.Fprintf(w, "- **Workspace**: `%s` | **Identical**: `%t`\n", escapeCLITableCell(firstNonEmptyCLI(v.WorkspaceSlug, "(all)")), v.Identical)
+	_, _ = fmt.Fprintf(w, "- **Source**: `%s` (instance `%s`, sha256 `%s`)\n",
+		escapeCLITableCell(v.SourceEndpoint), escapeCLITableCell(v.SourceInstanceID), escapeCLITableCell(v.SourceFingerprintSHA256))
+	_, _ = fmt.Fprintf(w, "- **Target**: `%s` (instance `%s`, before `%s`, projected `%s`)\n\n",
+		escapeCLITableCell(v.TargetEndpoint), escapeCLITableCell(v.TargetInstanceID),
+		escapeCLITableCell(v.TargetFingerprintBeforeSHA256), escapeCLITableCell(v.TargetFingerprintAfterSHA256))
+	return renderMarkdownSyncDiffTable(w, v.Diff)
+}
+
+func renderMarkdownSyncImport(w io.Writer, v SyncImportView) error {
+	mode := "COMMITTED"
+	if v.DryRun || !v.Applied {
+		mode = "DRY-RUN"
+	}
+	_, _ = fmt.Fprintf(w, "## Sync Import (`%s` · `+%d / ~%d / -%d`)\n\n", mode, v.Diff.Created, v.Diff.Updated, v.Diff.Deleted)
+	_, _ = fmt.Fprintf(w, "- **Workspace**: `%s` | **Applied**: `%t` | **Dry Run**: `%t`\n",
+		escapeCLITableCell(firstNonEmptyCLI(v.WorkspaceSlug, "(all)")), v.Applied, v.DryRun)
+	_, _ = fmt.Fprintf(w, "- **Source**: `%s` (instance `%s`)\n", escapeCLITableCell(v.SourceEndpoint), escapeCLITableCell(v.SourceInstanceID))
+	_, _ = fmt.Fprintf(w, "- **Target**: `%s` (instance `%s`)\n", escapeCLITableCell(v.TargetEndpoint), escapeCLITableCell(v.TargetInstanceID))
+	if strings.TrimSpace(v.PreSyncSnapshotID) != "" {
+		_, _ = fmt.Fprintf(w, "- **Pre-Sync Snapshot**: `%s`\n", escapeCLITableCell(v.PreSyncSnapshotID))
+	}
+	_, _ = fmt.Fprintf(w, "- **Target Digest**: `%s` -> `%s`\n\n",
+		escapeCLITableCell(v.TargetFingerprintBeforeSHA256), escapeCLITableCell(v.TargetFingerprintAfterSHA256))
+	return renderMarkdownSyncDiffTable(w, v.Diff)
+}
+
+func renderMarkdownSyncDiffTable(w io.Writer, d SyncDiffSummaryView) error {
+	if !d.HasChanges() {
+		_, err := fmt.Fprintln(w, "_No differences detected._")
+		return err
+	}
+	_, _ = fmt.Fprintln(w, "| Collection | +Created | ~Updated | -Deleted |")
+	_, _ = fmt.Fprintln(w, "| :--- | ---: | ---: | ---: |")
+	for _, r := range syncDiffRows(d) {
+		_, _ = fmt.Fprintf(w, "| `%s` | %d | %d | %d |\n", r.name, r.counts.Created, r.counts.Updated, r.counts.Deleted)
+	}
+	_, _ = fmt.Fprintf(w, "| **total** | **%d** | **%d** | **%d** |\n", d.Created, d.Updated, d.Deleted)
+	if len(d.SampleKeys) > 0 {
+		_, _ = fmt.Fprintln(w, "\n### Sample Keys")
+		for _, k := range d.SampleKeys {
+			_, _ = fmt.Fprintf(w, "- `%s`\n", escapeCLITableCell(k))
+		}
+	}
+	return nil
 }
 
 func singleLine(s string) string {

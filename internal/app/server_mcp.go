@@ -34,9 +34,11 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/objective/v1/flowsk_objective_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/project/v1/flowsk_project_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/formatter"
+	"github.com/mindmain/flowsk/internal/adapter/updatecheck"
 	"github.com/mindmain/flowsk/internal/adapter/volume"
 	"github.com/mindmain/flowsk/internal/adapter/webui"
 	"github.com/mindmain/flowsk/internal/cli"
@@ -49,9 +51,11 @@ import (
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/objectivehandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/projecthandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/questionhandler"
+	"github.com/mindmain/flowsk/internal/transport/connectrpc/synchandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/taskhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/workspacehandler"
 	"github.com/mindmain/flowsk/internal/transport/mcp"
+	"github.com/mindmain/flowsk/internal/version"
 )
 
 const (
@@ -117,6 +121,10 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 		return err
 	}
 
+	if cfg.EnableUI && cfg.EnableProfileSwitcher && isLoopbackListenAddr(firstNonEmpty(cfg.ListenAddr, cli.DefaultUIListenAddr)) {
+		return s.runUIProfileServer(ctx, cfg, opts, sessionSecret)
+	}
+
 	if cfg.EnableUI && opts.IsRemoteMode() {
 		return s.runRemoteUIProxy(ctx, cfg, opts, expectedToken, sessionSecret)
 	}
@@ -153,6 +161,54 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 	}
 	defer func() { _ = eng.adapter.Close() }()
 
+	handlers, interceptorOpts, broker, err := newLocalEngineConnectHandlers(eng, expectedToken, sessionSecret)
+	if err != nil {
+		return err
+	}
+
+	srv, err := connectrpc.NewServer(
+		connectrpc.Config{
+			ListenAddr: cfg.ListenAddr,
+			EnableH2C:  true,
+			OnListen:   cfg.OnListen,
+		},
+		handlers,
+		interceptorOpts...,
+	)
+	if err != nil {
+		return err
+	}
+
+	stopRelay, relayWG := startEngineAuditRelay(ctx, eng, broker)
+	defer func() {
+		stopRelay()
+		relayWG.Wait()
+	}()
+
+	mountSSEOnMux(srv.Mux(), eng, broker, expectedToken, sessionSecret)
+
+	if cfg.EnableUI {
+		bootCfg := buildEngineUIBootstrap(ctx, eng, cfg, opts)
+		uiCtx, stopUI := context.WithCancel(ctx)
+		checker := updatecheck.NewChecker(updatecheck.ConfigFromEnv())
+		checker.Start(uiCtx)
+		defer func() {
+			stopUI()
+			checker.Wait()
+		}()
+		if err := mountWebUIRoutes(srv.Mux(), bootCfg, checker, expectedToken, sessionSecret); err != nil {
+			return err
+		}
+	}
+
+	return srv.Serve(ctx)
+}
+
+func newLocalEngineConnectHandlers(
+	eng *localEngine,
+	expectedToken string,
+	sessionSecret []byte,
+) (connectrpc.HandlerSet, []connect.HandlerOption, *connectrpc.EventBroker, error) {
 	resolver := connectrpc.IdentityResolverFunc(func(rCtx context.Context, spec connect.Spec, headers http.Header) (authctx.Identity, error) {
 		cookies := (&http.Request{Header: headers}).Cookies()
 		if !verifyRequestToken(headers, cookies, expectedToken, sessionSecret) {
@@ -162,6 +218,16 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 		rawWS := strings.TrimSpace(headers.Get(connectrpc.HeaderWorkspaceID))
 		rawHandle := strings.TrimSpace(headers.Get(connectrpc.HeaderActorHandle))
 		rawKind := strings.TrimSpace(headers.Get(connectrpc.HeaderActorKind))
+
+		if strings.HasPrefix(spec.Procedure, "/"+flowsk_sync_pbconnect.SyncServiceName+"/") {
+			if rawWS == "" {
+				return authctx.Identity{}, nil
+			}
+			if _, ident, rErr := eng.resolveReadOnlyStreamIdentity(rCtx, rawWS, rawHandle, rawKind); rErr == nil {
+				return ident, nil
+			}
+			return authctx.Identity{}, nil
+		}
 
 		if rawWS == "" && rawHandle == "" {
 			switch spec.Procedure {
@@ -189,32 +255,30 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 		Question:  questionhandler.New(eng.adapter, eng),
 		Language:  languagehandler.New(eng.adapter, eng),
 		Audit:     audithandler.New(eng.adapter, eng),
+		Sync:      synchandler.New(eng.adapter.TxManager(), newSyncServiceFromEngine(eng)),
 	}
 
 	validator, err := connectrpc.NewProtoValidator()
 	if err != nil {
-		return err
+		return connectrpc.HandlerSet{}, nil, nil, err
 	}
 
 	broker := connectrpc.NewEventBroker(connectrpc.DefaultSubscriberBuffer)
-
-	srv, err := connectrpc.NewServer(
-		connectrpc.Config{
-			ListenAddr: cfg.ListenAddr,
-			EnableH2C:  true,
-			OnListen:   cfg.OnListen,
-		},
-		handlers,
+	interceptorOpts := []connect.HandlerOption{
 		connect.WithInterceptors(
 			connectrpc.NewAuthContextInterceptor(resolver),
 			connectrpc.NewValidationInterceptor(validator),
 			connectrpc.NewEventBroadcastInterceptor(broker),
 		),
-	)
-	if err != nil {
-		return err
 	}
+	return handlers, interceptorOpts, broker, nil
+}
 
+func startEngineAuditRelay(
+	ctx context.Context,
+	eng *localEngine,
+	broker *connectrpc.EventBroker,
+) (context.CancelFunc, *sync.WaitGroup) {
 	relayCtx, stopRelay := context.WithCancel(ctx)
 	var relayWG sync.WaitGroup
 	relayWG.Add(1)
@@ -237,11 +301,16 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 			connectrpc.DefaultAuditPollInterval,
 		)
 	}()
-	defer func() {
-		stopRelay()
-		relayWG.Wait()
-	}()
+	return stopRelay, &relayWG
+}
 
+func mountSSEOnMux(
+	mux *http.ServeMux,
+	eng *localEngine,
+	broker *connectrpc.EventBroker,
+	expectedToken string,
+	sessionSecret []byte,
+) {
 	streamAuth := func(rCtx context.Context, r *http.Request) (authctx.Identity, uuid.UUID, error) {
 		if !verifyRequestToken(r.Header, r.Cookies(), expectedToken, sessionSecret) {
 			return authctx.Identity{}, uuid.Nil, errs.New(errs.ErrUnauthenticated, "app.StreamAuth", "invalid or missing bearer token")
@@ -267,29 +336,34 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 		}
 		return ident, ws.ID, nil
 	}
-	srv.Mux().Handle(connectrpc.EventsPath, connectrpc.NewSSEHandler(broker, streamAuth, connectrpc.DefaultStreamHeartbeat))
+	mux.Handle(connectrpc.EventsPath, connectrpc.NewSSEHandler(broker, streamAuth, connectrpc.DefaultStreamHeartbeat))
+}
 
-	if cfg.EnableUI {
-		wsRef := firstNonEmpty(cfg.UIWorkspace, opts.Workspace, "default")
-		actorRef := sanitizeActorHandle(firstNonEmpty(cfg.UIActor, opts.Actor, "web-operator"))
-		_, ws, ident := eng.ensureWorkspaceAndActor(ctx, wsRef, actorRef, "human")
-		bootCfg := webui.RuntimeBootstrap{
-			WorkspaceSlug: firstNonEmpty(ws.Slug, wsRef),
-			ProjectSlug:   firstNonEmpty(cfg.UIProject, opts.Project),
-			ActorHandle:   sanitizeActorHandle(firstNonEmpty(ident.Handle, actorRef)),
-		}
-		if ws.ID != ([16]byte{}) {
-			bootCfg.WorkspaceID = ws.ID.String()
-		}
-		if ident.ActorID != ([16]byte{}) {
-			bootCfg.ActorID = ident.ActorID.String()
-		}
-		if err := mountWebUIRoutes(srv.Mux(), bootCfg, expectedToken, sessionSecret); err != nil {
-			return err
-		}
+func buildEngineUIBootstrap(
+	ctx context.Context,
+	eng *localEngine,
+	cfg cli.ServeConfig,
+	opts cli.GlobalOptions,
+) webui.RuntimeBootstrap {
+	wsRef := firstNonEmpty(cfg.UIWorkspace, opts.Workspace, "default")
+	actorRef := sanitizeActorHandle(firstNonEmpty(cfg.UIActor, opts.Actor, "web-operator"))
+	_, ws, ident := eng.ensureWorkspaceAndActor(ctx, wsRef, actorRef, "human")
+	bootCfg := webui.RuntimeBootstrap{
+		ServerVersion: version.NormalizedTag(),
+		WorkspaceSlug: firstNonEmpty(ws.Slug, wsRef),
+		ProjectSlug:   firstNonEmpty(cfg.UIProject, opts.Project),
+		ActorHandle:   sanitizeActorHandle(firstNonEmpty(ident.Handle, actorRef)),
 	}
-
-	return srv.Serve(ctx)
+	if instID := eng.InstanceID(); instID != uuid.Nil {
+		bootCfg.InstanceID = instID.String()
+	}
+	if ws.ID != ([16]byte{}) {
+		bootCfg.WorkspaceID = ws.ID.String()
+	}
+	if ident.ActorID != ([16]byte{}) {
+		bootCfg.ActorID = ident.ActorID.String()
+	}
+	return bootCfg
 }
 
 type uiConfigUnauthenticatedResponse struct {
@@ -299,6 +373,8 @@ type uiConfigUnauthenticatedResponse struct {
 }
 
 type uiConfigAuthenticatedResponse struct {
+	InstanceID    string `json:"instanceId,omitempty"`
+	ServerVersion string `json:"serverVersion,omitempty"`
 	WorkspaceID   string `json:"workspaceId,omitempty"`
 	WorkspaceSlug string `json:"workspaceSlug"`
 	ProjectSlug   string `json:"projectSlug,omitempty"`
@@ -313,15 +389,125 @@ type uiAuthResponse struct {
 	Error         string `json:"error,omitempty"`
 }
 
-func mountWebUIRoutes(mux *http.ServeMux, bootCfg webui.RuntimeBootstrap, expectedToken string, sessionSecret []byte) error {
+type uiUpdateUnauthenticatedResponse struct {
+	CurrentVersion  string `json:"currentVersion"`
+	UpdateAvailable bool   `json:"updateAvailable"`
+}
+
+func mountWebUIRoutes(mux *http.ServeMux, bootCfg webui.RuntimeBootstrap, checker *updatecheck.Checker, expectedToken string, sessionSecret []byte) error {
+	deploymentKind := "local"
+	if updatecheck.DetectDeploymentMode() == "docker" {
+		deploymentKind = "docker"
+	}
+	if err := mountBaseWebUIRoutes(mux, bootCfg, deploymentKind, expectedToken, sessionSecret); err != nil {
+		return err
+	}
+	mux.HandleFunc("/api/ui-update", newUIUpdateHandler(checker, expectedToken, sessionSecret))
+	return nil
+}
+
+func mountBaseWebUIRoutes(mux *http.ServeMux, bootCfg webui.RuntimeBootstrap, deploymentKind string, expectedToken string, sessionSecret []byte) error {
 	spaHandler, err := webui.NewSPAHandler()
 	if err != nil {
 		return fmt.Errorf("mount embedded webui: %w", err)
 	}
 	mux.HandleFunc("/api/ui-auth", newUIAuthHandler(expectedToken, sessionSecret))
 	mux.HandleFunc("/api/ui-config", newUIConfigHandler(bootCfg, expectedToken, sessionSecret))
+	mux.HandleFunc("/api/ui-profiles", newReadOnlyUIProfilesHandler(bootCfg, deploymentKind, expectedToken, sessionSecret))
+	mux.HandleFunc("/api/ui-profiles/select", newForbiddenProfileSelectHandler())
 	mux.Handle("/", spaHandler)
 	return nil
+}
+
+func newReadOnlyUIProfilesHandler(bootCfg webui.RuntimeBootstrap, deploymentKind string, expectedToken string, sessionSecret []byte) http.HandlerFunc {
+	if strings.TrimSpace(deploymentKind) == "" {
+		deploymentKind = "local"
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		applyUIUpdateSecurityHeaders(w)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+
+		authed := expectedToken == "" || verifyRequestToken(r.Header, r.Cookies(), expectedToken, sessionSecret)
+		summary := uiProfileSummary{
+			Name:      "current",
+			Kind:      deploymentKind,
+			Workspace: firstNonEmpty(bootCfg.WorkspaceSlug, "default"),
+			Active:    true,
+			HasAuth:   expectedToken != "",
+		}
+		if authed {
+			summary.InstanceID = bootCfg.InstanceID
+		}
+
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(uiProfilesResponse{
+				SwitchingEnabled: false,
+				ActiveProfile:    "current",
+				Profiles:         []uiProfileSummary{summary},
+			})
+		}
+	}
+}
+
+func newForbiddenProfileSelectHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		applyUIUpdateSecurityHeaders(w)
+		writeJSONErrorResponse(w, http.StatusForbidden, "profile switching is disabled outside loopback flowsk ui")
+	}
+}
+
+func applyUIUpdateSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "same-origin")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+}
+
+func newUIUpdateHandler(checker *updatecheck.Checker, expectedToken string, sessionSecret []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		applyUIUpdateSecurityHeaders(w)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+
+		if expectedToken != "" && !verifyRequestToken(r.Header, r.Cookies(), expectedToken, sessionSecret) {
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_ = json.NewEncoder(w).Encode(uiUpdateUnauthenticatedResponse{
+					CurrentVersion:  "",
+					UpdateAvailable: false,
+				})
+			}
+			return
+		}
+
+		var status updatecheck.UpdateStatus
+		if checker == nil {
+			status = updatecheck.UpdateStatus{
+				CurrentVersion:  version.NormalizedTag(),
+				UpdateAvailable: false,
+				DeploymentMode:  updatecheck.DetectDeploymentMode(),
+			}
+		} else {
+			status = checker.Status()
+		}
+
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(status)
+		}
+	}
 }
 
 func newUIConfigHandler(bootCfg webui.RuntimeBootstrap, expectedToken string, sessionSecret []byte) http.HandlerFunc {
@@ -346,6 +532,8 @@ func newUIConfigHandler(bootCfg webui.RuntimeBootstrap, expectedToken string, se
 
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(uiConfigAuthenticatedResponse{
+			InstanceID:    bootCfg.InstanceID,
+			ServerVersion: bootCfg.ServerVersion,
 			WorkspaceID:   bootCfg.WorkspaceID,
 			WorkspaceSlug: bootCfg.WorkspaceSlug,
 			ProjectSlug:   bootCfg.ProjectSlug,
@@ -516,6 +704,7 @@ func (s *appServerRunner) runRemoteUIProxy(ctx context.Context, cfg cli.ServeCon
 		flowsk_question_pbconnect.QuestionServiceName,
 		flowsk_language_pbconnect.LanguageServiceName,
 		flowsk_audit_pbconnect.AuditServiceName,
+		flowsk_sync_pbconnect.SyncServiceName,
 	} {
 		mux.Handle("/"+svcName+"/", authedProxy)
 	}
@@ -532,11 +721,13 @@ func (s *appServerRunner) runRemoteUIProxy(ctx context.Context, cfg cli.ServeCon
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	if err := mountWebUIRoutes(mux, webui.RuntimeBootstrap{
+	mux.Handle("/api/ui-update", authedProxy)
+	if err := mountBaseWebUIRoutes(mux, webui.RuntimeBootstrap{
+		ServerVersion: version.NormalizedTag(),
 		WorkspaceSlug: firstNonEmpty(cfg.UIWorkspace, opts.Workspace, "default"),
 		ProjectSlug:   firstNonEmpty(cfg.UIProject, opts.Project),
 		ActorHandle:   sanitizeActorHandle(firstNonEmpty(cfg.UIActor, opts.Actor, "web-operator")),
-	}, bearerToken, sessionSecret); err != nil {
+	}, "remote", bearerToken, sessionSecret); err != nil {
 		return err
 	}
 
@@ -560,6 +751,135 @@ func (s *appServerRunner) runRemoteUIProxy(ctx context.Context, cfg cli.ServeCon
 		ReadTimeout:       connectrpc.DefaultReadTimeout,
 		WriteTimeout:      connectrpc.DefaultWriteTimeout,
 		IdleTimeout:       connectrpc.DefaultIdleTimeout,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		if serveErr := httpSrv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		return errors.Join(httpSrv.Shutdown(shutdownCtx), <-errCh)
+	case serveErr := <-errCh:
+		return serveErr
+	}
+}
+
+func isLoopbackListenAddr(listenAddr string) bool {
+	trimmed := strings.TrimSpace(listenAddr)
+	if trimmed == "" {
+		return false
+	}
+	var host string
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	} else {
+		host = strings.Trim(trimmed, "[]")
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func (s *appServerRunner) runUIProfileServer(
+	ctx context.Context,
+	cfg cli.ServeConfig,
+	opts cli.GlobalOptions,
+	sessionSecret []byte,
+) error {
+	configPath := strings.TrimSpace(opts.ConfigFile)
+	if configPath == "" {
+		defaultCfg, _ := cli.DefaultConfigFile()
+		configPath = defaultCfg
+	}
+
+	uiCtx, stopUI := context.WithCancel(ctx)
+	checker := updatecheck.NewChecker(updatecheck.ConfigFromEnv())
+	checker.Start(uiCtx)
+	defer func() {
+		stopUI()
+		checker.Wait()
+	}()
+
+	router, err := newUIProfileRouter(uiProfileRouterConfig{
+		RootCtx:          ctx,
+		ServeCfg:         cfg,
+		GlobalOpts:       opts,
+		ConfigPath:       configPath,
+		SessionSecret:    sessionSecret,
+		Checker:          checker,
+		SwitchingEnabled: true,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = router.Close()
+	}()
+
+	effectiveToken := strings.TrimSpace(router.inboundToken)
+
+	spaHandler, err := webui.NewSPAHandler()
+	if err != nil {
+		return fmt.Errorf("mount embedded webui: %w", err)
+	}
+
+	mux := http.NewServeMux()
+	for _, svcName := range allConnectServicePrefixes {
+		mux.Handle("/"+svcName+"/", http.HandlerFunc(router.ServeConnectOrSSE))
+	}
+	mux.HandleFunc(connectrpc.EventsPath, router.ServeConnectOrSSE)
+	mux.HandleFunc(connectrpc.HealthzPath, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/api/ui-auth", newUIAuthHandler(effectiveToken, sessionSecret))
+	mux.HandleFunc("/api/ui-config", router.HandleUIConfig)
+	mux.HandleFunc("/api/ui-update", router.HandleUIUpdate)
+	mux.HandleFunc("/api/ui-profiles", router.HandleProfilesList)
+	mux.HandleFunc("/api/ui-profiles/select", router.HandleProfileSelect)
+	mux.Handle("/", spaHandler)
+
+	listenAddr := strings.TrimSpace(cfg.ListenAddr)
+	if listenAddr == "" {
+		listenAddr = cli.DefaultUIListenAddr
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen %q: %w", listenAddr, err)
+	}
+	if cfg.OnListen != nil {
+		cfg.OnListen(ln.Addr().String())
+	}
+
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+
+	httpSrv := &http.Server{
+		Addr:              ln.Addr().String(),
+		Handler:           guardLoopbackSameOriginProxy(mux),
+		ReadHeaderTimeout: connectrpc.DefaultReadHeaderTimeout,
+		ReadTimeout:       connectrpc.DefaultReadTimeout,
+		WriteTimeout:      connectrpc.DefaultWriteTimeout,
+		IdleTimeout:       connectrpc.DefaultIdleTimeout,
+		Protocols:         protocols,
 	}
 	errCh := make(chan error, 1)
 	go func() {

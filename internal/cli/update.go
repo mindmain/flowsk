@@ -1,87 +1,332 @@
-// File update.go implements `flowsk update` for checking whether a newer public
-// release of Flowsk is published on GitHub (`github.com/mindmain/flowsk`).
+// File update.go implements `flowsk update` for SHA-256-verified CLI binary
+// self-updating with two-phase `--only-skill` re-execution, standalone offline
+// `--only-skill` catalog refreshes, read-only `--check` release inspection, and
+// managed Docker stack upgrades via `--docker [profile]`.
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mindmain/flowsk/internal/adapter/registry"
+	"github.com/mindmain/flowsk/internal/adapter/selfupdate"
+	"github.com/mindmain/flowsk/internal/config"
+	"github.com/mindmain/flowsk/internal/skill"
 	"github.com/mindmain/flowsk/internal/version"
 	"github.com/spf13/cobra"
 )
 
-type githubReleasePayload struct {
-	TagName     string `json:"tag_name"`
-	HTMLURL     string `json:"html_url"`
-	PublishedAt string `json:"published_at"`
-	Prerelease  bool   `json:"prerelease"`
+const updateReexecEnvVar = "FLOWSK_UPDATE_REEXEC"
+
+// SkillUpdateItemView summarizes refreshing Flowsk's embedded skill catalog
+// (`flowsk-plan`, `flowsk-dev`, `flowsk-review`) on one installed AI provider.
+type SkillUpdateItemView struct {
+	// ProviderID is the canonical AI provider slug.
+	ProviderID string `json:"provider_id"`
+
+	// ProviderName is the human-readable AI provider label.
+	ProviderName string `json:"provider_name"`
+
+	// SkillPath is the target provider's `SKILL.md` catalog path pattern.
+	SkillPath string `json:"skill_path"`
+
+	// Action is "updated", "installed", or "unchanged".
+	Action string `json:"action"`
+
+	// SHA256 is the verified catalog SHA-256 digest persisted on disk.
+	SHA256 string `json:"sha256"`
+
+	// PreviousSHA256 holds the prior digest when Action is "updated".
+	PreviousSHA256 string `json:"previous_sha256,omitempty"`
 }
 
-type githubTagPayload struct {
-	Name string `json:"name"`
+// SkillUpdateView summarizes an offline embedded skill catalog refresh performed
+// by `flowsk update --only-skill` (standalone or as phase 2 of self-update).
+type SkillUpdateView struct {
+	// BinaryVersion is the semantic version tag of the binary that wrote the skills.
+	BinaryVersion string `json:"binary_version"`
+
+	// EmbeddedSHA256 is the SHA-256 catalog digest embedded in the executing binary.
+	EmbeddedSHA256 string `json:"embedded_sha256"`
+
+	// Status is "updated", "up_to_date", or "none_installed".
+	Status string `json:"status"`
+
+	// UpdatedCount counts installed providers whose skill files were updated or migrated.
+	UpdatedCount int `json:"updated_count"`
+
+	// UnchangedCount counts installed providers already matching EmbeddedSHA256.
+	UnchangedCount int `json:"unchanged_count"`
+
+	// Items lists per-provider refresh outcomes for already-installed providers only.
+	Items []SkillUpdateItemView `json:"items"`
+
+	// Message provides a human-readable summary of the skill refresh outcome.
+	Message string `json:"message"`
+}
+
+// UpdateApplyView summarizes the combined outcome of bare `flowsk update`
+// (binary self-update plus phase-2 `--only-skill` skill catalog refresh).
+type UpdateApplyView struct {
+	// Repo is the GitHub `owner/repo` slug inspected (default "mindmain/flowsk").
+	Repo string `json:"repo"`
+
+	// ExecPath is the resolved executable binary path inspected or replaced.
+	ExecPath string `json:"exec_path,omitempty"`
+
+	// CurrentVersion is the semantic version tag of the running binary prior to updating.
+	CurrentVersion string `json:"current_version"`
+
+	// LatestVersion is the latest or pinned GitHub release tag, if available.
+	LatestVersion string `json:"latest_version,omitempty"`
+
+	// Status is "updated", "up_to_date", "ahead", or "unpublished".
+	Status string `json:"status"`
+
+	// UpdateAvailable reports whether a newer release was available on GitHub.
+	UpdateAvailable bool `json:"update_available"`
+
+	// Updated reports whether the executable binary was replaced on disk.
+	Updated bool `json:"updated"`
+
+	// ArchiveName is the verified GoReleaser archive filename when Updated is true.
+	ArchiveName string `json:"archive_name,omitempty"`
+
+	// SHA256 is the verified lowercase hex SHA-256 digest of the downloaded archive.
+	SHA256 string `json:"sha256,omitempty"`
+
+	// ReleaseURL links to the GitHub Release page when available.
+	ReleaseURL string `json:"release_url,omitempty"`
+
+	// PublishedAt holds the UTC RFC3339 release publication timestamp when available.
+	PublishedAt string `json:"published_at,omitempty"`
+
+	// SkillRefreshedByNewBinary reports whether phase-2 skill refresh ran via re-exec of the new binary.
+	SkillRefreshedByNewBinary bool `json:"skill_refreshed_by_new_binary,omitempty"`
+
+	// SkillRefresh holds the phase-2 (or in-process drift-repair) skill refresh result, if executed.
+	SkillRefresh *SkillUpdateView `json:"skill_refresh,omitempty"`
+
+	// Message provides a human-readable summary of the overall update run.
+	Message string `json:"message"`
+}
+
+// DockerUpdateView summarizes upgrading a registered `kind: docker` profile via
+// `flowsk update --docker [profile]`.
+type DockerUpdateView struct {
+	// Profile is the Flowsk Docker profile slug upgraded.
+	Profile string `json:"profile"`
+
+	// ComposeDir is the client-local managed compose directory updated.
+	ComposeDir string `json:"compose_dir"`
+
+	// Image is the OCI container image repository.
+	Image string `json:"image"`
+
+	// PreviousTag is the OCI image tag before upgrading.
+	PreviousTag string `json:"previous_tag,omitempty"`
+
+	// NewTag is the target OCI image tag after upgrading.
+	NewTag string `json:"new_tag"`
+
+	// DBDriver is the container database backend ("sqlite" or "postgres").
+	DBDriver string `json:"db_driver"`
+
+	// SnapshotID holds the pre-upgrade SQLite snapshot ID, if captured.
+	SnapshotID string `json:"snapshot_id,omitempty"`
+
+	// InstanceID caches the permanent container UUID from `/api/ui-config`, if reachable.
+	InstanceID string `json:"instance_id,omitempty"`
+
+	// ServerURL is the HTTP base URL of the upgraded container.
+	ServerURL string `json:"server_url,omitempty"`
+
+	// AlreadyLatest reports whether PreviousTag already matched NewTag.
+	AlreadyLatest bool `json:"already_latest,omitempty"`
+
+	// DryRun reports whether `--dry-run` simulated the upgrade without mutating state.
+	DryRun bool `json:"dry_run,omitempty"`
+
+	// ConfigFile is the `~/.flowsk/config.yaml` path updated on disk.
+	ConfigFile string `json:"config_file,omitempty"`
+
+	// Status is "updated", "up_to_date", or "dry_run".
+	Status string `json:"status"`
+
+	// Message provides a human-readable summary of the Docker upgrade.
+	Message string `json:"message"`
 }
 
 // newUpdateCommand constructs `flowsk update`.
 func newUpdateCommand(opts *GlobalOptions, deps FormatterDependency) *cobra.Command {
-	var formatter OutputFormatter
+	var (
+		formatter OutputFormatter
+		dockerMgr DockerManager
+	)
 	if deps != nil {
 		formatter = deps.OutputFormatter()
+		if d, ok := deps.(DockerDependency); ok {
+			dockerMgr = d.DockerManager()
+		}
 	}
 
 	var (
-		repo    string
-		apiBase string
-		timeout time.Duration
+		checkMode     bool
+		onlySkillMode bool
+		dockerMode    bool
+		targetVersion string
+		force         bool
+		localImage    bool
+		dryRun        bool
+		homeDir       string
+		repo          string
+		apiBase       string
+		execPath      string
+		timeout       time.Duration
 	)
 
 	cmd := &cobra.Command{
-		Use:   "update",
-		Short: "Check GitHub for newer Flowsk releases and print upgrade instructions",
-		Long: `Queries GitHub Releases (and Tags fallback) for 'mindmain/flowsk' to check
-whether a newer version of Flowsk has been published compared to the running binary.
-
-Upgrade options when a newer release is available:
-  - Download a prebuilt release binary from GitHub Releases
-  - Run 'go install github.com/mindmain/flowsk/cmd/flowsk@<tag>'
-  - Run 'task install' from an updated local source checkout
-
-If the repository is not yet public or has no published releases yet, 'flowsk update'
-reports 'unpublished' cleanly with exit code 0.`,
+		Use:   "update [profile]",
+		Short: "Self-update the Flowsk CLI, refresh installed AI skills, or upgrade a Docker stack",
+		Long: `Updates Flowsk across local binaries, embedded AI skills, or managed Docker stacks:
+  - Bare 'flowsk update': downloads the matching GitHub Release archive, verifies
+    its SHA-256 checksum against checksums.txt before extracting, atomically
+    replaces the local executable, and automatically spawns '<new-binary> update
+    --only-skill' so newly embedded flowsk-{plan,dev,review} skills are installed.
+  - 'flowsk update --only-skill': refreshes embedded AI skills offline strictly
+    on already-installed providers (removing legacy single 'flowsk' skills).
+  - 'flowsk update --check': queries GitHub Releases read-only without mutating
+    the binary, AI skills, or Docker containers.
+  - 'flowsk update --docker [profile]': upgrades a registered Docker profile
+    from GHCR (taking a pre-upgrade SQLite snapshot when applicable) and updates
+    ~/.flowsk/config.yaml.`,
 		Example: `  flowsk update
-  flowsk update --format json`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+  flowsk update --check --format json
+  flowsk update --only-skill
+  flowsk update --docker
+  flowsk update --docker office-pg --version v1.2.0`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("update context canceled: %w", err)
 			}
-			cleanRepo := strings.Trim(strings.TrimSpace(repo), "/")
-			if cleanRepo == "" || !strings.Contains(cleanRepo, "/") {
-				return fmt.Errorf("invalid --repo %q: expected 'owner/name'", repo)
+
+			modeCount := 0
+			for _, active := range []bool{checkMode, onlySkillMode, dockerMode} {
+				if active {
+					modeCount++
+				}
 			}
-			if timeout <= 0 {
-				timeout = 5 * time.Second
+			if modeCount > 1 {
+				return errors.New("--check, --only-skill, and --docker are mutually exclusive")
 			}
 
-			view, err := checkGitHubUpdate(ctx, strings.TrimRight(strings.TrimSpace(apiBase), "/"), cleanRepo, timeout)
+			if len(args) > 0 && !dockerMode {
+				return fmt.Errorf("unexpected argument %q (positional [profile] is only supported with --docker)", args[0])
+			}
+			if !dockerMode && (localImage || dryRun) {
+				return errors.New("--local-image and --dry-run are only supported with --docker")
+			}
+
+			cleanTargetVersion := strings.TrimSpace(targetVersion)
+			if checkMode && (force || cleanTargetVersion != "") {
+				return errors.New("--check cannot be combined with --force or --version")
+			}
+			if onlySkillMode && (force || cleanTargetVersion != "") {
+				return errors.New("--only-skill operates strictly offline and cannot be combined with --force or --version")
+			}
+
+			if onlySkillMode {
+				view, err := runOnlySkillUpdate(homeDir)
+				if err != nil {
+					return err
+				}
+				return renderUpdateView(cmd.OutOrStdout(), formatter, opts, view)
+			}
+
+			if dockerMode {
+				if cleanTargetVersion != "" {
+					if err := validateCLIDockerTag(cleanTargetVersion); err != nil {
+						return err
+					}
+				}
+				var explicitPositional string
+				if len(args) > 0 {
+					explicitPositional = strings.TrimSpace(args[0])
+				}
+				view, err := runDockerProfileUpdate(ctx, cmd, opts, dockerMgr, explicitPositional, cleanTargetVersion, localImage, dryRun)
+				if err != nil {
+					return err
+				}
+				return renderUpdateView(cmd.OutOrStdout(), formatter, opts, view)
+			}
+
+			cleanRepo, err := validateUpdateGitHubRepo(repo)
 			if err != nil {
 				return err
 			}
-			return renderPayload(cmd.OutOrStdout(), formatter, opts, view)
+
+			cleanAPIBase := strings.TrimRight(strings.TrimSpace(apiBase), "/")
+			reqTimeout := timeout
+			if !cmd.Flags().Changed("timeout") {
+				if checkMode {
+					reqTimeout = 5 * time.Second
+				} else {
+					reqTimeout = 60 * time.Second
+				}
+			} else if reqTimeout <= 0 {
+				reqTimeout = 5 * time.Second
+			}
+
+			if checkMode {
+				view, checkErr := checkGitHubUpdate(ctx, cleanAPIBase, cleanRepo, reqTimeout)
+				if checkErr != nil {
+					return checkErr
+				}
+				return renderPayload(cmd.OutOrStdout(), formatter, opts, view)
+			}
+
+			if cleanTargetVersion != "" {
+				if err := validateUpdateReleaseTag(cleanTargetVersion); err != nil {
+					return err
+				}
+			}
+
+			view, err := runSelfUpdateAndSkills(ctx, cleanAPIBase, cleanRepo, cleanTargetVersion, strings.TrimSpace(execPath), homeDir, force, reqTimeout)
+			if err != nil {
+				return err
+			}
+			return renderUpdateView(cmd.OutOrStdout(), formatter, opts, view)
 		},
 	}
 
 	flags := cmd.Flags()
+	flags.BoolVar(&checkMode, "check", false, "Check GitHub for newer releases without modifying binaries, skills, or containers")
+	flags.BoolVar(&onlySkillMode, "only-skill", false, "Refresh embedded AI skills strictly on already-installed providers (offline)")
+	flags.BoolVar(&dockerMode, "docker", false, "Upgrade a registered Docker profile stack from GHCR and update config.yaml")
+	flags.StringVar(&targetVersion, "version", "", "Pin a specific release tag (e.g., v1.2.0) for self-update or --docker")
+	flags.BoolVar(&force, "force", false, "Force binary reinstall even when the running version matches or is ahead")
+	flags.BoolVar(&localImage, "local-image", false, "Skip GHCR lookup and 'docker compose pull' during --docker upgrade")
+	flags.BoolVar(&dryRun, "dry-run", false, "Simulate --docker upgrade without mutating files or containers")
 	flags.StringVar(&repo, "repo", version.DefaultGitHubRepo, "GitHub 'owner/repo' to inspect for releases")
-	flags.DurationVar(&timeout, "timeout", 5*time.Second, "HTTP request timeout when querying GitHub")
+	flags.DurationVar(&timeout, "timeout", 30*time.Second, "HTTP request timeout for GitHub API checks and release downloads")
 	flags.StringVar(&apiBase, "api-base", "https://api.github.com", "GitHub REST API base URL")
+	flags.StringVar(&homeDir, "home", "", "Override user home directory for AI provider skill paths")
+	flags.StringVar(&execPath, "exec-path", "", "Override executable path replaced during self-update")
 	_ = flags.MarkHidden("api-base")
+	_ = flags.MarkHidden("home")
+	_ = flags.MarkHidden("exec-path")
 	return cmd
 }
 
@@ -89,34 +334,16 @@ func checkGitHubUpdate(ctx context.Context, apiBase, repo string, timeout time.D
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	client := &http.Client{Timeout: timeout}
+	client := registry.NewClient(registry.Config{
+		GitHubAPIBase: apiBase,
+		UserAgent:     "flowsk-cli/" + version.NormalizedTag(),
+		Timeout:       timeout,
+	})
 	current := version.NormalizedTag()
 
-	releaseURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
-	relBody, statusCode, err := fetchGitHubJSON(reqCtx, client, releaseURL)
+	rel, err := client.FetchLatestGitHubRelease(reqCtx, repo)
 	if err != nil {
-		return UpdateCheckView{}, fmt.Errorf("query GitHub releases (%s): %w", repo, err)
-	}
-
-	var latestTag, htmlURL, publishedAt string
-	switch statusCode {
-	case http.StatusOK:
-		var rel githubReleasePayload
-		if uErr := json.Unmarshal(relBody, &rel); uErr != nil {
-			return UpdateCheckView{}, fmt.Errorf("decode GitHub release response: %w", uErr)
-		}
-		latestTag = strings.TrimSpace(rel.TagName)
-		htmlURL = strings.TrimSpace(rel.HTMLURL)
-		publishedAt = strings.TrimSpace(rel.PublishedAt)
-
-	case http.StatusNotFound:
-		// Either no GitHub Release object exists yet (tags-only) or repository is not public yet.
-		tagsURL := fmt.Sprintf("%s/repos/%s/tags?per_page=1", apiBase, repo)
-		tagBody, tagStatus, tErr := fetchGitHubJSON(reqCtx, client, tagsURL)
-		if tErr != nil {
-			return UpdateCheckView{}, fmt.Errorf("query GitHub tags (%s): %w", repo, tErr)
-		}
-		if tagStatus == http.StatusNotFound {
+		if errors.Is(err, registry.ErrUnpublished) {
 			return UpdateCheckView{
 				Repo:           repo,
 				CurrentVersion: current,
@@ -124,32 +351,12 @@ func checkGitHubUpdate(ctx context.Context, apiBase, repo string, timeout time.D
 				Message:        fmt.Sprintf("No public GitHub release found for github.com/%s yet (running %s).", repo, current),
 			}, nil
 		}
-		if tagStatus != http.StatusOK {
-			return UpdateCheckView{}, fmt.Errorf("unexpected GitHub tags HTTP status %d", tagStatus)
-		}
-		var tags []githubTagPayload
-		if uErr := json.Unmarshal(tagBody, &tags); uErr != nil {
-			return UpdateCheckView{}, fmt.Errorf("decode GitHub tags response: %w", uErr)
-		}
-		if len(tags) == 0 || strings.TrimSpace(tags[0].Name) == "" {
-			return UpdateCheckView{
-				Repo:           repo,
-				CurrentVersion: current,
-				Status:         "unpublished",
-				Message:        fmt.Sprintf("Repository github.com/%s has no published release tags yet (running %s).", repo, current),
-			}, nil
-		}
-		latestTag = strings.TrimSpace(tags[0].Name)
-		htmlURL = fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, latestTag)
-
-	default:
-		return UpdateCheckView{}, fmt.Errorf("unexpected GitHub API HTTP status %d", statusCode)
+		return UpdateCheckView{}, err
 	}
 
-	if !strings.HasPrefix(latestTag, "v") && !strings.HasPrefix(latestTag, "V") {
-		latestTag = "v" + latestTag
-	}
-	if htmlURL == "" {
+	latestTag := strings.TrimSpace(rel.TagName)
+	htmlURL := strings.TrimSpace(rel.HTMLURL)
+	if htmlURL == "" && latestTag != "" {
 		htmlURL = fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, latestTag)
 	}
 
@@ -172,7 +379,7 @@ func checkGitHubUpdate(ctx context.Context, apiBase, repo string, timeout time.D
 			Status:          "update_available",
 			UpdateAvailable: true,
 			ReleaseURL:      htmlURL,
-			PublishedAt:     publishedAt,
+			PublishedAt:     rel.PublishedAt,
 			UpgradeCommand:  upgradeCmd,
 			Message:         fmt.Sprintf("Newer Flowsk release %s is available (current: %s).", latestTag, current),
 		}, nil
@@ -184,7 +391,7 @@ func checkGitHubUpdate(ctx context.Context, apiBase, repo string, timeout time.D
 			Status:          "ahead",
 			UpdateAvailable: false,
 			ReleaseURL:      htmlURL,
-			PublishedAt:     publishedAt,
+			PublishedAt:     rel.PublishedAt,
 			Message:         fmt.Sprintf("Running local build %s ahead of latest published release %s.", current, latestTag),
 		}, nil
 	default:
@@ -195,31 +402,696 @@ func checkGitHubUpdate(ctx context.Context, apiBase, repo string, timeout time.D
 			Status:          "up_to_date",
 			UpdateAvailable: false,
 			ReleaseURL:      htmlURL,
-			PublishedAt:     publishedAt,
+			PublishedAt:     rel.PublishedAt,
 			Message:         fmt.Sprintf("Flowsk %s is up to date.", current),
 		}, nil
 	}
 }
 
-func fetchGitHubJSON(ctx context.Context, client *http.Client, url string) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func runOnlySkillUpdate(homeDir string) (SkillUpdateView, error) {
+	statuses, err := skill.InspectAll(homeDir)
 	if err != nil {
-		return nil, 0, err
+		return SkillUpdateView{}, err
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "flowsk-cli/"+version.NormalizedTag())
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
+	expectedHash := skill.EmbeddedHash()
+	items := make([]SkillUpdateItemView, 0)
+	var (
+		updatedCount   int
+		unchangedCount int
+	)
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, resp.StatusCode, err
+	for _, st := range statuses {
+		if !st.Installed {
+			continue
+		}
+		res, instErr := skill.InstallToProvider(st.Target)
+		if instErr != nil {
+			return SkillUpdateView{}, instErr
+		}
+		switch res.Action {
+		case "updated", "installed":
+			updatedCount++
+		default:
+			unchangedCount++
+		}
+		items = append(items, SkillUpdateItemView{
+			ProviderID:     st.Target.ID,
+			ProviderName:   st.Target.Name,
+			SkillPath:      st.Target.SkillFilePath,
+			Action:         res.Action,
+			SHA256:         res.SHA256,
+			PreviousSHA256: res.PreviousSHA256,
+		})
 	}
-	return body, resp.StatusCode, nil
+
+	view := SkillUpdateView{
+		BinaryVersion:  version.NormalizedTag(),
+		EmbeddedSHA256: expectedHash,
+		UpdatedCount:   updatedCount,
+		UnchangedCount: unchangedCount,
+		Items:          items,
+	}
+
+	switch {
+	case len(items) == 0:
+		view.Status = "none_installed"
+		view.Message = "No Flowsk skills are installed yet; run 'flowsk install' to configure an AI provider."
+	case updatedCount > 0:
+		view.Status = "updated"
+		view.Message = fmt.Sprintf("Refreshed Flowsk skills (%s) on %d provider(s) (%d updated, %d unchanged).",
+			skillCatalogCSV(), len(items), updatedCount, unchangedCount)
+	default:
+		view.Status = "up_to_date"
+		view.Message = fmt.Sprintf("All %d installed Flowsk skill provider(s) are already up to date (sha256:%s).",
+			len(items), skill.ShortHash(expectedHash))
+	}
+	return view, nil
+}
+
+func runSelfUpdateAndSkills(
+	ctx context.Context,
+	apiBase, repo, targetVersion, execPath, homeDir string,
+	force bool,
+	timeout time.Duration,
+) (UpdateApplyView, error) {
+	updater := selfupdate.NewUpdater(selfupdate.Config{
+		GitHubAPIBase: apiBase,
+		UserAgent:     "flowsk-cli/" + version.NormalizedTag(),
+		Timeout:       timeout,
+	})
+
+	res, err := updater.Apply(ctx, selfupdate.ApplyInput{
+		Repo:          repo,
+		TargetVersion: targetVersion,
+		ExecPath:      execPath,
+		Force:         force,
+	})
+	if err != nil {
+		return UpdateApplyView{}, err
+	}
+
+	view := UpdateApplyView{
+		Repo:            res.Repo,
+		ExecPath:        res.ExecPath,
+		CurrentVersion:  res.CurrentVersion,
+		LatestVersion:   res.LatestVersion,
+		Status:          res.Status,
+		UpdateAvailable: res.UpdateAvailable,
+		Updated:         res.Updated,
+		ArchiveName:     res.ArchiveName,
+		SHA256:          res.SHA256,
+		ReleaseURL:      res.ReleaseURL,
+		PublishedAt:     res.PublishedAt,
+		Message:         res.Message,
+	}
+
+	if res.Status == "updated" {
+		if os.Getenv(updateReexecEnvVar) == "1" {
+			view.Message += " (phase-2 skill refresh skipped: recursion guard active)"
+			return view, nil
+		}
+
+		reexecArgs := []string{"update", "--only-skill", "--format", "json"}
+		if cleanHome := strings.TrimSpace(homeDir); cleanHome != "" {
+			reexecArgs = append(reexecArgs, "--home", cleanHome)
+		}
+
+		subCmd := exec.CommandContext(ctx, res.ExecPath, reexecArgs...) // #nosec G204 -- invokes the freshly SHA-256-verified Flowsk binary with fixed arguments
+		subCmd.Env = withEnvOverride(os.Environ(), updateReexecEnvVar, "1")
+		var stdout, stderr bytes.Buffer
+		subCmd.Stdout = &stdout
+		subCmd.Stderr = &stderr
+
+		if runErr := subCmd.Run(); runErr != nil {
+			stderrNote := ""
+			if s := strings.TrimSpace(stderr.String()); s != "" {
+				stderrNote = " (" + singleLine(s) + ")"
+			}
+			return UpdateApplyView{}, fmt.Errorf(
+				"binary updated to %s (%s), but phase-2 skill refresh failed: %w%s — run '%s update --only-skill' manually",
+				res.LatestVersion, res.ExecPath, runErr, stderrNote, res.ExecPath,
+			)
+		}
+
+		var skillRes SkillUpdateView
+		if decErr := json.Unmarshal(stdout.Bytes(), &skillRes); decErr != nil {
+			return UpdateApplyView{}, fmt.Errorf(
+				"binary updated to %s (%s), but phase-2 skill refresh returned unexpected output: %w — run '%s update --only-skill' manually",
+				res.LatestVersion, res.ExecPath, decErr, res.ExecPath,
+			)
+		}
+		view.SkillRefreshedByNewBinary = true
+		view.SkillRefresh = &skillRes
+		if skillRes.Message != "" {
+			view.Message = res.Message + " " + skillRes.Message
+		}
+		return view, nil
+	}
+
+	// Binary is already up_to_date / ahead / unpublished: still check installed providers for drifted skills.
+	skillRes, hasInstalled, sErr := refreshInstalledSkillsIfDrifted(homeDir)
+	if sErr != nil {
+		return UpdateApplyView{}, sErr
+	}
+	if hasInstalled {
+		view.SkillRefresh = &skillRes
+		if skillRes.Status == "updated" && skillRes.Message != "" {
+			view.Message = res.Message + " " + skillRes.Message
+		}
+	}
+	return view, nil
+}
+
+func refreshInstalledSkillsIfDrifted(homeDir string) (SkillUpdateView, bool, error) {
+	statuses, err := skill.InspectAll(homeDir)
+	if err != nil {
+		return SkillUpdateView{}, false, err
+	}
+
+	installedCount := 0
+	drifted := false
+	items := make([]SkillUpdateItemView, 0)
+	for _, st := range statuses {
+		if !st.Installed {
+			continue
+		}
+		installedCount++
+		if !st.UpToDate {
+			drifted = true
+		}
+		items = append(items, SkillUpdateItemView{
+			ProviderID:   st.Target.ID,
+			ProviderName: st.Target.Name,
+			SkillPath:    st.Target.SkillFilePath,
+			Action:       "unchanged",
+			SHA256:       st.InstalledHash,
+		})
+	}
+	if installedCount == 0 {
+		return SkillUpdateView{}, false, nil
+	}
+	if drifted {
+		res, runErr := runOnlySkillUpdate(homeDir)
+		return res, true, runErr
+	}
+	expectedHash := skill.EmbeddedHash()
+	return SkillUpdateView{
+		BinaryVersion:  version.NormalizedTag(),
+		EmbeddedSHA256: expectedHash,
+		Status:         "up_to_date",
+		UpdatedCount:   0,
+		UnchangedCount: installedCount,
+		Items:          items,
+		Message: fmt.Sprintf("All %d installed Flowsk skill provider(s) are already up to date (sha256:%s).",
+			installedCount, skill.ShortHash(expectedHash)),
+	}, true, nil
+}
+
+func runDockerProfileUpdate(
+	ctx context.Context,
+	cmd *cobra.Command,
+	opts *GlobalOptions,
+	dockerMgr DockerManager,
+	explicitPositional, targetTag string,
+	localImage, dryRun bool,
+) (DockerUpdateView, error) {
+	if dockerMgr == nil {
+		return DockerUpdateView{}, ErrNotImplemented
+	}
+	upgrader, ok := dockerMgr.(DockerUpgrader)
+	if !ok {
+		return DockerUpdateView{}, ErrNotImplemented
+	}
+
+	var (
+		flagProfile        string
+		profileFlagChanged bool
+	)
+	if f := lookupCommandFlag(cmd, "profile"); f != nil && f.Changed {
+		profileFlagChanged = true
+		flagProfile = strings.TrimSpace(f.Value.String())
+	}
+
+	explicitName := strings.TrimSpace(explicitPositional)
+	if explicitName != "" && flagProfile != "" && explicitName != flagProfile {
+		return DockerUpdateView{}, fmt.Errorf("conflicting profile arguments: positional %q vs --profile %q", explicitName, flagProfile)
+	}
+	if explicitName == "" && flagProfile != "" {
+		explicitName = flagProfile
+	}
+	if explicitName != "" {
+		if err := config.ValidateProfileName(explicitName); err != nil {
+			return DockerUpdateView{}, err
+		}
+	}
+
+	cfgDir, cfgFile, err := resolveUpdateConfigPaths(opts)
+	if err != nil {
+		return DockerUpdateView{}, err
+	}
+	store, err := config.LoadProfileStore(cfgFile)
+	if err != nil {
+		return DockerUpdateView{}, err
+	}
+
+	profileName, prof, composeDir, err := resolveDockerUpdateProfile(cfgDir, cfgFile, store, opts, explicitName, profileFlagChanged && flagProfile == "")
+	if err != nil {
+		return DockerUpdateView{}, err
+	}
+
+	var (
+		image    string
+		dbDriver string
+		port     int
+	)
+	if prof.Docker != nil {
+		image = strings.TrimSpace(prof.Docker.Image)
+		dbDriver = strings.ToLower(strings.TrimSpace(prof.Docker.DBDriver))
+		port = prof.Docker.Port
+	}
+
+	upRes, err := upgrader.Upgrade(ctx, DockerUpgradeInput{
+		Profile:                profileName,
+		ComposeDir:             composeDir,
+		Image:                  image,
+		NewTag:                 strings.TrimSpace(targetTag),
+		DBDriver:               dbDriver,
+		Port:                   port,
+		AuthToken:              strings.TrimSpace(prof.AuthToken),
+		TakePreUpgradeSnapshot: dbDriver == "sqlite",
+		LocalImage:             localImage,
+		DryRun:                 dryRun,
+	})
+	if err != nil {
+		return DockerUpdateView{}, err
+	}
+
+	effectiveDryRun := dryRun || upRes.DryRun
+	if !effectiveDryRun {
+		latestStore, loadErr := config.LoadProfileStore(cfgFile)
+		if loadErr != nil {
+			return DockerUpdateView{}, loadErr
+		}
+		updatedProf, exists := latestStore.Profiles[profileName]
+		if !exists {
+			updatedProf = prof
+		}
+		if updatedProf.Docker == nil {
+			updatedProf.Docker = &config.DockerProfileMeta{}
+		}
+		if strings.TrimSpace(upRes.NewTag) != "" {
+			updatedProf.Docker.Tag = strings.TrimSpace(upRes.NewTag)
+		}
+		if strings.TrimSpace(upRes.Image) != "" {
+			updatedProf.Docker.Image = strings.TrimSpace(upRes.Image)
+		}
+		if strings.TrimSpace(upRes.ComposeDir) != "" {
+			updatedProf.Docker.ComposeDir = strings.TrimSpace(upRes.ComposeDir)
+		}
+		if strings.TrimSpace(upRes.DBDriver) != "" {
+			updatedProf.Docker.DBDriver = strings.TrimSpace(upRes.DBDriver)
+		}
+		if strings.TrimSpace(upRes.InstanceID) != "" {
+			updatedProf.InstanceID = strings.TrimSpace(upRes.InstanceID)
+		}
+		if strings.TrimSpace(upRes.ServerURL) != "" {
+			updatedProf.ServerURL = strings.TrimSpace(upRes.ServerURL)
+		}
+		latestStore.Profiles[profileName] = updatedProf
+		if err := config.SaveProfileStore(cfgFile, latestStore); err != nil {
+			return DockerUpdateView{}, err
+		}
+	}
+
+	resImage := firstNonEmptyCLI(upRes.Image, image, defaultDockerImage)
+	resComposeDir := firstNonEmptyCLI(upRes.ComposeDir, composeDir)
+	resDriver := firstNonEmptyCLI(upRes.DBDriver, dbDriver, "sqlite")
+	resInstanceID := firstNonEmptyCLI(upRes.InstanceID, prof.InstanceID)
+	resServerURL := firstNonEmptyCLI(upRes.ServerURL, prof.ServerURL)
+	prevTag := upRes.PreviousTag
+	if prevTag == "" && prof.Docker != nil {
+		prevTag = strings.TrimSpace(prof.Docker.Tag)
+	}
+
+	status := "updated"
+	msg := fmt.Sprintf("Upgraded Docker profile %q (%s:%s -> %s).", profileName, resImage, firstNonEmptyCLI(prevTag, "?"), upRes.NewTag)
+	switch {
+	case effectiveDryRun:
+		status = "dry_run"
+		msg = fmt.Sprintf("Dry-run upgrade plan for Docker profile %q: %s:%s -> %s.", profileName, resImage, firstNonEmptyCLI(prevTag, "?"), upRes.NewTag)
+	case upRes.AlreadyLatest:
+		status = "up_to_date"
+		msg = fmt.Sprintf("Docker profile %q is already running %s:%s.", profileName, resImage, upRes.NewTag)
+	}
+
+	return DockerUpdateView{
+		Profile:       profileName,
+		ComposeDir:    resComposeDir,
+		Image:         resImage,
+		PreviousTag:   prevTag,
+		NewTag:        upRes.NewTag,
+		DBDriver:      resDriver,
+		SnapshotID:    upRes.SnapshotID,
+		InstanceID:    resInstanceID,
+		ServerURL:     resServerURL,
+		AlreadyLatest: upRes.AlreadyLatest,
+		DryRun:        effectiveDryRun,
+		ConfigFile:    cfgFile,
+		Status:        status,
+		Message:       msg,
+	}, nil
+}
+
+func resolveUpdateConfigPaths(opts *GlobalOptions) (cfgDir, cfgFile string, err error) {
+	if opts != nil && strings.TrimSpace(opts.ConfigFile) != "" {
+		cfgFile = filepath.Clean(strings.TrimSpace(opts.ConfigFile))
+		return filepath.Dir(cfgFile), cfgFile, nil
+	}
+	cfgDir, cfgFile, _, _, err = resolveClientConfigPaths(opts)
+	return cfgDir, cfgFile, err
+}
+
+func resolveDockerUpdateProfile(
+	cfgDir, cfgFile string,
+	store config.ProfileStore,
+	opts *GlobalOptions,
+	explicitName string,
+	profileCleared bool,
+) (name string, prof config.ProfileConfig, composeDir string, err error) {
+	composeDirFor := func(profName string, p config.ProfileConfig) string {
+		dir := filepath.Join(cfgDir, "docker", profName)
+		if p.Docker != nil && strings.TrimSpace(p.Docker.ComposeDir) != "" {
+			dir = strings.TrimSpace(p.Docker.ComposeDir)
+		}
+		return dir
+	}
+
+	if explicitName != "" {
+		p, ok := store.Profiles[explicitName]
+		if !ok {
+			return "", config.ProfileConfig{}, "", fmt.Errorf("docker profile %q not found in %s", explicitName, cfgFile)
+		}
+		if !isDockerProfile(p) {
+			return "", config.ProfileConfig{}, "", fmt.Errorf("profile %q has kind %q (expected \"docker\")",
+				explicitName, firstNonEmptyCLI(string(p.Kind), "local"))
+		}
+		return explicitName, p, composeDirFor(explicitName, p), nil
+	}
+
+	dockerNames := listDockerProfileNames(store)
+	switch len(dockerNames) {
+	case 0:
+		return "", config.ProfileConfig{}, "", fmt.Errorf("no Docker profiles registered in %s (run 'flowsk docker install' first)", cfgFile)
+	case 1:
+		chosen := dockerNames[0]
+		p := store.Profiles[chosen]
+		return chosen, p, composeDirFor(chosen, p), nil
+	default:
+		if !profileCleared {
+			var candidates []string
+			if opts != nil && strings.TrimSpace(opts.Profile) != "" {
+				candidates = append(candidates, strings.TrimSpace(opts.Profile))
+			}
+			if strings.TrimSpace(store.ActiveProfile) != "" {
+				candidates = append(candidates, strings.TrimSpace(store.ActiveProfile))
+			}
+			for _, cand := range candidates {
+				if p, ok := store.Profiles[cand]; ok && isDockerProfile(p) {
+					return cand, p, composeDirFor(cand, p), nil
+				}
+			}
+		}
+		return "", config.ProfileConfig{}, "", fmt.Errorf(
+			"multiple Docker profiles found (%s); specify one: flowsk update --docker <profile> (or --profile <name>)",
+			strings.Join(dockerNames, ", "),
+		)
+	}
+}
+
+func validateUpdateGitHubRepo(raw string) (string, error) {
+	if containsCLIControlChars(raw) {
+		return "", fmt.Errorf("invalid --repo %q: expected 'owner/name'", raw)
+	}
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 {
+		return "", fmt.Errorf("invalid --repo %q: expected 'owner/name'", raw)
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." || containsCLIControlOrWhitespace(seg) {
+			return "", fmt.Errorf("invalid --repo %q: expected 'owner/name'", raw)
+		}
+	}
+	return parts[0] + "/" + parts[1], nil
+}
+
+func validateUpdateReleaseTag(raw string) error {
+	if containsCLIControlChars(raw) {
+		return fmt.Errorf("invalid --version %q", raw)
+	}
+	clean := strings.TrimSpace(raw)
+	if clean == "" || clean == "." || clean == ".." || strings.Contains(clean, "..") ||
+		containsCLIControlOrWhitespace(clean) || strings.ContainsAny(clean, `/\?#`) {
+		return fmt.Errorf("invalid --version %q", raw)
+	}
+	return nil
+}
+
+func withEnvOverride(environ []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(environ)+1)
+	for _, entry := range environ {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
+}
+
+func renderUpdateView(w io.Writer, formatter OutputFormatter, opts *GlobalOptions, payload any) error {
+	format := FormatAuto
+	maxTokens := 0
+	if opts != nil {
+		format = opts.Format
+		maxTokens = opts.MaxTokens
+	}
+	resolved := ResolveOutputFormat(w, format)
+	if formatter != nil {
+		return formatter.Format(w, resolved, maxTokens, payload)
+	}
+
+	var buf bytes.Buffer
+	var err error
+	switch resolved {
+	case FormatJSON:
+		err = renderJSON(&buf, payload)
+	case FormatJSONL:
+		err = renderUpdateJSONL(&buf, payload)
+	case FormatTSV:
+		err = renderUpdateTSV(&buf, payload)
+	case FormatCompact:
+		err = renderUpdateCompact(&buf, payload)
+	case FormatMarkdown:
+		err = renderUpdateMarkdown(&buf, payload)
+	case FormatHuman:
+		err = renderUpdateHuman(&buf, payload)
+	default:
+		return fmt.Errorf("unsupported output format %q", format)
+	}
+	if err != nil {
+		return err
+	}
+
+	out := enforceTokenBudget(buf.String(), maxTokens, resolved)
+	_, err = io.WriteString(w, out)
+	return err
+}
+
+func renderUpdateJSONL(w io.Writer, payload any) error {
+	if v, ok := payload.(SkillUpdateView); ok && len(v.Items) > 0 {
+		for _, item := range v.Items {
+			data, err := json.Marshal(item)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(w, "%s\n", data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "%s\n", data)
+	return err
+}
+
+func renderUpdateCompact(w io.Writer, payload any) error {
+	switch v := payload.(type) {
+	case UpdateApplyView:
+		skillStatus := "none"
+		if v.SkillRefresh != nil {
+			skillStatus = v.SkillRefresh.Status
+		}
+		_, _ = fmt.Fprintf(w, "update status=%s current=%s latest=%s updated=%t skills=%s",
+			v.Status, v.CurrentVersion, firstNonEmptyCLI(v.LatestVersion, "-"), v.Updated, skillStatus)
+		if v.SHA256 != "" {
+			_, _ = fmt.Fprintf(w, " sha256=%s", skill.ShortHash(v.SHA256))
+		}
+		_, _ = fmt.Fprintln(w)
+		if v.SkillRefresh != nil {
+			for _, it := range v.SkillRefresh.Items {
+				_, _ = fmt.Fprintf(w, "  skill %s action=%s sha256=%s path=%s\n",
+					it.ProviderID, it.Action, skill.ShortHash(it.SHA256), it.SkillPath)
+			}
+		}
+		return nil
+
+	case SkillUpdateView:
+		if len(v.Items) == 0 {
+			_, err := fmt.Fprintf(w, "update_skill status=%s message=%q\n", v.Status, v.Message)
+			return err
+		}
+		_, _ = fmt.Fprintf(w, "update_skill status=%s version=%s sha256=%s updated=%d unchanged=%d\n",
+			v.Status, v.BinaryVersion, skill.ShortHash(v.EmbeddedSHA256), v.UpdatedCount, v.UnchangedCount)
+		for _, it := range v.Items {
+			_, _ = fmt.Fprintf(w, "  skill %s action=%s sha256=%s path=%s\n",
+				it.ProviderID, it.Action, skill.ShortHash(it.SHA256), it.SkillPath)
+		}
+		return nil
+
+	case DockerUpdateView:
+		_, err := fmt.Fprintf(w, "docker_update profile=%s status=%s image=%s prev=%s new=%s db=%s snapshot=%s instance_id=%s dry_run=%t\n",
+			v.Profile,
+			v.Status,
+			v.Image,
+			firstNonEmptyCLI(v.PreviousTag, "-"),
+			v.NewTag,
+			firstNonEmptyCLI(v.DBDriver, "-"),
+			firstNonEmptyCLI(v.SnapshotID, "-"),
+			shortConfigInstanceID(v.InstanceID),
+			v.DryRun,
+		)
+		return err
+
+	default:
+		return renderCompact(w, payload)
+	}
+}
+
+func renderUpdateTSV(w io.Writer, payload any) error {
+	switch v := payload.(type) {
+	case UpdateApplyView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%t\t%s\t%s\n",
+			v.Status, v.Repo, v.CurrentVersion, firstNonEmptyCLI(v.LatestVersion, "-"),
+			v.Updated, firstNonEmptyCLI(v.ExecPath, "-"), firstNonEmptyCLI(v.SHA256, "-"))
+		return err
+
+	case SkillUpdateView:
+		if len(v.Items) == 0 {
+			_, err := fmt.Fprintf(w, "%s\t-\t-\t%s\n", v.Status, v.Message)
+			return err
+		}
+		for _, it := range v.Items {
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", it.ProviderID, it.Action, it.SHA256, it.SkillPath)
+		}
+		return nil
+
+	case DockerUpdateView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%t\n",
+			v.Profile, v.Status, v.Image, firstNonEmptyCLI(v.PreviousTag, "-"), v.NewTag,
+			firstNonEmptyCLI(v.DBDriver, "-"), firstNonEmptyCLI(v.SnapshotID, "-"),
+			firstNonEmptyCLI(v.ServerURL, "-"), v.DryRun)
+		return err
+
+	default:
+		return renderTSV(w, payload)
+	}
+}
+
+func renderUpdateMarkdown(w io.Writer, payload any) error {
+	switch v := payload.(type) {
+	case UpdateApplyView:
+		_, _ = fmt.Fprintf(w, "## Flowsk Update (`%s`)\n\n", escapeCLITableCell(v.Repo))
+		_, _ = fmt.Fprintf(w, "- **Status**: `%s` | **Current**: `%s` | **Latest**: `%s` | **Updated**: `%t`\n",
+			escapeCLITableCell(v.Status),
+			escapeCLITableCell(v.CurrentVersion),
+			escapeCLITableCell(firstNonEmptyCLI(v.LatestVersion, "-")),
+			v.Updated,
+		)
+		if v.ExecPath != "" {
+			_, _ = fmt.Fprintf(w, "- **Binary**: `%s`\n", escapeCLITableCell(v.ExecPath))
+		}
+		if v.SHA256 != "" {
+			_, _ = fmt.Fprintf(w, "- **Archive**: `%s` (`sha256:%s`)\n", escapeCLITableCell(v.ArchiveName), escapeCLITableCell(v.SHA256))
+		}
+		if v.SkillRefresh != nil {
+			_, _ = fmt.Fprintf(w, "\n### Skills Refresh (`%s`)\n\n%s\n",
+				escapeCLITableCell(v.SkillRefresh.Status), escapeCLITableCell(v.SkillRefresh.Message))
+		}
+		return nil
+
+	case SkillUpdateView:
+		_, _ = fmt.Fprintf(w, "## Flowsk Skill Update (`%s`)\n\n", escapeCLITableCell(v.BinaryVersion))
+		_, _ = fmt.Fprintf(w, "- **Status**: `%s` | **Expected SHA-256**: `%s`\n",
+			escapeCLITableCell(v.Status), escapeCLITableCell(v.EmbeddedSHA256))
+		if len(v.Items) == 0 {
+			_, _ = fmt.Fprintf(w, "\n%s\n", v.Message)
+			return nil
+		}
+		_, _ = fmt.Fprintln(w, "\n| Provider | Action | SHA-256 | Path |")
+		_, _ = fmt.Fprintln(w, "| :--- | :--- | :--- | :--- |")
+		for _, it := range v.Items {
+			_, _ = fmt.Fprintf(w, "| %s | `%s` | `%s` | `%s` |\n",
+				escapeCLITableCell(it.ProviderName),
+				escapeCLITableCell(it.Action),
+				escapeCLITableCell(skill.ShortHash(it.SHA256)),
+				escapeCLITableCell(it.SkillPath),
+			)
+		}
+		return nil
+
+	case DockerUpdateView:
+		_, _ = fmt.Fprintf(w, "## Docker Update: `%s`\n\n", escapeCLITableCell(v.Profile))
+		_, _ = fmt.Fprintf(w, "- **Status**: `%s` | **Image**: `%s` (`%s` → `%s`)\n",
+			escapeCLITableCell(v.Status),
+			escapeCLITableCell(v.Image),
+			escapeCLITableCell(firstNonEmptyCLI(v.PreviousTag, "-")),
+			escapeCLITableCell(v.NewTag),
+		)
+		_, _ = fmt.Fprintf(w, "- **DB Driver**: `%s` | **Dry Run**: `%t`\n",
+			escapeCLITableCell(firstNonEmptyCLI(v.DBDriver, "-")), v.DryRun)
+		if v.SnapshotID != "" {
+			_, _ = fmt.Fprintf(w, "- **Pre-Upgrade Snapshot**: `%s`\n", escapeCLITableCell(v.SnapshotID))
+		}
+		if v.ServerURL != "" {
+			_, _ = fmt.Fprintf(w, "- **Server URL**: `%s`\n", escapeCLITableCell(v.ServerURL))
+		}
+		if v.ConfigFile != "" {
+			_, _ = fmt.Fprintf(w, "- **Config File**: `%s`\n", escapeCLITableCell(v.ConfigFile))
+		}
+		return nil
+
+	default:
+		return renderMarkdownAt(w, payload, time.Now().UTC())
+	}
+}
+
+func renderUpdateHuman(w io.Writer, payload any) error {
+	switch v := payload.(type) {
+	case UpdateApplyView:
+		return renderHumanUpdateApply(w, v)
+	case SkillUpdateView:
+		return renderHumanSkillUpdate(w, v)
+	case DockerUpdateView:
+		return renderHumanDockerUpdate(w, v)
+	default:
+		return renderHuman(w, payload)
+	}
 }
 
 func renderHumanUpdateCheck(w io.Writer, v UpdateCheckView) error {
@@ -244,11 +1116,12 @@ func renderHumanUpdateCheck(w io.Writer, v UpdateCheckView) error {
 			if v.ReleaseURL != "" {
 				releaseHint = v.ReleaseURL
 			}
-			fmt.Fprintf(&b, "\n  Upgrade options:\n    %s\n    %s (from source checkout)\n    Download binary: %s\n  Then refresh AI skills:\n    %s",
+			fmt.Fprintf(&b, "\n  Upgrade options:\n    %s\n    %s\n    %s (from source checkout)\n    Download binary: %s\n  Then refresh AI skills:\n    %s",
+				tuiInfoStyle.Render("flowsk update"),
 				tuiInfoStyle.Render(v.UpgradeCommand),
 				tuiInfoStyle.Render("task install"),
 				tuiMutedStyle.Render(releaseHint),
-				tuiInfoStyle.Render("flowsk install --yes"),
+				tuiInfoStyle.Render("flowsk update --only-skill"),
 			)
 		}
 	case "up_to_date":
@@ -257,6 +1130,123 @@ func renderHumanUpdateCheck(w io.Writer, v UpdateCheckView) error {
 		fmt.Fprintf(&b, "  %s  %s\n", tuiInfoStyle.Render("• LOCAL AHEAD"), v.Message)
 	default:
 		fmt.Fprintf(&b, "  %s  %s", tuiInfoStyle.Render("• UNPUBLISHED"), v.Message)
+	}
+
+	_, err := io.WriteString(w, tuiCardStyle.Render(strings.TrimRight(b.String(), "\n"))+"\n")
+	return err
+}
+
+func renderHumanUpdateApply(w io.Writer, v UpdateApplyView) error {
+	header := lipgloss.JoinHorizontal(
+		lipgloss.Center,
+		tuiTitleBadgeStyle.Render("FLOWSK UPDATE"),
+		"  ",
+		tuiSubtitleStyle.Render("github.com/"+v.Repo),
+	)
+
+	var b strings.Builder
+	b.WriteString(header + "\n\n")
+
+	switch v.Status {
+	case "updated":
+		fmt.Fprintf(&b, "  %s  %s → %s\n", tuiOKStyle.Render("✓ UPDATED"), v.CurrentVersion, tuiOKStyle.Render(v.LatestVersion))
+		if v.ExecPath != "" {
+			fmt.Fprintf(&b, "  Binary:   %s\n", tuiMutedStyle.Render(v.ExecPath))
+		}
+		if v.ArchiveName != "" {
+			fmt.Fprintf(&b, "  Archive:  %s\n", tuiMutedStyle.Render(v.ArchiveName))
+		}
+		if v.SHA256 != "" {
+			fmt.Fprintf(&b, "  SHA-256:  %s\n", tuiMutedStyle.Render(v.SHA256))
+		}
+		if v.ReleaseURL != "" {
+			fmt.Fprintf(&b, "  Release:  %s\n", tuiMutedStyle.Render(v.ReleaseURL))
+		}
+	case "up_to_date":
+		fmt.Fprintf(&b, "  %s  %s\n", tuiOKStyle.Render("✓ UP TO DATE"), v.Message)
+	case "ahead":
+		fmt.Fprintf(&b, "  %s  %s\n", tuiInfoStyle.Render("• LOCAL AHEAD"), v.Message)
+	default:
+		fmt.Fprintf(&b, "  %s  %s\n", tuiInfoStyle.Render("• UNPUBLISHED"), v.Message)
+	}
+
+	if v.SkillRefresh != nil {
+		modeHint := "in-process"
+		if v.SkillRefreshedByNewBinary {
+			modeHint = "re-exec via new binary"
+		}
+		fmt.Fprintf(&b, "\n  Skills (%s • sha256:%s): %s\n",
+			modeHint, skill.ShortHash(v.SkillRefresh.EmbeddedSHA256), v.SkillRefresh.Message)
+		for _, it := range v.SkillRefresh.Items {
+			fmt.Fprintf(&b, "    %s  %-28s  %s\n", renderInstallActionBadge(it.Action), it.ProviderName, tuiMutedStyle.Render(it.SkillPath))
+		}
+	}
+
+	_, err := io.WriteString(w, tuiCardStyle.Render(strings.TrimRight(b.String(), "\n"))+"\n")
+	return err
+}
+
+func renderHumanSkillUpdate(w io.Writer, v SkillUpdateView) error {
+	header := lipgloss.JoinHorizontal(
+		lipgloss.Center,
+		tuiTitleBadgeStyle.Render("FLOWSK SKILL UPDATE"),
+		"  ",
+		tuiSubtitleStyle.Render(fmt.Sprintf("%s • sha256:%s", v.BinaryVersion, skill.ShortHash(v.EmbeddedSHA256))),
+	)
+
+	var b strings.Builder
+	b.WriteString(header + "\n\n")
+
+	if len(v.Items) == 0 {
+		fmt.Fprintf(&b, "  %s  %s\n", tuiInfoStyle.Render("• NONE INSTALLED"), v.Message)
+	} else {
+		fmt.Fprintf(&b, "Skills Summary (%s): %d updated • %d already up-to-date\n",
+			skillCatalogCSV(), v.UpdatedCount, v.UnchangedCount)
+		for _, it := range v.Items {
+			fmt.Fprintf(&b, "  %s  %-28s  %s\n", renderInstallActionBadge(it.Action), it.ProviderName, tuiMutedStyle.Render(it.SkillPath))
+		}
+	}
+
+	_, err := io.WriteString(w, tuiCardStyle.Render(strings.TrimRight(b.String(), "\n"))+"\n")
+	return err
+}
+
+func renderHumanDockerUpdate(w io.Writer, v DockerUpdateView) error {
+	header := lipgloss.JoinHorizontal(
+		lipgloss.Center,
+		tuiTitleBadgeStyle.Render("FLOWSK DOCKER UPDATE"),
+		"  ",
+		tuiSubtitleStyle.Render("profile:"+v.Profile),
+	)
+
+	var b strings.Builder
+	b.WriteString(header + "\n\n")
+
+	switch {
+	case v.DryRun:
+		fmt.Fprintf(&b, "  %s  %s: %s → %s\n",
+			tuiInfoStyle.Render("• DRY-RUN"), v.Image, firstNonEmptyCLI(v.PreviousTag, "?"), tuiInfoStyle.Render(v.NewTag))
+	case v.AlreadyLatest:
+		fmt.Fprintf(&b, "  %s  %s:%s\n",
+			tuiOKStyle.Render("✓ UP TO DATE"), v.Image, tuiOKStyle.Render(v.NewTag))
+	default:
+		fmt.Fprintf(&b, "  %s  %s: %s → %s\n",
+			tuiOKStyle.Render("✓ UPDATED"), v.Image, firstNonEmptyCLI(v.PreviousTag, "?"), tuiOKStyle.Render(v.NewTag))
+	}
+
+	fmt.Fprintf(&b, "  Compose Dir:  %s\n", tuiMutedStyle.Render(v.ComposeDir))
+	fmt.Fprintf(&b, "  DB Driver:    %s\n", tuiMutedStyle.Render(firstNonEmptyCLI(v.DBDriver, "sqlite")))
+	if v.SnapshotID != "" {
+		fmt.Fprintf(&b, "  Snapshot:     %s\n", tuiOKStyle.Render(v.SnapshotID))
+	}
+	if v.ServerURL != "" {
+		fmt.Fprintf(&b, "  Server URL:   %s\n", tuiMutedStyle.Render(v.ServerURL))
+	}
+	if v.InstanceID != "" {
+		fmt.Fprintf(&b, "  Instance ID:  %s\n", tuiMutedStyle.Render(v.InstanceID))
+	}
+	if v.ConfigFile != "" {
+		fmt.Fprintf(&b, "  Config File:  %s\n", tuiMutedStyle.Render(v.ConfigFile))
 	}
 
 	_, err := io.WriteString(w, tuiCardStyle.Render(strings.TrimRight(b.String(), "\n"))+"\n")
