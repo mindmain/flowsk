@@ -31,9 +31,26 @@ Then register the 3 embedded AI operational skills (`flowsk-plan`, `flowsk-dev`,
 flowsk install
 ```
 
-### Option B — Docker / Docker Compose (Shared Server or Team Deployment)
+### Option B — Automated Docker Provisioning (`ghcr.io/mindmain/flowsk`) or Local Compose
 
-Run Flowsk as a hardened non-root container serving ConnectRPC, SSE (`/api/events`), and the embedded Web UI on `:8080`:
+Deploy Flowsk as a hardened non-root container from `ghcr.io/mindmain/flowsk` and automatically register a ready-to-use `docker` profile in `~/.flowsk/config.yaml` with one command:
+
+```sh
+# Inspect published GHCR image tags & verify container status
+flowsk docker images
+
+# Provision an isolated SQLite container (http://127.0.0.1:8080, profile "docker")
+flowsk docker install
+
+# Or provision a Docker Compose stack backed by PostgreSQL 17 and switch CLI default to it
+flowsk docker install --name docker --db postgres --port 8080 --use
+
+# Manage lifecycle (start | stop | remove) or upgrade container image later
+flowsk docker status
+flowsk update --docker docker
+```
+
+Or run directly from a local source checkout with Docker Compose (`Dockerfile`, `docker-compose.yml`, optional `FLOWSK_IMAGE=ghcr.io/mindmain/flowsk:latest`):
 
 ```sh
 git clone https://github.com/mindmain/flowsk.git && cd flowsk
@@ -71,8 +88,11 @@ flowsk project bundle
 flowsk db snapshot create --label pre-release
 flowsk db snapshot list
 
-# Verify ~/.flowsk storage, DB migrations, orphan .md hygiene, MCP config, and skill SHA-256 hashes
+# Verify ~/.flowsk storage, DB migrations, instance_id, orphan .md hygiene, MCP config, and skill SHA-256 hashes
 flowsk doctor
+
+# Check or apply self-updates (`--check`, `--only-skill` offline skill sync, `--docker <profile>`)
+flowsk update --check
 flowsk update
 ```
 
@@ -81,6 +101,7 @@ flowsk update
 ## Embedded Real-Time Web UI (`flowsk ui` / `flowsk serve --ui`)
 
 - **Real-Time SSE Board & Grid**: Drag-and-drop Kanban/Grid synchronized over `GET /api/events` (relaying in-process RPCs as well as cross-process CLI and `stdio` MCP SQLite WAL commits), with optional `HttpOnly; SameSite=Strict` cookie session unlock (`/api/ui-auth`) when `FLOWSK_AUTH_TOKEN` is set.
+- **Topbar Instance Profile Switcher & Release Update Pill**: In loopback `flowsk ui`, the Topbar `Instance` selector (`/api/ui-profiles`, `/api/ui-profiles/select`) lets you switch live between `local`, `docker`, and `remote` profiles registered in `~/.flowsk/config.yaml` with server-side Bearer injection and clean SSE reconnection (inside Docker/headless `flowsk serve --ui`, it renders as a read-only instance badge and strictly rejects switching with `403`). Every UI server also checks GitHub Releases on startup and hourly (`GET /api/ui-update`) and surfaces a dismissible Topbar update pill with exact CLI/Docker upgrade commands.
 - **Live Agent Signal Glow**: Tracks nullable `last_signal_at` across agent/CLI/MCP interactions and highlights active `Todo` / `In Progress` / `In Review` tasks with a 10-minute pulsing green glow (`is:glowing` filter), extinguishing immediately when tasks move to `Backlog`, `Blocked`, `Done`, `Canceled`, or `Archived`.
 - **Goals & Roadmap + Clarification Questions Inbox**: Dedicated **Goals & Roadmap** view (`achieved`/`dropped` closed phases hidden by default across the board/strip/selectors) and **Questions** inbox (`QuestionService`, Sidebar badge, `New Question` modal, and contextual `TaskDrawer` Questions tab).
 - **Zero-XSS Markdown Viewer**: Built-in **Preview / Edit Raw** GFM Markdown renderer for task `.md` specs, project charters, and question answers.
@@ -204,41 +225,41 @@ return { snapshotId: snap.id, nextTask: next };
 
 Flowsk ships a hardened 3-stage non-root [Dockerfile](./Dockerfile) (with [.dockerignore](./.dockerignore)) and [docker-compose.yml](./docker-compose.yml) exposing `/healthz`, ConnectRPC, SSE (`/api/events`), and the embedded Angular Web UI on `:8080`. Set `FLOWSK_AUTH_TOKEN` in `.env` when exposing Flowsk beyond trusted localhost networks (enforced across ConnectRPC, HTTP MCP, SSE, and `/api/ui-auth`).
 
-### How Flowsk Distinguishes Local CLI vs Docker / Remote Server
+### How Flowsk Distinguishes Local CLI vs Docker / Remote Instances
 
-If you have **both** the local CLI installed on your machine (`~/.flowsk/flowsk.db`, `flowsk ui` on `:1616`) **and** a Docker/remote server running (`:8080`), they remain **two completely independent stores**. Flowsk never auto-discovers ports or merges local and containerized databases automatically.
+If you have **both** the local CLI installed on your machine (`~/.flowsk/flowsk.db`, `flowsk ui` on `:1616`) **and** Docker/remote servers running (`:8080`), each instance generates its own permanent immutable `instance_id` (`instance_metadata`) and remains completely independent.
 
-Every `flowsk` CLI and `flowsk mcp serve` invocation decides which backend to target using **`server-url`** in strict precedence order:
+`~/.flowsk/config.yaml` natively supports multiple named profiles (`local`, `docker`, `remote`) with full backward compatibility for flat top-level keys. Every `flowsk` invocation resolves its target backend in strict precedence order:
 
-1. **`--server-url` CLI flag** (highest precedence — pass `--server-url ""` to force Local Mode for a single command)
-2. **`FLOWSK_SERVER_URL` environment variable**
-3. **`server-url:` in `~/.flowsk/config.yaml`** (or `--config <path>` / `FLOWSK_CONFIG`)
-4. **Empty (default)** → **Local Embedded Mode** (`~/.flowsk/flowsk.db`, zero daemon needed)
+1. **Explicit CLI flags** (`--db-path`, `--server-url`, `--profile`)
+2. **`FLOWSK_*` environment variables** (`FLOWSK_PROFILE`, `FLOWSK_SERVER_URL`, `FLOWSK_AUTH_TOKEN`, ...)
+3. **Selected profile in `~/.flowsk/config.yaml`** (`--profile` / `FLOWSK_PROFILE` / `active-profile`)
+4. **Top-level legacy YAML keys** (`server-url`, `db-path`, etc.)
+5. **Built-in Local Embedded defaults** (`~/.flowsk/flowsk.db`, zero daemon needed)
 
-You can check which mode and backend are active at any time with:
-
-```sh
-flowsk config show   # prints Mode: local | remote, DBPath, and ServerURL
-flowsk doctor        # verifies the resolved local DB or remote ConnectRPC endpoint
-```
-
-### Practical Patterns When Using Both Together
+Manage profiles and verify active instance identity at any time:
 
 ```sh
-# 1. Default stays local (~/.flowsk/flowsk.db), opt into Docker per command:
-flowsk status
-FLOWSK_SERVER_URL="http://127.0.0.1:8080" flowsk status
-
-# 2. Or set server-url in ~/.flowsk/config.yaml for Docker, and override to local when needed:
-flowsk --server-url "" status
-
-# 3. Or keep separate client config files (e.g. ~/.flowsk/docker.yaml with server-url: "http://127.0.0.1:8080"):
-flowsk --config ~/.flowsk/docker.yaml status
+flowsk config list                        # list all profiles and active indicator
+flowsk config add office --remote http://office.internal:8080 --auth-token "$TOK"
+flowsk config use docker                  # switch default CLI profile (or 'flowsk --profile local status')
+flowsk config show                        # prints resolved mode, profile, live instance_id, and endpoint
+flowsk doctor                             # validates local SQLite or remote ConnectRPC endpoint + instance_id
 ```
 
-- **MCP servers**: By default `flowsk install` registers local stdio MCP (targeting `~/.flowsk/flowsk.db`). To point an AI client at your Docker container instead, add `"--server-url", "http://127.0.0.1:8080"` to `args` (or set `FLOWSK_SERVER_URL` / `FLOWSK_AUTH_TOKEN` in the MCP server `env` block).
-- **Host repository bindings stay private**: `~/.flowsk/local_paths.json` is strictly client-local in both modes—your working directory still resolves the logical project key locally without ever sending host paths to Docker.
-- **Database admin & snapshots**: `flowsk db migrate|ping|snapshot` operates on local DB files directly; to snapshot or migrate SQLite inside the Docker volume, run inside the container:
+### Peer-to-Peer Snapshot Sync (`flowsk sync`) & Updates (`flowsk update`)
+
+Because local SQLite (`~/.flowsk/flowsk.db`), Docker containers, and remote team servers are isolated instances, Flowsk provides explicit, one-shot peer synchronization comparing canonical cross-dialect SHA-256 fingerprints across SQLite and PostgreSQL:
+
+```sh
+flowsk sync status --from local --to docker   # compare canonical SHA-256 fingerprints (IDENTICAL | DRIFTED)
+flowsk sync diff   --from local --to docker   # preview entity & .md doc creates/updates/deletes
+flowsk sync import --from local --to docker   # atomic mirror across all 12 core tables + mdstore .md files
+```
+
+- **Local state preserved**: `sync import` automatically creates a `pre-sync` backup snapshot on existing SQLite targets and never overwrites `instance_id`, `audit_logs`, `dsl_execution_batches`, `~/.flowsk/local_paths.json`, or `~/.flowsk/config.yaml`. Pass `--workspace <slug>` to mirror one workspace without touching other tenants.
+- **Updates (`flowsk update`)**: Bare `flowsk update` downloads the latest GitHub Release archive, verifies its SHA-256 checksum, atomically replaces the `flowsk` binary, and re-execs `flowsk update --only-skill` to refresh installed provider skills offline; `flowsk update --check` performs a read-only check, and `flowsk update --docker [profile]` upgrades managed Docker stacks.
+- **MCP servers & private bindings**: By default `flowsk install` registers local stdio MCP targeting `~/.flowsk/flowsk.db` (pass `--profile <name>` or `--server-url` / `FLOWSK_SERVER_URL` to target Docker/remote), while `~/.flowsk/local_paths.json` stays 100% client-local in every mode. To snapshot SQLite inside a container volume manually:
 
 ```sh
 docker compose exec flowsk flowsk db snapshot create --label pre-upgrade
@@ -264,7 +285,7 @@ docker compose exec flowsk flowsk db snapshot create --label pre-upgrade
 | `task vuln` | Run `govulncheck` vulnerability scan |
 | `task verify` | Execute full pre-commit verification pipeline |
 
-- **Continuous Integration & Multi-Arch Releases**: [.github/workflows/ci.yml](./.github/workflows/ci.yml) runs `task verify`, static cross-compilation across `linux`/`darwin`/`windows` (`amd64` + `arm64`), and the live PostgreSQL 17 Docker Compose E2E suite (`scripts/e2e-postgres.sh`); tagging `v*` triggers [.github/workflows/release.yml](./.github/workflows/release.yml) with [.goreleaser.yaml](./.goreleaser.yaml) to publish static archives and SHA-256 checksums.
+- **Continuous Integration & Multi-Arch Releases**: [.github/workflows/ci.yml](./.github/workflows/ci.yml) runs `task verify`, static cross-compilation across `linux`/`darwin`/`windows` (`amd64` + `arm64`), and the live PostgreSQL 17 Docker Compose E2E suite (`scripts/e2e-postgres.sh`); tagging `v*` triggers [.github/workflows/release.yml](./.github/workflows/release.yml) with [.goreleaser.yaml](./.goreleaser.yaml) to publish static binary archives, SHA-256 checksums, and multi-arch `linux/amd64` + `linux/arm64` Docker images to `ghcr.io/mindmain/flowsk`.
 
 ---
 
@@ -277,6 +298,6 @@ docker compose exec flowsk flowsk db snapshot create --label pre-upgrade
 - [internal/AGENTS.md](./internal/AGENTS.md) — Strict 3-layer internal package boundaries, English comment mandate, and dependency direction.
 - [internal/domain/AGENTS.md](./internal/domain/AGENTS.md) — Pure domain models, outbound `ToProto()` mappers, `tx`, and `authctx` invariants.
 - [internal/language/AGENTS.md](./internal/language/AGENTS.md) — GitHub/Linear search query parser and Cloudflare Code Mode JS SDK catalog/guide invariants.
-- [internal/adapter/AGENTS.md](./internal/adapter/AGENTS.md) — SQLite (WAL + FTS5/BM25) / PostgreSQL (GIN), `goja` Code Mode sandbox, `mdstore`, `webui`, `volume` (cross-platform advisory locks + snapshot verify/restore), client-only `localpath`, `formatter`, and RPC `client` adapters.
-- [internal/transport/AGENTS.md](./internal/transport/AGENTS.md) — ConnectRPC handlers/interceptors/SSE and Cloudflare Code Mode MCP (`stdio`/`http`) server boundaries.
-- [internal/cli/AGENTS.md](./internal/cli/AGENTS.md) — Cobra + Viper + Charm TUI dual-mode CLI tree, `status`/`board --watch`/`search`/`code`/`question`/`db snapshot`, and client-local path bindings.
+- [internal/adapter/AGENTS.md](./internal/adapter/AGENTS.md) — SQLite (WAL + FTS5/BM25) / PostgreSQL (GIN), `goja` Code Mode sandbox, `mdstore`, `webui`, `volume`, client-only `localpath`, `formatter`, RPC `client`, `registry`, `dockerctl`, `updatecheck`, and `selfupdate` adapters.
+- [internal/transport/AGENTS.md](./internal/transport/AGENTS.md) — ConnectRPC handlers (`workspace`..`sync`)/interceptors/SSE and Cloudflare Code Mode MCP (`stdio`/`http`) server boundaries.
+- [internal/cli/AGENTS.md](./internal/cli/AGENTS.md) — Cobra + Viper + Charm TUI dual-mode CLI tree, profile management (`config`), `docker`, `sync`, `update`, `status`/`board --watch`/`search`/`code`/`question`/`db snapshot`, and client-local path bindings.
