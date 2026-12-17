@@ -160,8 +160,8 @@ func TestInstallDoctorAndUninstallCommandsEndToEnd(t *testing.T) {
 	}
 
 	// 2. Run `flowsk install --yes` with ZERO provider flags -> installs ONLY into Universal (~/.agents):
-	//    Skill -> ~/.agents/skills/flowsk/SKILL.md
-	//    MCP   -> ~/.agents/mcp.json
+	//    Skills -> ~/.agents/skills/flowsk-{plan,dev,review}/SKILL.md
+	//    MCP    -> ~/.agents/mcp.json
 	{
 		root := cli.NewRootCommand(env)
 		var out bytes.Buffer
@@ -183,6 +183,11 @@ func TestInstallDoctorAndUninstallCommandsEndToEnd(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(userHome, ".codex", "config.toml")); !os.IsNotExist(err) {
 			t.Fatal("expected ~/.codex/config.toml NOT to be created when only Universal default was selected")
 		}
+		for _, skillName := range []string{skill.SkillPlanName, skill.SkillDevName, skill.SkillReviewName} {
+			if _, err := os.Stat(filepath.Join(userHome, ".agents", "skills", skillName, "SKILL.md")); err != nil {
+				t.Fatalf("expected %s/SKILL.md to be installed under ~/.agents/skills: %v", skillName, err)
+			}
+		}
 	}
 
 	// 3. Clear orphans and verify `flowsk doctor --strict` passes with 0 warnings!
@@ -200,7 +205,7 @@ func TestInstallDoctorAndUninstallCommandsEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 4. Run `flowsk uninstall --yes` -> removes both ~/.agents/skills/flowsk/SKILL.md and ~/.agents/mcp.json!
+	// 4. Run `flowsk uninstall --yes` -> removes ~/.agents/skills/flowsk-{plan,dev,review}/SKILL.md and ~/.agents/mcp.json!
 	{
 		root := cli.NewRootCommand(env)
 		var out bytes.Buffer
@@ -216,11 +221,10 @@ func TestInstallDoctorAndUninstallCommandsEndToEnd(t *testing.T) {
 		if uninst.RemovedSkillCount != 1 || uninst.RemovedMCPCount != 1 {
 			t.Fatalf("expected 1 removed skill and 1 removed MCP, got %+v", uninst)
 		}
-		if _, err := os.Stat(filepath.Join(userHome, ".agents", "skills", "flowsk-plan", "SKILL.md")); !os.IsNotExist(err) {
-			t.Fatal("expected flowsk-plan/SKILL.md to be removed after uninstall")
-		}
-		if _, err := os.Stat(filepath.Join(userHome, ".agents", "skills", "flowsk-dev", "SKILL.md")); !os.IsNotExist(err) {
-			t.Fatal("expected flowsk-dev/SKILL.md to be removed after uninstall")
+		for _, skillName := range []string{skill.SkillPlanName, skill.SkillDevName, skill.SkillReviewName} {
+			if _, err := os.Stat(filepath.Join(userHome, ".agents", "skills", skillName, "SKILL.md")); !os.IsNotExist(err) {
+				t.Fatalf("expected %s/SKILL.md to be removed after uninstall", skillName)
+			}
 		}
 		if _, err := os.Stat(filepath.Join(userHome, ".agents", "mcp.json")); !os.IsNotExist(err) {
 			t.Fatal("expected ~/.agents/mcp.json to be removed after uninstall")
@@ -244,10 +248,16 @@ func TestInstallDoctorAndUninstallCommandsEndToEnd(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(agCfgDir, "skills", "flowsk-dev"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(agCfgDir, "skills", "flowsk-review"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(agCfgDir, "skills", "flowsk-plan", "SKILL.md"), skill.EmbeddedPlanContent(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(agCfgDir, "skills", "flowsk-dev", "SKILL.md"), skill.EmbeddedDevContent(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agCfgDir, "skills", "flowsk-review", "SKILL.md"), skill.EmbeddedReviewContent(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(agCfgDir, "mcp_config.json"), []byte(`{"mcpServers":{"flowsk":{"command":"/usr/local/bin/flowsk","args":["mcp","serve","--transport","stdio"]}}}`), 0o600); err != nil {

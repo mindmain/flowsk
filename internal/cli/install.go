@@ -1,8 +1,9 @@
 // File install.go implements `flowsk install` with an interactive 3-stage Lip Gloss +
 // Bubble Tea TUI (Skill targets -> MCP server targets -> Review & Confirm) that installs
-// both the embedded Flowsk `SKILL.md` and the `flowsk` stdio MCP server together,
-// pre-selecting ONLY Universal Agents (`~/.agents/skills/flowsk/SKILL.md` and
-// `~/.agents/mcp.json`) by default while leaving all other providers optional.
+// the embedded Flowsk skill catalog (`flowsk-plan`, `flowsk-dev`, `flowsk-review`) and
+// the `flowsk` stdio MCP server together, pre-selecting ONLY Universal Agents
+// (`~/.agents/skills/flowsk-{plan,dev,review}/SKILL.md` and `~/.agents/mcp.json`) by
+// default while leaving all other providers optional.
 package cli
 
 import (
@@ -123,7 +124,7 @@ func NewInstallTUIModelWithMCP(statuses []skill.ProviderStatus, preselectedSkill
 			}
 		}
 	} else {
-		// Default: ONLY Universal Agents (~/.agents/skills/flowsk/SKILL.md) is pre-selected.
+		// Default: ONLY Universal Agents (~/.agents/skills/flowsk-{plan,dev,review}/SKILL.md) is pre-selected.
 		selectedSkill[skill.ProviderAgents] = true
 	}
 
@@ -354,7 +355,7 @@ func (m *InstallTUIModel) renderSkillStage(shortHash string) string {
 
 	var body strings.Builder
 	body.WriteString(header + "\n\n")
-	body.WriteString("Select where the Flowsk SKILL.md should be installed (Universal ~/.agents is selected by default):\n\n")
+	fmt.Fprintf(&body, "Select where Flowsk skills (%s) should be installed (Universal ~/.agents is selected by default):\n\n", skillCatalogCSV())
 
 	for i, st := range m.statuses {
 		cursor := "  "
@@ -428,7 +429,7 @@ func (m *InstallTUIModel) renderConfirmStage(shortHash string) string {
 	skillTargets := m.SelectedTargets()
 	mcpTargets := m.SelectedMCPTargets()
 
-	fmt.Fprintf(&body, "1. Global Skill (SKILL.md sha256:%s) → %d target(s):\n", shortHash, len(skillTargets))
+	fmt.Fprintf(&body, "1. Global Skills (%s/SKILL.md sha256:%s) → %d target(s):\n", skillCatalogPattern(), shortHash, len(skillTargets))
 	for _, t := range skillTargets {
 		fmt.Fprintf(&body, "   %s %-28s %s\n",
 			tuiOKStyle.Render("•"),
@@ -519,25 +520,25 @@ func newInstallCommand(opts *GlobalOptions, deps FormatterDependency) *cobra.Com
 
 	cmd := &cobra.Command{
 		Use:   "install",
-		Short: "Interactively install both the embedded Flowsk SKILL.md and Flowsk MCP server",
-		Long: `Installs or updates BOTH the embedded Flowsk operational skill ('SKILL.md', verified
-by SHA-256 hash) AND the Flowsk stdio MCP server ('flowsk mcp serve --transport stdio')
-together across your AI coding agents.
+		Short: fmt.Sprintf("Interactively install the embedded Flowsk skills (%s) and Flowsk MCP server", skillCatalogCSV()),
+		Long: fmt.Sprintf(`Installs or updates BOTH the embedded Flowsk operational skill catalog
+(%s, verified by SHA-256 catalog digest) AND the Flowsk stdio MCP
+server ('flowsk mcp serve --transport stdio') together across your AI coding agents.
 
 Default selections:
-  1. Skill: ONLY 'Universal Agents (~/.agents)' (~/.agents/skills/flowsk/SKILL.md) is
-     pre-selected by default; you can manually select additional providers if needed.
+  1. Skills: ONLY 'Universal Agents (~/.agents)' (~/.agents/skills/%s/SKILL.md)
+     is pre-selected by default; you can manually select additional providers if needed.
   2. MCP Server: ONLY 'Universal Agents (~/.agents)' (~/.agents/mcp.json) is pre-selected
      by default; you can manually select Claude Code, OpenAI Codex, Google Antigravity,
-     Gemini CLI, or Cursor to write into their respective global config files.`,
-		Example: `  # Launch interactive 3-stage TUI (Skill -> MCP -> Confirm) with Universal (~/.agents) defaults
+     Gemini CLI, or Cursor to write into their respective global config files.`, skillCatalogCSV(), skillCatalogPattern()),
+		Example: fmt.Sprintf(`  # Launch interactive 3-stage TUI (Skills -> MCP -> Confirm) with Universal (~/.agents) defaults
   flowsk install
 
-  # Non-interactive install into Universal (~/.agents/skills/flowsk/SKILL.md + ~/.agents/mcp.json)
+  # Non-interactive install into Universal (~/.agents/skills/%s/SKILL.md + ~/.agents/mcp.json)
   flowsk install --yes
 
   # Explicit Skill and MCP targets
-  flowsk install --providers agents --mcp-providers agents,codex --yes`,
+  flowsk install --providers agents --mcp-providers agents,codex --yes`, skillCatalogPattern()),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -591,8 +592,8 @@ Default selections:
 				for _, t := range chosenMCPs {
 					mcpNames = append(mcpNames, t.ID)
 				}
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Install Flowsk SKILL.md [%s] and MCP server [%s]? [y/N]: ",
-					strings.Join(skillNames, ", "), strings.Join(mcpNames, ", "))
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Install Flowsk skills (%s) [%s] and MCP server [%s]? [y/N]: ",
+					skillCatalogCSV(), strings.Join(skillNames, ", "), strings.Join(mcpNames, ", "))
 				ok, pErr := readYesConfirmation(cmd.InOrStdin())
 				if pErr != nil {
 					return pErr
@@ -679,7 +680,7 @@ Default selections:
 	flags.StringSliceVarP(&providers, "providers", "p", nil, "Comma-separated Skill provider IDs (default: agents; supported: agents, claude, codex, antigravity, gemini, cursor, all)")
 	flags.StringSliceVar(&mcpProviders, "mcp-providers", nil, "Comma-separated MCP provider IDs (default: agents; supported: agents, claude, codex, antigravity, gemini, cursor, all)")
 	flags.StringVar(&mcpCommand, "mcp-command", "", "Override executable path written into MCP client configs (defaults to resolved flowsk binary path)")
-	flags.BoolVar(&all, "all", false, "Install Flowsk SKILL.md and MCP server across all supported AI provider locations")
+	flags.BoolVar(&all, "all", false, fmt.Sprintf("Install Flowsk skills (%s) and MCP server across all supported AI provider locations", skillCatalogPattern()))
 	flags.BoolVarP(&assumeYes, "yes", "y", false, "Confirm installation without launching interactive prompts")
 	flags.StringVar(&homeDir, "home", "", "Override user home directory for global skill and MCP paths")
 	_ = flags.MarkHidden("home")
@@ -747,15 +748,15 @@ func isInteractiveTTY(in io.Reader, out io.Writer) bool {
 func renderHumanInstallSkill(w io.Writer, v InstallSkillView) error {
 	header := lipgloss.JoinHorizontal(
 		lipgloss.Center,
-		tuiTitleBadgeStyle.Render("FLOWSK INSTALLED • SKILL + MCP"),
+		tuiTitleBadgeStyle.Render("FLOWSK INSTALLED • SKILLS + MCP"),
 		"  ",
 		tuiSubtitleStyle.Render("sha256:"+skill.ShortHash(v.EmbeddedSHA256)),
 	)
 
 	var b strings.Builder
 	b.WriteString(header + "\n\n")
-	fmt.Fprintf(&b, "Skill Summary: %d installed • %d updated • %d already up-to-date\n",
-		v.InstalledCount, v.UpdatedCount, v.UnchangedCount)
+	fmt.Fprintf(&b, "Skills Summary (%s): %d installed • %d updated • %d already up-to-date\n",
+		skillCatalogCSV(), v.InstalledCount, v.UpdatedCount, v.UnchangedCount)
 	for _, it := range v.Items {
 		fmt.Fprintf(&b, "  %s  %-28s  %s\n", renderInstallActionBadge(it.Action), it.ProviderName, tuiMutedStyle.Render(it.SkillPath))
 	}
@@ -784,4 +785,33 @@ func renderInstallActionBadge(action string) string {
 	default:
 		return tuiInfoStyle.Render("= UNCHANGED")
 	}
+}
+
+func skillCatalogNames() []string {
+	cat := skill.Catalog()
+	names := make([]string, 0, len(cat))
+	for _, s := range cat {
+		names = append(names, s.Name)
+	}
+	return names
+}
+
+func skillCatalogCSV() string {
+	return strings.Join(skillCatalogNames(), ", ")
+}
+
+func skillCatalogPattern() string {
+	names := skillCatalogNames()
+	if len(names) == 0 {
+		return skill.SkillName
+	}
+	suffixes := make([]string, 0, len(names))
+	for _, n := range names {
+		rest, ok := strings.CutPrefix(n, "flowsk-")
+		if !ok || rest == "" {
+			return "{" + strings.Join(names, ",") + "}"
+		}
+		suffixes = append(suffixes, rest)
+	}
+	return "flowsk-{" + strings.Join(suffixes, ",") + "}"
 }

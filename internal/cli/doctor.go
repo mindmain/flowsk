@@ -49,12 +49,12 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Diagnose Flowsk storage, database migrations, orphan resources, MCP, and AI skill hashes",
-		Long: `Runs a comprehensive read-only health check across your Flowsk installation:
+		Long: fmt.Sprintf(`Runs a comprehensive read-only health check across your Flowsk installation:
   1. Home & Local Bindings (~/.flowsk, config.yaml, local_paths.json stale path check)
   2. Database Connectivity & Goose Schema Migrations (SQLite WAL or remote ConnectRPC)
   3. Resource Hygiene (orphan .md files & broken DB references requiring 'flowsk prune', plus archived tasks)
-  4. AI Agent Skills & Hash Verification (checks installed SKILL.md SHA-256 against the current binary)
-  5. MCP Registration Hints (checks whether detected AI harnesses reference the 'flowsk' MCP server)`,
+  4. AI Agent Skills & Hash Verification (checks installed %s/SKILL.md SHA-256 against the current binary)
+  5. MCP Registration Hints (checks whether detected AI harnesses reference the 'flowsk' MCP server)`, skillCatalogPattern()),
 		Example: `  flowsk doctor
   flowsk doctor --format json`,
 		Args: cobra.NoArgs,
@@ -307,11 +307,15 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 						upToDateCnt++
 					case st.Installed && !st.UpToDate:
 						outdatedCnt++
-						skillDetails = append(skillDetails, fmt.Sprintf("%s: outdated skill hash %s != %s (%s)",
-							st.Target.Name, skill.ShortHash(st.InstalledHash), skill.ShortHash(st.ExpectedHash), st.Target.SkillFilePath))
+						missingSuffix := ""
+						if len(st.MissingSkills) > 0 {
+							missingSuffix = fmt.Sprintf(", missing: %s", strings.Join(st.MissingSkills, ", "))
+						}
+						skillDetails = append(skillDetails, fmt.Sprintf("%s: outdated skill catalog hash %s != %s%s (%s)",
+							st.Target.Name, skill.ShortHash(st.InstalledHash), skill.ShortHash(st.ExpectedHash), missingSuffix, st.Target.SkillFilePath))
 					default:
 						missingOnDetectedCnt++
-						skillDetails = append(skillDetails, fmt.Sprintf("%s: skill not installed (%s)",
+						skillDetails = append(skillDetails, fmt.Sprintf("%s: skills not installed (%s)",
 							st.Target.Name, st.Target.SkillFilePath))
 					}
 				}
@@ -321,29 +325,29 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 					addCheck(DoctorCheckView{
 						Name:    "skills",
 						Status:  "warn",
-						Summary: fmt.Sprintf("%d outdated and %d missing skill(s) across %d detected AI provider(s) (%d up-to-date)", outdatedCnt, missingOnDetectedCnt, detectedCnt, upToDateCnt),
-						Hint:    "Run 'flowsk install' to update SKILL.md to sha256:" + skill.ShortHash(embeddedHash),
+						Summary: fmt.Sprintf("%d outdated and %d missing skill catalog(s) across %d detected AI provider(s) (%d up-to-date)", outdatedCnt, missingOnDetectedCnt, detectedCnt, upToDateCnt),
+						Hint:    fmt.Sprintf("Run 'flowsk install' to update Flowsk skills (%s) to sha256:%s", skillCatalogCSV(), skill.ShortHash(embeddedHash)),
 						Details: skillDetails,
 					})
 				case upToDateCnt == 0:
 					addCheck(DoctorCheckView{
 						Name:    "skills",
 						Status:  "warn",
-						Summary: fmt.Sprintf("Flowsk SKILL.md is not installed in any AI provider (%d provider(s) detected on machine)", detectedCnt),
-						Hint:    "Run 'flowsk install' to install the Flowsk skill into your AI coding agents",
+						Summary: fmt.Sprintf("Flowsk skills (%s) are not installed in any AI provider (%d provider(s) detected on machine)", skillCatalogCSV(), detectedCnt),
+						Hint:    "Run 'flowsk install' to install the Flowsk skill catalog into your AI coding agents",
 						Details: skillDetails,
 					})
 				case missingOnDetectedCnt > 0:
 					addCheck(DoctorCheckView{
 						Name:    "skills",
 						Status:  "ok",
-						Summary: fmt.Sprintf("%d installed skill(s) verified at sha256:%s (%d other detected provider(s) optional via 'flowsk install')", upToDateCnt, skill.ShortHash(embeddedHash), missingOnDetectedCnt),
+						Summary: fmt.Sprintf("%d installed skill catalog(s) (%s) verified at sha256:%s (%d other detected provider(s) optional via 'flowsk install')", upToDateCnt, skillCatalogPattern(), skill.ShortHash(embeddedHash), missingOnDetectedCnt),
 					})
 				default:
 					addCheck(DoctorCheckView{
 						Name:    "skills",
 						Status:  "ok",
-						Summary: fmt.Sprintf("All %d detected AI provider skill(s) verified at sha256:%s", upToDateCnt, skill.ShortHash(embeddedHash)),
+						Summary: fmt.Sprintf("All %d detected AI provider skill catalog(s) (%s) verified at sha256:%s", upToDateCnt, skillCatalogPattern(), skill.ShortHash(embeddedHash)),
 					})
 				}
 
@@ -362,7 +366,7 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 						Name:    "mcp",
 						Status:  "warn",
 						Summary: "No detected AI provider config mentions the 'flowsk' MCP server",
-						Hint:    "Run 'flowsk install' to install SKILL.md and register the 'flowsk' MCP server",
+						Hint:    fmt.Sprintf("Run 'flowsk install' to install Flowsk skills (%s) and register the 'flowsk' MCP server", skillCatalogCSV()),
 					})
 				case mcpConfiguredCnt > 0:
 					addCheck(DoctorCheckView{
@@ -394,18 +398,22 @@ func newDoctorCommand(v *viper.Viper, opts *GlobalOptions, deps doctorCommandDep
 }
 
 func resolveDoctorDBDriverAndDSN(v *viper.Viper, opts *GlobalOptions) (string, string, error) {
-	rawDriver := "sqlite"
-	if v != nil && strings.TrimSpace(v.GetString("db-driver")) != "" {
-		rawDriver = v.GetString("db-driver")
+	rawDriver := strings.TrimSpace(resolveViperString(nil, v, "db-driver"))
+	if rawDriver == "" {
+		rawDriver = "sqlite"
 	}
 	driver, err := validateDBDriver(rawDriver)
 	if err != nil {
 		return "", "", err
 	}
-	var dsn string
-	if v != nil {
-		dsn = strings.TrimSpace(v.GetString("db-dsn"))
+	var extraEnv []string
+	switch driver {
+	case "postgres":
+		extraEnv = []string{"FLOWSK_POSTGRES_DSN"}
+	case "sqlite":
+		extraEnv = []string{"FLOWSK_SQLITE_PATH"}
 	}
+	dsn := strings.TrimSpace(resolveViperString(nil, v, "db-dsn", extraEnv...))
 	if dsn == "" && driver == "sqlite" && opts != nil {
 		dsn = strings.TrimSpace(opts.DBPath)
 	}
@@ -466,7 +474,7 @@ func renderHumanDoctorReport(w io.Writer, v DoctorReportView) error {
 	}
 
 	if len(v.Skills) > 0 {
-		b.WriteString("\n" + lipgloss.NewStyle().Bold(true).Render("AI Provider Skills (expected sha256:"+skill.ShortHash(v.EmbeddedSkillSHA256)+")") + "\n")
+		b.WriteString("\n" + lipgloss.NewStyle().Bold(true).Render("AI Provider Skills ("+skillCatalogCSV()+" • expected sha256:"+skill.ShortHash(v.EmbeddedSkillSHA256)+")") + "\n")
 		for _, s := range v.Skills {
 			var statusLabel string
 			switch {

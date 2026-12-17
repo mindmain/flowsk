@@ -1,7 +1,8 @@
-// Package skill embeds Flowsk's two specialized operational AI skills
-// (`flowsk-plan` for architecture/planning and `flowsk-dev` for validation/implementation),
-// computes deterministic SHA-256 integrity digests, and manages installation,
-// legacy `flowsk` skill migration cleanup, and MCP inspection across AI providers.
+// Package skill embeds Flowsk's specialized operational AI skills
+// (`flowsk-plan` for architecture/planning, `flowsk-dev` for validation/implementation,
+// and `flowsk-review` for read-only code audit & QA gating), computes deterministic
+// SHA-256 integrity digests, and manages installation, legacy `flowsk` skill
+// migration cleanup, and MCP inspection across AI providers.
 package skill
 
 import (
@@ -21,7 +22,7 @@ import (
 const (
 	// SkillName is the canonical Flowsk MCP server key (`mcpServers.flowsk` /
 	// `[mcp_servers.flowsk]`) and the legacy single-skill folder name cleaned up
-	// automatically when installing the dual `flowsk-plan` + `flowsk-dev` skills.
+	// automatically when installing the multi-skill Flowsk catalog.
 	SkillName = "flowsk"
 
 	// SkillPlanName is the canonical directory and YAML frontmatter identifier
@@ -31,6 +32,10 @@ const (
 	// SkillDevName is the canonical directory and YAML frontmatter identifier
 	// of the Flowsk validation & implementation skill (`<SkillsDir>/flowsk-dev/SKILL.md`).
 	SkillDevName = "flowsk-dev"
+
+	// SkillReviewName is the canonical directory and YAML frontmatter identifier
+	// of the Flowsk read-only code audit & QA gate skill (`<SkillsDir>/flowsk-review/SKILL.md`).
+	SkillReviewName = "flowsk-review"
 
 	// ProviderClaude identifies Anthropic Claude Code (`~/.claude/skills`).
 	ProviderClaude = "claude"
@@ -57,6 +62,27 @@ var rawEmbeddedPlanSkill []byte
 //go:embed embed/flowsk-dev/SKILL.md
 var rawEmbeddedDevSkill []byte
 
+//go:embed embed/flowsk-review/SKILL.md
+var rawEmbeddedReviewSkill []byte
+
+// EmbeddedSkill describes one embedded Flowsk operational AI skill in the
+// binary's skill catalog along with its LF-normalized Markdown bytes and
+// deterministic SHA-256 digest.
+type EmbeddedSkill struct {
+	// Name is the canonical skill directory and YAML frontmatter identifier
+	// (e.g. "flowsk-plan", "flowsk-dev", or "flowsk-review").
+	Name string `json:"name"`
+
+	// Description summarizes when and how an AI agent activates this skill.
+	Description string `json:"description"`
+
+	// Content holds a defensive copy of the canonical LF-normalized SKILL.md bytes.
+	Content []byte `json:"content"`
+
+	// Hash is the lowercase 64-character hex SHA-256 digest of Content.
+	Hash string `json:"hash"`
+}
+
 // normalizeSkillBytes normalizes CRLF line endings to LF so SHA-256 hashes
 // remain identical across macOS, Linux, and Windows checkouts.
 func normalizeSkillBytes(b []byte) []byte {
@@ -68,6 +94,54 @@ func cloneNormalizedBytes(b []byte) []byte {
 	out := make([]byte, len(norm))
 	copy(out, norm)
 	return out
+}
+
+func extractSkillDescription(raw []byte, fallback string) string {
+	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+		return fallback
+	}
+	for _, line := range lines[1:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" {
+			break
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "description:"); ok {
+			desc := strings.TrimSpace(rest)
+			desc = strings.Trim(desc, `"'`)
+			if desc != "" {
+				return desc
+			}
+		}
+	}
+	return fallback
+}
+
+// Catalog returns the ordered, deterministic slice of embedded Flowsk operational
+// skills (`flowsk-plan`, `flowsk-dev`, `flowsk-review`) with fresh defensive copies
+// of each normalized `SKILL.md` payload.
+func Catalog() []EmbeddedSkill {
+	return []EmbeddedSkill{
+		{
+			Name:        SkillPlanName,
+			Description: extractSkillDescription(rawEmbeddedPlanSkill, "Architect strategic goals and task specs in Flowsk without editing source code."),
+			Content:     cloneNormalizedBytes(rawEmbeddedPlanSkill),
+			Hash:        ComputeHash(rawEmbeddedPlanSkill),
+		},
+		{
+			Name:        SkillDevName,
+			Description: extractSkillDescription(rawEmbeddedDevSkill, "Validate goal blueprints, claim leases, and implement Flowsk tasks in code."),
+			Content:     cloneNormalizedBytes(rawEmbeddedDevSkill),
+			Hash:        ComputeHash(rawEmbeddedDevSkill),
+		},
+		{
+			Name:        SkillReviewName,
+			Description: extractSkillDescription(rawEmbeddedReviewSkill, "Audit implemented code and git diffs against Flowsk specs without editing source code."),
+			Content:     cloneNormalizedBytes(rawEmbeddedReviewSkill),
+			Hash:        ComputeHash(rawEmbeddedReviewSkill),
+		},
+	}
 }
 
 // EmbeddedPlanContent returns a defensive copy of the canonical LF-normalized `flowsk-plan/SKILL.md` bytes.
@@ -100,17 +174,36 @@ func EmbeddedDevHash() string {
 	return ComputeHash(rawEmbeddedDevSkill)
 }
 
-// EmbeddedContent returns the combined LF-normalized bytes of both `flowsk-plan`
-// and `flowsk-dev` skill documents separated by a deterministic delimiter.
+// EmbeddedReviewContent returns a defensive copy of the canonical LF-normalized `flowsk-review/SKILL.md` bytes.
+func EmbeddedReviewContent() []byte {
+	return cloneNormalizedBytes(rawEmbeddedReviewSkill)
+}
+
+// EmbeddedReviewMarkdown returns the embedded `flowsk-review/SKILL.md` document as a UTF-8 string.
+func EmbeddedReviewMarkdown() string {
+	return string(EmbeddedReviewContent())
+}
+
+// EmbeddedReviewHash returns the lowercase hex SHA-256 digest of the embedded `flowsk-review/SKILL.md`.
+func EmbeddedReviewHash() string {
+	return ComputeHash(rawEmbeddedReviewSkill)
+}
+
+// EmbeddedContent returns the combined LF-normalized bytes of all embedded
+// Flowsk skill documents in `Catalog()` (`flowsk-plan`, `flowsk-dev`, `flowsk-review`)
+// separated by a deterministic delimiter.
 func EmbeddedContent() []byte {
 	var buf bytes.Buffer
-	buf.Write(normalizeSkillBytes(rawEmbeddedPlanSkill))
-	buf.WriteString("\n---\n")
-	buf.Write(normalizeSkillBytes(rawEmbeddedDevSkill))
+	for i, s := range Catalog() {
+		if i > 0 {
+			buf.WriteString("\n---\n")
+		}
+		buf.Write(s.Content)
+	}
 	return buf.Bytes()
 }
 
-// EmbeddedMarkdown returns the combined `flowsk-plan` and `flowsk-dev` skill documents as a UTF-8 string.
+// EmbeddedMarkdown returns the combined Flowsk skill catalog documents as a UTF-8 string.
 func EmbeddedMarkdown() string {
 	return string(EmbeddedContent())
 }
@@ -122,7 +215,8 @@ func ComputeHash(content []byte) string {
 }
 
 // ComputeBundleHash computes the canonical lowercase 64-character hex SHA-256
-// digest over the ordered (`flowsk-plan`, `flowsk-dev`) skill pair.
+// digest over the legacy ordered (`flowsk-plan`, `flowsk-dev`) skill pair.
+// Preserved for backward compatibility; catalog callers should use ComputeCatalogHash.
 func ComputeBundleHash(planContent, devContent []byte) string {
 	var buf bytes.Buffer
 	buf.WriteString("flowsk-plan:")
@@ -133,10 +227,38 @@ func ComputeBundleHash(planContent, devContent []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// EmbeddedHash returns the lowercase hex SHA-256 bundle digest of the binary's
-// embedded `flowsk-plan` and `flowsk-dev` skills.
+// ComputeCatalogHash computes the canonical lowercase 64-character hex SHA-256
+// digest over a map of skill names to `SKILL.md` byte payloads by iterating sorted
+// skill names deterministically.
+func ComputeCatalogHash(contents map[string][]byte) string {
+	names := make([]string, 0, len(contents))
+	for name := range contents {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	var buf bytes.Buffer
+	for i, name := range names {
+		if i > 0 {
+			buf.WriteString("\n---\n")
+		}
+		buf.WriteString(name)
+		buf.WriteByte(':')
+		buf.Write(normalizeSkillBytes(contents[name]))
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return hex.EncodeToString(sum[:])
+}
+
+// EmbeddedHash returns the lowercase hex SHA-256 catalog digest across all
+// embedded Flowsk skills in `Catalog()`.
 func EmbeddedHash() string {
-	return ComputeBundleHash(rawEmbeddedPlanSkill, rawEmbeddedDevSkill)
+	cat := Catalog()
+	contents := make(map[string][]byte, len(cat))
+	for _, s := range cat {
+		contents[s.Name] = s.Content
+	}
+	return ComputeCatalogHash(contents)
 }
 
 // ShortHash truncates a hex SHA-256 digest to 12 characters for compact terminal badges.
@@ -148,8 +270,9 @@ func ShortHash(hash string) string {
 	return trimmed[:12]
 }
 
-// ProviderTarget describes one AI coding agent's global skill installation target
-// (`flowsk-plan` + `flowsk-dev`) and optional MCP configuration file location.
+// ProviderTarget describes one AI coding agent's global skill catalog installation
+// target (`flowsk-plan`, `flowsk-dev`, `flowsk-review`) and optional MCP configuration
+// file location.
 type ProviderTarget struct {
 	// ID is the stable CLI flag slug (e.g. "claude", "codex", "antigravity", "gemini", "agents", "cursor").
 	ID string `json:"id"`
@@ -166,7 +289,7 @@ type ProviderTarget struct {
 	// LegacyHomeMarkerDir is an optional pre-migration root user directory also checked during provider detection.
 	LegacyHomeMarkerDir string `json:"legacy_home_marker_dir,omitempty"`
 
-	// SkillsDir is the provider's global skills parent folder (`<SkillsDir>/flowsk-{plan,dev}/SKILL.md`).
+	// SkillsDir is the provider's global skills parent folder (`<SkillsDir>/flowsk-{plan,dev,review}/SKILL.md`).
 	SkillsDir string `json:"skills_dir"`
 
 	// SkillPlanFilePath is the exact destination path of `<SkillsDir>/flowsk-plan/SKILL.md`.
@@ -175,7 +298,14 @@ type ProviderTarget struct {
 	// SkillDevFilePath is the exact destination path of `<SkillsDir>/flowsk-dev/SKILL.md`.
 	SkillDevFilePath string `json:"skill_dev_file_path"`
 
-	// SkillFilePath is the display/summary path pattern (`<SkillsDir>/flowsk-{plan,dev}/SKILL.md`).
+	// SkillReviewFilePath is the exact destination path of `<SkillsDir>/flowsk-review/SKILL.md`.
+	SkillReviewFilePath string `json:"skill_review_file_path"`
+
+	// SkillPaths maps each canonical catalog skill name (e.g. "flowsk-plan",
+	// "flowsk-dev", "flowsk-review") to its exact destination `SKILL.md` path on disk.
+	SkillPaths map[string]string `json:"skill_paths,omitempty"`
+
+	// SkillFilePath is the display/summary path pattern (`<SkillsDir>/flowsk-{plan,dev,review}/SKILL.md`).
 	SkillFilePath string `json:"skill_file_path"`
 
 	// LegacySkillFilePaths lists pre-migration single-skill (`<SkillsDir>/flowsk/SKILL.md`)
@@ -203,8 +333,9 @@ func (p ProviderTarget) SupportsMCP() bool {
 	return strings.TrimSpace(p.MCPConfigPath) != "" && strings.TrimSpace(p.MCPFormat) != ""
 }
 
-// ProviderStatus reports the live installation, SHA-256 integrity, and MCP registration
-// state of the `flowsk-plan` + `flowsk-dev` skill pair for one AI provider.
+// ProviderStatus reports the live installation, SHA-256 catalog integrity, and MCP
+// registration state of Flowsk's embedded skill catalog (`flowsk-plan`, `flowsk-dev`,
+// `flowsk-review`) for one AI provider.
 type ProviderStatus struct {
 	// Target holds the resolved provider metadata and paths.
 	Target ProviderTarget `json:"target"`
@@ -212,17 +343,23 @@ type ProviderStatus struct {
 	// Detected is true when the provider's HomeMarkerDir, SkillsDir, or secondary profile directory exists on the machine.
 	Detected bool `json:"detected"`
 
-	// Installed is true when `flowsk-plan`, `flowsk-dev`, or a legacy `flowsk` skill exists on disk.
+	// Installed is true when any catalog skill (`flowsk-plan`, `flowsk-dev`, `flowsk-review`) or a legacy `flowsk` skill exists on disk.
 	Installed bool `json:"installed"`
 
-	// InstalledHash is the hex SHA-256 bundle digest of the installed skills (empty when Installed is false).
+	// InstalledHash is the hex SHA-256 catalog digest of the installed skills (empty when Installed is false).
 	InstalledHash string `json:"installed_hash,omitempty"`
 
-	// ExpectedHash is the hex SHA-256 bundle digest of the current binary's embedded `flowsk-plan` + `flowsk-dev` skills.
+	// ExpectedHash is the hex SHA-256 catalog digest of the current binary's embedded skill catalog.
 	ExpectedHash string `json:"expected_hash"`
 
-	// UpToDate is true when both `flowsk-plan` and `flowsk-dev` match the embedded hashes and no obsolete legacy `flowsk` skill remains.
+	// UpToDate is true when every skill in `Catalog()` exists on disk with a matching SHA-256 digest and no obsolete legacy `flowsk` skill remains.
 	UpToDate bool `json:"up_to_date"`
+
+	// InstalledSkills lists the canonical catalog skill names currently present on disk in catalog order.
+	InstalledSkills []string `json:"installed_skills,omitempty"`
+
+	// MissingSkills lists the canonical catalog skill names missing from disk in catalog order.
+	MissingSkills []string `json:"missing_skills,omitempty"`
 
 	// MCPConfigured reports whether the provider's primary MCP config file exists and mentions "flowsk".
 	MCPConfigured bool `json:"mcp_configured"`
@@ -235,22 +372,22 @@ type ProviderStatus struct {
 	UnsyncedMCPPaths []string `json:"unsynced_mcp_paths,omitempty"`
 }
 
-// InstallResult summarizes an atomic `flowsk-plan` + `flowsk-dev` skill installation to one ProviderTarget.
+// InstallResult summarizes an atomic Flowsk skill catalog installation to one ProviderTarget.
 type InstallResult struct {
 	// Target is the destination provider target.
 	Target ProviderTarget `json:"target"`
 
-	// Action is "installed" (new skill pair), "updated" (hash changed or legacy migrated), or "unchanged" (both hashes matched).
+	// Action is "installed" (fresh catalog install), "updated" (hash changed, missing skills restored, or legacy migrated), or "unchanged" (all catalog hashes matched).
 	Action string `json:"action"`
 
-	// SHA256 is the verified bundle SHA-256 digest on disk.
+	// SHA256 is the verified catalog SHA-256 digest on disk.
 	SHA256 string `json:"sha256"`
 
-	// PreviousSHA256 holds the prior bundle/file SHA-256 when Action == "updated".
+	// PreviousSHA256 holds the prior catalog/file SHA-256 when Action == "updated".
 	PreviousSHA256 string `json:"previous_sha256,omitempty"`
 }
 
-// UninstallResult summarizes removing `flowsk-plan` and `flowsk-dev` (plus legacy `flowsk`) from one ProviderTarget.
+// UninstallResult summarizes removing all Flowsk catalog skills (plus legacy `flowsk`) from one ProviderTarget.
 type UninstallResult struct {
 	// Target is the inspected provider target.
 	Target ProviderTarget `json:"target"`
@@ -271,6 +408,7 @@ func SupportedProviders(homeDir string) ([]ProviderTarget, error) {
 		home = resolved
 	}
 	home = filepath.Clean(home)
+	cat := Catalog()
 
 	mk := func(id, name, desc, markerRel, skillsRel, mcpRel, mcpFmt string) ProviderTarget {
 		skillsDir := filepath.Join(home, skillsRel)
@@ -278,17 +416,21 @@ func SupportedProviders(homeDir string) ([]ProviderTarget, error) {
 		if mcpRel != "" {
 			mcpPath = filepath.Join(home, mcpRel)
 		}
-		planPath := filepath.Join(skillsDir, SkillPlanName, "SKILL.md")
-		devPath := filepath.Join(skillsDir, SkillDevName, "SKILL.md")
+		skillPaths := make(map[string]string, len(cat))
+		for _, s := range cat {
+			skillPaths[s.Name] = filepath.Join(skillsDir, s.Name, "SKILL.md")
+		}
 		return ProviderTarget{
-			ID:                id,
-			Name:              name,
-			Description:       desc,
-			HomeMarkerDir:     filepath.Join(home, markerRel),
-			SkillsDir:         skillsDir,
-			SkillPlanFilePath: planPath,
-			SkillDevFilePath:  devPath,
-			SkillFilePath:     filepath.Join(skillsDir, "flowsk-{plan,dev}", "SKILL.md"),
+			ID:                  id,
+			Name:                name,
+			Description:         desc,
+			HomeMarkerDir:       filepath.Join(home, markerRel),
+			SkillsDir:           skillsDir,
+			SkillPlanFilePath:   skillPaths[SkillPlanName],
+			SkillDevFilePath:    skillPaths[SkillDevName],
+			SkillReviewFilePath: skillPaths[SkillReviewName],
+			SkillPaths:          skillPaths,
+			SkillFilePath:       filepath.Join(skillsDir, "flowsk-{plan,dev,review}", "SKILL.md"),
 			LegacySkillFilePaths: []string{
 				filepath.Join(skillsDir, SkillName, "SKILL.md"),
 			},
@@ -300,7 +442,7 @@ func SupportedProviders(homeDir string) ([]ProviderTarget, error) {
 	antigravityTarget := mk(
 		ProviderAntigravity,
 		"Google Antigravity",
-		"~/.gemini/config/skills/flowsk-{plan,dev}/SKILL.md",
+		"~/.gemini/config/skills/flowsk-{plan,dev,review}/SKILL.md",
 		filepath.Join(".gemini", "config"),
 		filepath.Join(".gemini", "config", "skills"),
 		filepath.Join(".gemini", "config", "mcp_config.json"),
@@ -309,19 +451,22 @@ func SupportedProviders(homeDir string) ([]ProviderTarget, error) {
 	antigravityTarget.LegacyHomeMarkerDir = filepath.Join(home, ".gemini", "antigravity")
 	antigravityTarget.LegacySkillFilePaths = append(antigravityTarget.LegacySkillFilePaths,
 		filepath.Join(home, ".gemini", "antigravity", "skills", SkillName, "SKILL.md"),
-		filepath.Join(home, ".gemini", "antigravity", "skills", SkillPlanName, "SKILL.md"),
-		filepath.Join(home, ".gemini", "antigravity", "skills", SkillDevName, "SKILL.md"),
 	)
+	for _, s := range cat {
+		antigravityTarget.LegacySkillFilePaths = append(antigravityTarget.LegacySkillFilePaths,
+			filepath.Join(home, ".gemini", "antigravity", "skills", s.Name, "SKILL.md"),
+		)
+	}
 	antigravityTarget.LegacyMCPConfigPath = filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
 	antigravityTarget.SecondaryMCPConfigPaths = discoverAntigravityT3MCPConfigPaths(home)
 
 	return []ProviderTarget{
-		mk(ProviderAgents, "Universal Agents (~/.agents)", "~/.agents/skills/flowsk-{plan,dev}/SKILL.md", ".agents", filepath.Join(".agents", "skills"), filepath.Join(".agents", "mcp.json"), MCPFormatJSON),
-		mk(ProviderClaude, "Claude Code", "~/.claude/skills/flowsk-{plan,dev}/SKILL.md", ".claude", filepath.Join(".claude", "skills"), ".claude.json", MCPFormatJSON),
-		mk(ProviderCodex, "OpenAI Codex", "~/.codex/skills/flowsk-{plan,dev}/SKILL.md", ".codex", filepath.Join(".codex", "skills"), filepath.Join(".codex", "config.toml"), MCPFormatTOML),
+		mk(ProviderAgents, "Universal Agents (~/.agents)", "~/.agents/skills/flowsk-{plan,dev,review}/SKILL.md", ".agents", filepath.Join(".agents", "skills"), filepath.Join(".agents", "mcp.json"), MCPFormatJSON),
+		mk(ProviderClaude, "Claude Code", "~/.claude/skills/flowsk-{plan,dev,review}/SKILL.md", ".claude", filepath.Join(".claude", "skills"), ".claude.json", MCPFormatJSON),
+		mk(ProviderCodex, "OpenAI Codex", "~/.codex/skills/flowsk-{plan,dev,review}/SKILL.md", ".codex", filepath.Join(".codex", "skills"), filepath.Join(".codex", "config.toml"), MCPFormatTOML),
 		antigravityTarget,
-		mk(ProviderGemini, "Gemini CLI", "~/.gemini/skills/flowsk-{plan,dev}/SKILL.md", filepath.Join(".gemini", "skills"), filepath.Join(".gemini", "skills"), filepath.Join(".gemini", "settings.json"), MCPFormatJSON),
-		mk(ProviderCursor, "Cursor", "~/.cursor/skills/flowsk-{plan,dev}/SKILL.md", ".cursor", filepath.Join(".cursor", "skills"), filepath.Join(".cursor", "mcp.json"), MCPFormatJSON),
+		mk(ProviderGemini, "Gemini CLI", "~/.gemini/skills/flowsk-{plan,dev,review}/SKILL.md", filepath.Join(".gemini", "skills"), filepath.Join(".gemini", "skills"), filepath.Join(".gemini", "settings.json"), MCPFormatJSON),
+		mk(ProviderCursor, "Cursor", "~/.cursor/skills/flowsk-{plan,dev,review}/SKILL.md", ".cursor", filepath.Join(".cursor", "skills"), filepath.Join(".cursor", "mcp.json"), MCPFormatJSON),
 	}, nil
 }
 
@@ -360,24 +505,47 @@ func ResolveProvidersByIDs(homeDir string, ids []string) ([]ProviderTarget, erro
 	return selected, nil
 }
 
-func resolveTargetSkillPairPaths(target ProviderTarget) (string, string, error) {
-	planPath := strings.TrimSpace(target.SkillPlanFilePath)
-	devPath := strings.TrimSpace(target.SkillDevFilePath)
-	if planPath == "" && strings.TrimSpace(target.SkillsDir) != "" {
-		planPath = filepath.Join(target.SkillsDir, SkillPlanName, "SKILL.md")
+func resolveTargetSkillPaths(target ProviderTarget) (map[string]string, error) {
+	cat := Catalog()
+	paths := make(map[string]string, len(cat))
+	skillsDir := strings.TrimSpace(target.SkillsDir)
+
+	explicitPath := func(skillName string) string {
+		switch skillName {
+		case SkillPlanName:
+			return strings.TrimSpace(target.SkillPlanFilePath)
+		case SkillDevName:
+			return strings.TrimSpace(target.SkillDevFilePath)
+		case SkillReviewName:
+			return strings.TrimSpace(target.SkillReviewFilePath)
+		default:
+			return ""
+		}
 	}
-	if devPath == "" && strings.TrimSpace(target.SkillsDir) != "" {
-		devPath = filepath.Join(target.SkillsDir, SkillDevName, "SKILL.md")
+
+	for _, s := range cat {
+		p := ""
+		if target.SkillPaths != nil {
+			p = strings.TrimSpace(target.SkillPaths[s.Name])
+		}
+		if p == "" {
+			p = explicitPath(s.Name)
+		}
+		if p == "" && skillsDir != "" {
+			p = filepath.Join(skillsDir, s.Name, "SKILL.md")
+		}
+		if p == "" {
+			return nil, fmt.Errorf("provider skill path for %q must not be empty", s.Name)
+		}
+		paths[s.Name] = filepath.Clean(p)
 	}
-	if planPath == "" || devPath == "" {
-		return "", "", errors.New("provider skill_plan_file_path and skill_dev_file_path must not be empty")
-	}
-	return planPath, devPath, nil
+	return paths, nil
 }
 
-// InspectProvider checks whether target is detected on disk, whether both
-// `flowsk-plan/SKILL.md` and `flowsk-dev/SKILL.md` are installed and match
-// EmbeddedHash(), and whether its MCP config references `flowsk`.
+// InspectProvider checks whether target is detected on disk, whether every
+// skill in `Catalog()` is installed and matches its SHA-256 digest (and
+// `EmbeddedHash()`), whether obsolete legacy `flowsk/SKILL.md` files remain,
+// and whether its MCP config references `flowsk`.
 func InspectProvider(target ProviderTarget) ProviderStatus {
 	expected := EmbeddedHash()
 	st := ProviderStatus{
@@ -385,20 +553,22 @@ func InspectProvider(target ProviderTarget) ProviderStatus {
 		ExpectedHash: expected,
 	}
 
-	planPath, devPath, _ := resolveTargetSkillPairPaths(target)
+	cat := Catalog()
+	skillPaths, pathErr := resolveTargetSkillPaths(target)
 
 	legacyInSkillsDir := ""
 	if strings.TrimSpace(target.SkillsDir) != "" {
 		legacyInSkillsDir = filepath.Join(target.SkillsDir, SkillName, "SKILL.md")
 	}
 
-	hasAnyLegacy := false
+	firstLegacyPath := ""
 	for _, lp := range target.LegacySkillFilePaths {
 		if lp != "" && fileExists(lp) {
-			hasAnyLegacy = true
+			firstLegacyPath = lp
 			break
 		}
 	}
+	hasAnyLegacy := firstLegacyPath != ""
 
 	if dirExists(target.HomeMarkerDir) ||
 		dirExists(target.LegacyHomeMarkerDir) ||
@@ -409,33 +579,53 @@ func InspectProvider(target ProviderTarget) ProviderStatus {
 		st.Detected = true
 	}
 
-	planData, planErr := os.ReadFile(planPath)
-	devData, devErr := os.ReadFile(devPath)
 	legacySameDirExists := legacyInSkillsDir != "" && fileExists(legacyInSkillsDir)
+	legacyPresent := legacySameDirExists || hasAnyLegacy
+
+	installedContents := make(map[string][]byte, len(cat))
+	allHashesMatch := true
+	for _, s := range cat {
+		if pathErr != nil {
+			allHashesMatch = false
+			st.MissingSkills = append(st.MissingSkills, s.Name)
+			continue
+		}
+		p := skillPaths[s.Name]
+		data, readErr := os.ReadFile(p)
+		if readErr != nil {
+			allHashesMatch = false
+			st.MissingSkills = append(st.MissingSkills, s.Name)
+			continue
+		}
+		installedContents[s.Name] = data
+		st.InstalledSkills = append(st.InstalledSkills, s.Name)
+		if ComputeHash(data) != s.Hash {
+			allHashesMatch = false
+		}
+	}
 
 	switch {
-	case planErr == nil && devErr == nil:
+	case len(installedContents) == len(cat):
 		st.Detected = true
 		st.Installed = true
-		st.InstalledHash = ComputeBundleHash(planData, devData)
-		st.UpToDate = st.InstalledHash == expected && !legacySameDirExists
-		if legacySameDirExists && st.InstalledHash == expected {
-			// Surface a distinct hash marker when an obsolete single `flowsk/SKILL.md` still coexists.
-			st.InstalledHash = ComputeHash(append(planData, byte('!')))
+		st.InstalledHash = ComputeCatalogHash(installedContents)
+		st.UpToDate = allHashesMatch && st.InstalledHash == expected && !legacyPresent
+		if legacyPresent && st.InstalledHash == expected {
+			// Surface a distinct hash marker when an obsolete legacy skill still coexists.
+			st.InstalledHash = ComputeHash([]byte(expected + "!legacy"))
 		}
-	case planErr == nil:
+	case len(installedContents) > 0:
 		st.Detected = true
 		st.Installed = true
-		st.InstalledHash = ComputeHash(planData)
+		st.InstalledHash = ComputeCatalogHash(installedContents)
 		st.UpToDate = false
-	case devErr == nil:
-		st.Detected = true
-		st.Installed = true
-		st.InstalledHash = ComputeHash(devData)
-		st.UpToDate = false
-	case legacySameDirExists:
-		// Pre-split `<SkillsDir>/flowsk/SKILL.md` inside the canonical skills directory counts as an outdated install so `flowsk install` / `doctor` upgrades it cleanly.
-		legacyBytes, _ := os.ReadFile(legacyInSkillsDir)
+	case legacyPresent:
+		// Pre-split `<SkillsDir>/flowsk/SKILL.md` or legacy Antigravity skill counts as an outdated install so `flowsk install` / `doctor` upgrades it cleanly.
+		legacyPath := firstLegacyPath
+		if legacySameDirExists {
+			legacyPath = legacyInSkillsDir
+		}
+		legacyBytes, _ := os.ReadFile(legacyPath)
 		st.Detected = true
 		st.Installed = true
 		st.InstalledHash = ComputeHash(legacyBytes)
@@ -534,53 +724,58 @@ func writeVerifiedSkillFile(destPath string, payload []byte, expectedHash string
 	return nil
 }
 
-// InstallToProvider atomically writes both `flowsk-plan/SKILL.md` and `flowsk-dev/SKILL.md`
-// to `target`, verifies their persisted SHA-256 digests, and removes any legacy
-// single `flowsk/SKILL.md` files cleanly.
+// InstallToProvider atomically writes every skill in `Catalog()` to `target`,
+// verifies their persisted SHA-256 digests and aggregate catalog hash, and
+// removes any legacy `flowsk/SKILL.md` or obsolete provider skill files cleanly.
 func InstallToProvider(target ProviderTarget) (InstallResult, error) {
-	planPath, devPath, err := resolveTargetSkillPairPaths(target)
+	cat := Catalog()
+	skillPaths, err := resolveTargetSkillPaths(target)
 	if err != nil {
 		return InstallResult{}, err
 	}
 
-	expectedBundle := EmbeddedHash()
-	planPayload := EmbeddedPlanContent()
-	devPayload := EmbeddedDevContent()
-	expectedPlanHash := EmbeddedPlanHash()
-	expectedDevHash := EmbeddedDevHash()
+	canonicalPaths := make([]string, 0, len(cat))
+	for _, s := range cat {
+		canonicalPaths = append(canonicalPaths, skillPaths[s.Name])
+	}
 
+	expectedCatalogHash := EmbeddedHash()
 	priorStatus := InspectProvider(target)
 	prevHash := priorStatus.InstalledHash
 
 	if priorStatus.Installed && priorStatus.UpToDate {
-		removeLegacySkillFiles(target.LegacySkillFilePaths, planPath, devPath)
+		removeLegacySkillFiles(target.LegacySkillFilePaths, canonicalPaths...)
 		return InstallResult{
 			Target: target,
 			Action: "unchanged",
-			SHA256: expectedBundle,
+			SHA256: expectedCatalogHash,
 		}, nil
 	}
 
-	if err := writeVerifiedSkillFile(planPath, planPayload, expectedPlanHash); err != nil {
-		return InstallResult{}, err
-	}
-	if err := writeVerifiedSkillFile(devPath, devPayload, expectedDevHash); err != nil {
-		return InstallResult{}, err
+	for _, s := range cat {
+		if err := writeVerifiedSkillFile(skillPaths[s.Name], s.Content, s.Hash); err != nil {
+			return InstallResult{}, err
+		}
 	}
 
-	removedLegacy := removeLegacySkillFiles(target.LegacySkillFilePaths, planPath, devPath)
+	removedLegacy := removeLegacySkillFiles(target.LegacySkillFilePaths, canonicalPaths...)
 
-	planWritten, err := os.ReadFile(planPath)
-	if err != nil {
-		return InstallResult{}, fmt.Errorf("verify installed plan skill %s: %w", planPath, err)
+	writtenContents := make(map[string][]byte, len(cat))
+	for _, s := range cat {
+		destPath := skillPaths[s.Name]
+		written, rErr := os.ReadFile(destPath)
+		if rErr != nil {
+			return InstallResult{}, fmt.Errorf("verify installed skill %s (%s): %w", s.Name, destPath, rErr)
+		}
+		if gotHash := ComputeHash(written); gotHash != s.Hash {
+			return InstallResult{}, fmt.Errorf("installed skill %s hash mismatch at %s: got %s, expected %s", s.Name, destPath, gotHash, s.Hash)
+		}
+		writtenContents[s.Name] = written
 	}
-	devWritten, err := os.ReadFile(devPath)
-	if err != nil {
-		return InstallResult{}, fmt.Errorf("verify installed dev skill %s: %w", devPath, err)
-	}
-	gotBundle := ComputeBundleHash(planWritten, devWritten)
-	if gotBundle != expectedBundle {
-		return InstallResult{}, fmt.Errorf("installed skill bundle hash mismatch: got %s, expected %s", gotBundle, expectedBundle)
+
+	gotCatalogHash := ComputeCatalogHash(writtenContents)
+	if gotCatalogHash != expectedCatalogHash {
+		return InstallResult{}, fmt.Errorf("installed skill catalog hash mismatch: got %s, expected %s", gotCatalogHash, expectedCatalogHash)
 	}
 
 	action := "installed"
@@ -590,25 +785,29 @@ func InstallToProvider(target ProviderTarget) (InstallResult, error) {
 	return InstallResult{
 		Target:         target,
 		Action:         action,
-		SHA256:         gotBundle,
+		SHA256:         gotCatalogHash,
 		PreviousSHA256: prevHash,
 	}, nil
 }
 
-// UninstallFromProvider removes `<SkillsDir>/flowsk-plan/SKILL.md` and
-// `<SkillsDir>/flowsk-dev/SKILL.md` (plus any pre-migration `LegacySkillFilePaths`)
-// and cleans up empty Flowsk skill directories without touching sibling skills.
+// UninstallFromProvider removes every skill in `Catalog()` (plus any pre-migration
+// `LegacySkillFilePaths`) from `target` and cleans up empty Flowsk skill directories
+// without touching sibling skills.
 func UninstallFromProvider(target ProviderTarget) (UninstallResult, error) {
-	planPath, devPath, err := resolveTargetSkillPairPaths(target)
+	cat := Catalog()
+	skillPaths, err := resolveTargetSkillPaths(target)
 	if err != nil {
 		return UninstallResult{}, err
 	}
 
+	canonicalPaths := make([]string, 0, len(cat))
 	removedCanonical := false
-	for _, p := range []string{planPath, devPath} {
+	for _, s := range cat {
+		p := skillPaths[s.Name]
+		canonicalPaths = append(canonicalPaths, p)
 		if rmErr := os.Remove(p); rmErr != nil {
 			if !errors.Is(rmErr, os.ErrNotExist) {
-				return UninstallResult{}, fmt.Errorf("remove skill %s: %w", p, rmErr)
+				return UninstallResult{}, fmt.Errorf("remove skill %s (%s): %w", s.Name, p, rmErr)
 			}
 		} else {
 			removedCanonical = true
@@ -620,7 +819,7 @@ func UninstallFromProvider(target ProviderTarget) (UninstallResult, error) {
 	if strings.TrimSpace(target.SkillsDir) != "" {
 		legacyPaths = append(legacyPaths, filepath.Join(target.SkillsDir, SkillName, "SKILL.md"))
 	}
-	removedLegacy := removeLegacySkillFiles(legacyPaths, planPath, devPath)
+	removedLegacy := removeLegacySkillFiles(legacyPaths, canonicalPaths...)
 
 	if !removedCanonical && !removedLegacy {
 		return UninstallResult{

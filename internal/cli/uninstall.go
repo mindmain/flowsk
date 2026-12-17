@@ -1,6 +1,7 @@
 // File uninstall.go implements `flowsk uninstall` with an interactive 3-stage
 // Lip Gloss + Bubble Tea TUI (Remove Skills -> Remove MCP Server -> Confirm)
-// that cleanly removes installed Flowsk `SKILL.md` files and `flowsk` MCP server
+// that cleanly removes installed Flowsk catalog skills (`flowsk-plan`,
+// `flowsk-dev`, `flowsk-review`, plus legacy `flowsk`) and `flowsk` MCP server
 // entries without disturbing other skills, MCP servers, comments, or symlinks.
 package cli
 
@@ -284,7 +285,7 @@ func (m *UninstallTUIModel) renderSkillStage() string {
 
 	var body strings.Builder
 	body.WriteString(header + "\n\n")
-	body.WriteString("Select the Flowsk SKILL.md installations to remove (currently installed ones are pre-selected):\n\n")
+	fmt.Fprintf(&body, "Select the Flowsk skill installations (%s) to remove (currently installed ones are pre-selected):\n\n", skillCatalogCSV())
 
 	for i, st := range m.statuses {
 		cursor := "  "
@@ -368,7 +369,7 @@ func (m *UninstallTUIModel) renderConfirmStage() string {
 	skillTargets := m.SelectedTargets()
 	mcpTargets := m.SelectedMCPTargets()
 
-	fmt.Fprintf(&body, "1. Remove Global Skill (SKILL.md) → %d target(s):\n", len(skillTargets))
+	fmt.Fprintf(&body, "1. Remove Global Skills (%s/SKILL.md) → %d target(s):\n", skillCatalogPattern(), len(skillTargets))
 	if len(skillTargets) == 0 {
 		fmt.Fprintf(&body, "   %s\n", tuiMutedStyle.Render("(none selected)"))
 	}
@@ -426,13 +427,14 @@ func newUninstallCommand(opts *GlobalOptions, deps FormatterDependency) *cobra.C
 
 	cmd := &cobra.Command{
 		Use:   "uninstall",
-		Short: "Interactively remove installed Flowsk SKILL.md files and Flowsk MCP server entries",
-		Long: `Removes installed Flowsk operational skills ('SKILL.md') and deregisters the
-'flowsk' stdio MCP server from AI client configurations without modifying any
-other skills, MCP servers, user settings, comments, or symbolic links.
+		Short: fmt.Sprintf("Interactively remove installed Flowsk skills (%s) and Flowsk MCP server entries", skillCatalogCSV()),
+		Long: fmt.Sprintf(`Removes installed Flowsk operational skills (%s, plus any
+legacy 'flowsk' skill) and deregisters the 'flowsk' stdio MCP server from AI client
+configurations without modifying any other skills, MCP servers, user settings,
+comments, or symbolic links.
 
-By default, 'flowsk uninstall' pre-selects every provider where Flowsk SKILL.md
-or Flowsk MCP is currently installed.`,
+By default, 'flowsk uninstall' pre-selects every provider where Flowsk skills
+or Flowsk MCP is currently installed.`, skillCatalogCSV()),
 		Example: `  # Launch interactive 3-stage TUI pre-selecting all currently installed Skills & MCPs
   flowsk uninstall
 
@@ -531,8 +533,8 @@ or Flowsk MCP is currently installed.`,
 				for _, t := range chosenMCPs {
 					mcpNames = append(mcpNames, t.ID)
 				}
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Remove Flowsk SKILL.md [%s] and MCP server [%s]? [y/N]: ",
-					strings.Join(skillNames, ", "), strings.Join(mcpNames, ", "))
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Remove Flowsk skills (%s) [%s] and MCP server [%s]? [y/N]: ",
+					skillCatalogCSV(), strings.Join(skillNames, ", "), strings.Join(mcpNames, ", "))
 				ok, pErr := readYesConfirmation(cmd.InOrStdin())
 				if pErr != nil {
 					return pErr
@@ -590,7 +592,7 @@ or Flowsk MCP is currently installed.`,
 	flags := cmd.Flags()
 	flags.StringSliceVarP(&providers, "providers", "p", nil, "Comma-separated Skill provider IDs to remove (agents, claude, codex, antigravity, gemini, cursor, all)")
 	flags.StringSliceVar(&mcpProviders, "mcp-providers", nil, "Comma-separated MCP provider IDs to remove (agents, claude, codex, antigravity, gemini, cursor, all)")
-	flags.BoolVar(&all, "all", false, "Check and remove Flowsk SKILL.md and MCP server across all supported providers")
+	flags.BoolVar(&all, "all", false, fmt.Sprintf("Check and remove Flowsk skills (%s) and MCP server across all supported providers", skillCatalogPattern()))
 	flags.BoolVarP(&assumeYes, "yes", "y", false, "Confirm removal without launching interactive prompts")
 	flags.StringVar(&homeDir, "home", "", "Override user home directory for global skill and MCP paths")
 	_ = flags.MarkHidden("home")
@@ -598,13 +600,13 @@ or Flowsk MCP is currently installed.`,
 }
 
 func renderHumanUninstallSkill(w io.Writer, v UninstallSkillView) error {
-	header := tuiActiveCancelBtnStyle.Render("FLOWSK UNINSTALLED • SKILL + MCP")
+	header := tuiActiveCancelBtnStyle.Render("FLOWSK UNINSTALLED • SKILLS + MCP")
 
 	var b strings.Builder
 	b.WriteString(header + "\n\n")
 
 	if len(v.SkillItems) == 0 && len(v.MCPItems) == 0 {
-		b.WriteString(tuiInfoStyle.Render("• CLEAN") + "  No Flowsk SKILL.md or MCP server entries were installed.\n")
+		fmt.Fprintf(&b, "%s  No Flowsk skills (%s) or MCP server entries were installed.\n", tuiInfoStyle.Render("• CLEAN"), skillCatalogCSV())
 		_, err := io.WriteString(w, tuiCardStyle.Render(strings.TrimRight(b.String(), "\n"))+"\n")
 		return err
 	}

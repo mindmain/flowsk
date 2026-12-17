@@ -5,10 +5,12 @@
 package skill_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,8 +21,9 @@ import (
 func TestEmbeddedSkillIntegrityAndContent(t *testing.T) {
 	planMD := skill.EmbeddedPlanMarkdown()
 	devMD := skill.EmbeddedDevMarkdown()
-	if len(planMD) < 200 || len(devMD) < 200 {
-		t.Fatalf("embedded skill docs unexpectedly short: plan=%d dev=%d", len(planMD), len(devMD))
+	reviewMD := skill.EmbeddedReviewMarkdown()
+	if len(planMD) < 200 || len(devMD) < 200 || len(reviewMD) < 200 {
+		t.Fatalf("embedded skill docs unexpectedly short: plan=%d dev=%d review=%d", len(planMD), len(devMD), len(reviewMD))
 	}
 	for _, required := range []string{
 		"name: flowsk-plan",
@@ -29,6 +32,10 @@ func TestEmbeddedSkillIntegrityAndContent(t *testing.T) {
 		"flowsk_search",
 		"flowsk_execute",
 		"flowsk.goals.bundle",
+		"flowsk.questions.ask",
+		"flowsk.questions.list",
+		"flowsk.questions.answer",
+		"flowsk-review",
 		"externalId",
 		"upsertExternal",
 	} {
@@ -43,16 +50,104 @@ func TestEmbeddedSkillIntegrityAndContent(t *testing.T) {
 		"flowsk_search",
 		"flowsk_execute",
 		"flowsk.goals.bundle",
+		"flowsk.questions.ask",
+		"flowsk-review",
+		"in_review",
 		"externalId",
 	} {
 		if !strings.Contains(devMD, required) {
 			t.Fatalf("embedded flowsk-dev/SKILL.md missing required token %q", required)
 		}
 	}
+	for _, required := range []string{
+		"name: flowsk-review",
+		"description:",
+		"flowsk_digest",
+		"flowsk_search",
+		"flowsk_execute",
+		"flowsk.goals.bundle",
+		"flowsk.tasks.get",
+		"flowsk.questions.list",
+		"flowsk.questions.ask",
+		"flowsk.tasks.comment",
+		"flowsk.tasks.done",
+		"flowsk.tasks.move",
+		"flowsk.tasks.release",
+		"in_review",
+		"in_progress",
+	} {
+		if !strings.Contains(reviewMD, required) {
+			t.Fatalf("embedded flowsk-review/SKILL.md missing required token %q", required)
+		}
+	}
 
+	if got, want := skill.EmbeddedReviewHash(), skill.ComputeHash(skill.EmbeddedReviewContent()); got != want || len(got) != 64 {
+		t.Fatalf("EmbeddedReviewHash mismatch: got %q want %q", got, want)
+	}
+	if !bytes.Equal(skill.EmbeddedReviewContent(), []byte(reviewMD)) {
+		t.Fatal("EmbeddedReviewContent and EmbeddedReviewMarkdown diverged")
+	}
+
+	cat := skill.Catalog()
+	wantOrder := []string{skill.SkillPlanName, skill.SkillDevName, skill.SkillReviewName}
+	if len(cat) != len(wantOrder) {
+		t.Fatalf("expected %d skills in Catalog(), got %d (%+v)", len(wantOrder), len(cat), cat)
+	}
+	for i, wantName := range wantOrder {
+		entry := cat[i]
+		if entry.Name != wantName {
+			t.Fatalf("Catalog()[%d].Name = %q, want %q", i, entry.Name, wantName)
+		}
+		if strings.TrimSpace(entry.Description) == "" {
+			t.Fatalf("Catalog()[%d] (%s) missing Description", i, entry.Name)
+		}
+		if len(entry.Content) < 200 || len(entry.Hash) != 64 || entry.Hash != skill.ComputeHash(entry.Content) {
+			t.Fatalf("Catalog()[%d] (%s) invalid content/hash: len=%d hash=%q", i, entry.Name, len(entry.Content), entry.Hash)
+		}
+	}
+
+	// Mutating returned Catalog() bytes must not corrupt subsequent reads.
+	cat[0].Content[0] = 'X'
+	if fresh := skill.Catalog(); fresh[0].Content[0] == 'X' {
+		t.Fatal("Catalog() returned aliased byte slice instead of defensive copy")
+	}
+
+	// ComputeCatalogHash must be deterministic across key insertion order and CRLF line endings,
+	// and match EmbeddedHash().
+	mapA := map[string][]byte{
+		skill.SkillPlanName:   skill.EmbeddedPlanContent(),
+		skill.SkillDevName:    skill.EmbeddedDevContent(),
+		skill.SkillReviewName: skill.EmbeddedReviewContent(),
+	}
+	mapB := map[string][]byte{
+		skill.SkillReviewName: []byte(strings.ReplaceAll(reviewMD, "\n", "\r\n")),
+		skill.SkillDevName:    []byte(strings.ReplaceAll(devMD, "\n", "\r\n")),
+		skill.SkillPlanName:   []byte(strings.ReplaceAll(planMD, "\n", "\r\n")),
+	}
+	hashA := skill.ComputeCatalogHash(mapA)
+	hashB := skill.ComputeCatalogHash(mapB)
 	hash := skill.EmbeddedHash()
-	if len(hash) != 64 {
-		t.Fatalf("expected 64-char SHA-256 hex digest, got %q", hash)
+	if len(hash) != 64 || hash != hashA || hashA != hashB {
+		t.Fatalf("hash determinism failed: embedded=%q mapA=%q mapB=%q", hash, hashA, hashB)
+	}
+	partialHash := skill.ComputeCatalogHash(map[string][]byte{
+		skill.SkillPlanName: skill.EmbeddedPlanContent(),
+		skill.SkillDevName:  skill.EmbeddedDevContent(),
+	})
+	if partialHash == hash {
+		t.Fatal("expected partial catalog hash (missing flowsk-review) to differ from full EmbeddedHash()")
+	}
+
+	// Backward-compatible 2-skill ComputeBundleHash and combined EmbeddedMarkdown remain valid.
+	bundleHash := skill.ComputeBundleHash(skill.EmbeddedPlanContent(), skill.EmbeddedDevContent())
+	if len(bundleHash) != 64 {
+		t.Fatalf("expected 64-char ComputeBundleHash, got %q", bundleHash)
+	}
+	combinedMD := skill.EmbeddedMarkdown()
+	for _, wantName := range wantOrder {
+		if !strings.Contains(combinedMD, "name: "+wantName) {
+			t.Fatalf("EmbeddedMarkdown() missing %q", wantName)
+		}
 	}
 	if got := skill.ShortHash(hash); len(got) != 12 {
 		t.Fatalf("expected 12-char short hash, got %q", got)
@@ -70,6 +165,9 @@ func TestSupportedProvidersOrderUniversalFirstWithMCP(t *testing.T) {
 	}
 	if !providers[0].SupportsMCP() || providers[0].MCPConfigPath != filepath.Join(home, ".agents", "mcp.json") {
 		t.Fatalf("expected Universal Agents (~/.agents) to manage ~/.agents/mcp.json, got %+v", providers[0])
+	}
+	if !strings.Contains(providers[0].SkillFilePath, "flowsk-{plan,dev,review}") {
+		t.Fatalf("expected SkillFilePath pattern to include flowsk-{plan,dev,review}, got %q", providers[0].SkillFilePath)
 	}
 }
 
@@ -89,6 +187,9 @@ func TestInstallInspectAndUninstallSkillLifecycle(t *testing.T) {
 		t.Fatalf("ResolveProvidersByIDs failed: %v (%d)", err, len(targets))
 	}
 	agentsTarget := targets[0]
+	if len(agentsTarget.SkillPaths) != 3 || agentsTarget.SkillReviewFilePath == "" {
+		t.Fatalf("expected 3 populated SkillPaths and SkillReviewFilePath, got %+v", agentsTarget)
+	}
 
 	first, err := skill.InstallToProvider(agentsTarget)
 	if err != nil {
@@ -98,9 +199,22 @@ func TestInstallInspectAndUninstallSkillLifecycle(t *testing.T) {
 		t.Fatalf("unexpected first install result: %+v", first)
 	}
 
+	for _, skillPath := range []string{
+		agentsTarget.SkillPlanFilePath,
+		agentsTarget.SkillDevFilePath,
+		agentsTarget.SkillReviewFilePath,
+	} {
+		if _, statErr := os.Stat(skillPath); statErr != nil {
+			t.Fatalf("expected installed skill at %s: %v", skillPath, statErr)
+		}
+	}
+
 	after := skill.InspectProvider(agentsTarget)
 	if !after.Installed || !after.UpToDate || after.InstalledHash != skill.EmbeddedHash() {
 		t.Fatalf("expected up-to-date skill after install, got %+v", after)
+	}
+	if !slices.Equal(after.InstalledSkills, []string{skill.SkillPlanName, skill.SkillDevName, skill.SkillReviewName}) || len(after.MissingSkills) != 0 {
+		t.Fatalf("unexpected InstalledSkills/MissingSkills: %+v", after)
 	}
 
 	// Idempotent second install should report "unchanged".
@@ -112,13 +226,32 @@ func TestInstallInspectAndUninstallSkillLifecycle(t *testing.T) {
 		t.Fatalf("expected unchanged on second install, got %+v", second)
 	}
 
-	// Tamper with installed flowsk-plan/SKILL.md to simulate an outdated skill version.
+	// Partial-missing detection: remove flowsk-review/SKILL.md -> Installed=true, UpToDate=false.
+	if err := os.Remove(agentsTarget.SkillReviewFilePath); err != nil {
+		t.Fatal(err)
+	}
+	partial := skill.InspectProvider(agentsTarget)
+	if !partial.Installed || partial.UpToDate || partial.InstalledHash == skill.EmbeddedHash() {
+		t.Fatalf("expected Installed=true, UpToDate=false when flowsk-review is missing, got %+v", partial)
+	}
+	if !slices.Equal(partial.MissingSkills, []string{skill.SkillReviewName}) {
+		t.Fatalf("expected MissingSkills=[%s], got %+v", skill.SkillReviewName, partial.MissingSkills)
+	}
+	restored, err := skill.InstallToProvider(agentsTarget)
+	if err != nil {
+		t.Fatalf("InstallToProvider (restore missing flowsk-review): %v", err)
+	}
+	if restored.Action != "updated" || restored.PreviousSHA256 == "" || restored.SHA256 != skill.EmbeddedHash() {
+		t.Fatalf("expected updated action when restoring missing flowsk-review, got %+v", restored)
+	}
+
+	// Tamper with installed flowsk-plan/SKILL.md and flowsk-review/SKILL.md to verify stale detection across catalog skills.
 	if err := os.WriteFile(agentsTarget.SkillPlanFilePath, []byte("# outdated plan skill\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	tampered := skill.InspectProvider(agentsTarget)
 	if !tampered.Installed || tampered.UpToDate {
-		t.Fatalf("expected outdated detection after tampering, got %+v", tampered)
+		t.Fatalf("expected outdated detection after tampering plan skill, got %+v", tampered)
 	}
 
 	updated, err := skill.InstallToProvider(agentsTarget)
@@ -129,16 +262,30 @@ func TestInstallInspectAndUninstallSkillLifecycle(t *testing.T) {
 		t.Fatalf("expected updated action with previous hash, got %+v", updated)
 	}
 
-	// Uninstall removes flowsk-plan/SKILL.md and flowsk-dev/SKILL.md and their empty folders while keeping sibling-skill intact!
+	if err := os.WriteFile(agentsTarget.SkillReviewFilePath, []byte("# outdated review skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tamperedReview := skill.InspectProvider(agentsTarget)
+	if !tamperedReview.Installed || tamperedReview.UpToDate {
+		t.Fatalf("expected outdated detection after tampering review skill, got %+v", tamperedReview)
+	}
+	if _, err := skill.InstallToProvider(agentsTarget); err != nil {
+		t.Fatalf("InstallToProvider (update review): %v", err)
+	}
+
+	// Uninstall removes all catalog SKILL.md files and their empty folders while keeping sibling-skill intact!
 	unres, err := skill.UninstallFromProvider(agentsTarget)
 	if err != nil || unres.Action != "removed" {
 		t.Fatalf("UninstallFromProvider: res=%+v err=%v", unres, err)
 	}
-	if _, err := os.Stat(filepath.Dir(agentsTarget.SkillPlanFilePath)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected empty flowsk-plan skill directory to be removed, stat err=%v", err)
-	}
-	if _, err := os.Stat(filepath.Dir(agentsTarget.SkillDevFilePath)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected empty flowsk-dev skill directory to be removed, stat err=%v", err)
+	for _, skillPath := range []string{
+		agentsTarget.SkillPlanFilePath,
+		agentsTarget.SkillDevFilePath,
+		agentsTarget.SkillReviewFilePath,
+	} {
+		if _, err := os.Stat(filepath.Dir(skillPath)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected empty skill directory %s to be removed, stat err=%v", filepath.Dir(skillPath), err)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(siblingDir, "SKILL.md")); err != nil {
 		t.Fatalf("expected sibling skill to remain untouched: %v", err)
@@ -450,17 +597,25 @@ func TestMultiHopDanglingSymlinkChainAndAccurateMCPDetection(t *testing.T) {
 func TestAntigravityCanonicalConfigPathsAndLegacySkillCleanup(t *testing.T) {
 	home := t.TempDir()
 
-	// Seed legacy ~/.gemini/antigravity/skills/flowsk/SKILL.md and a sibling skill.
+	// Seed legacy ~/.gemini/antigravity/skills/{flowsk,flowsk-review}/SKILL.md and a sibling skill.
 	legacyFlowskDir := filepath.Join(home, ".gemini", "antigravity", "skills", "flowsk")
+	legacyReviewDir := filepath.Join(home, ".gemini", "antigravity", "skills", "flowsk-review")
 	legacySiblingDir := filepath.Join(home, ".gemini", "antigravity", "skills", "other-skill")
 	if err := os.MkdirAll(legacyFlowskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(legacyReviewDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(legacySiblingDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	legacySkillPath := filepath.Join(legacyFlowskDir, "SKILL.md")
+	legacyReviewPath := filepath.Join(legacyReviewDir, "SKILL.md")
 	if err := os.WriteFile(legacySkillPath, []byte("# legacy antigravity skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyReviewPath, []byte("# legacy antigravity review skill\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(legacySiblingDir, "SKILL.md"), []byte("# sibling\n"), 0o644); err != nil {
@@ -475,10 +630,11 @@ func TestAntigravityCanonicalConfigPathsAndLegacySkillCleanup(t *testing.T) {
 
 	wantPlanPath := filepath.Join(home, ".gemini", "config", "skills", "flowsk-plan", "SKILL.md")
 	wantDevPath := filepath.Join(home, ".gemini", "config", "skills", "flowsk-dev", "SKILL.md")
+	wantReviewPath := filepath.Join(home, ".gemini", "config", "skills", "flowsk-review", "SKILL.md")
 	wantMCPPath := filepath.Join(home, ".gemini", "config", "mcp_config.json")
-	if ag.SkillPlanFilePath != wantPlanPath || ag.SkillDevFilePath != wantDevPath || ag.MCPConfigPath != wantMCPPath {
-		t.Fatalf("expected canonical ~/.gemini/config paths (%s, %s, %s), got (%s, %s, %s)",
-			wantPlanPath, wantDevPath, wantMCPPath, ag.SkillPlanFilePath, ag.SkillDevFilePath, ag.MCPConfigPath)
+	if ag.SkillPlanFilePath != wantPlanPath || ag.SkillDevFilePath != wantDevPath || ag.SkillReviewFilePath != wantReviewPath || ag.MCPConfigPath != wantMCPPath {
+		t.Fatalf("expected canonical ~/.gemini/config paths (%s, %s, %s, %s), got (%s, %s, %s, %s)",
+			wantPlanPath, wantDevPath, wantReviewPath, wantMCPPath, ag.SkillPlanFilePath, ag.SkillDevFilePath, ag.SkillReviewFilePath, ag.MCPConfigPath)
 	}
 
 	// Also seed pre-split ~/.gemini/config/skills/flowsk/SKILL.md to verify migration cleanup!
@@ -496,7 +652,7 @@ func TestAntigravityCanonicalConfigPathsAndLegacySkillCleanup(t *testing.T) {
 		t.Fatalf("expected Detected=true, Installed=true (legacy), UpToDate=false before upgrade, got %+v", pre)
 	}
 
-	// Installing writes flowsk-plan + flowsk-dev AND removes both legacy flowsk/SKILL.md files!
+	// Installing writes flowsk-plan + flowsk-dev + flowsk-review AND removes all legacy SKILL.md files!
 	res, err := skill.InstallToProvider(ag)
 	if err != nil || res.Action != "updated" {
 		t.Fatalf("InstallToProvider(antigravity): res=%+v err=%v", res, err)
@@ -507,8 +663,14 @@ func TestAntigravityCanonicalConfigPathsAndLegacySkillCleanup(t *testing.T) {
 	if _, err := os.Stat(wantDevPath); err != nil {
 		t.Fatalf("expected canonical dev skill installed at %s: %v", wantDevPath, err)
 	}
+	if _, err := os.Stat(wantReviewPath); err != nil {
+		t.Fatalf("expected canonical review skill installed at %s: %v", wantReviewPath, err)
+	}
 	if _, err := os.Stat(legacySkillPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected legacy skill %s to be cleaned up, stat err=%v", legacySkillPath, err)
+	}
+	if _, err := os.Stat(legacyReviewPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected legacy review skill %s to be cleaned up, stat err=%v", legacyReviewPath, err)
 	}
 	if _, err := os.Stat(sameDirLegacy); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected pre-split skill %s to be cleaned up, stat err=%v", sameDirLegacy, err)
@@ -520,6 +682,26 @@ func TestAntigravityCanonicalConfigPathsAndLegacySkillCleanup(t *testing.T) {
 	post := skill.InspectProvider(ag)
 	if !post.Installed || !post.UpToDate {
 		t.Fatalf("expected Installed=true and UpToDate=true after install, got %+v", post)
+	}
+
+	// If an obsolete flowsk/SKILL.md coexists with an up-to-date catalog, UpToDate must be false
+	// and InstalledHash must differ from ExpectedHash until InstallToProvider cleans it up.
+	if err := os.MkdirAll(filepath.Dir(sameDirLegacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sameDirLegacy, []byte("# stale legacy coexistence\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	coexist := skill.InspectProvider(ag)
+	if !coexist.Installed || coexist.UpToDate || coexist.InstalledHash == coexist.ExpectedHash {
+		t.Fatalf("expected UpToDate=false and distinct InstalledHash when legacy flowsk/SKILL.md coexists, got %+v", coexist)
+	}
+	cleanupRes, err := skill.InstallToProvider(ag)
+	if err != nil || cleanupRes.Action != "updated" {
+		t.Fatalf("expected updated action cleaning up coexisting legacy skill, res=%+v err=%v", cleanupRes, err)
+	}
+	if _, err := os.Stat(sameDirLegacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected coexisting legacy skill %s to be removed, stat err=%v", sameDirLegacy, err)
 	}
 }
 
