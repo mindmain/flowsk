@@ -1,0 +1,575 @@
+// Package flowsk.tracker.v1 defines provider-agnostic external issue tracker
+// connection management, hierarchy discovery, project list bindings, and
+// bidirectional status synchronization contracts over Buf Connect.
+//
+// Security Invariant:
+//   - Personal API Tokens are strictly write-only and appear ONLY in request messages
+//     (`UpsertConnectionRequest`, `TestConnectionRequest`). Response messages emit
+//     only redacted `has_api_token` and `api_token_hint` metadata.
+syntax = "proto3";
+
+package flowsk.tracker.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1;flowsk_tracker_pb";
+
+// TrackerProvider enumerates supported external issue tracker integrations.
+enum TrackerProvider {
+  // Default unspecified provider; rejected when creating or updating connections/bindings.
+  TRACKER_PROVIDER_UNSPECIFIED = 0;
+  // ClickUp REST API v2 integration using Personal API Tokens.
+  TRACKER_PROVIDER_CLICKUP = 1;
+}
+
+// TrackerSyncDirection controls whether synchronization only imports upstream items
+// or also pushes Flowsk workflow status transitions back upstream.
+enum TrackerSyncDirection {
+  // Default unspecified direction; rejected on persistent bindings.
+  TRACKER_SYNC_DIRECTION_UNSPECIFIED = 0;
+  // One-way import and drift tracking from upstream into Flowsk without mutating upstream status.
+  TRACKER_SYNC_DIRECTION_PULL_ONLY = 1;
+  // Imports upstream tasks cleanly (preserving local prose) and pushes Flowsk status updates upstream.
+  TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS = 2;
+}
+
+// TrackerSyncStatus reports the outcome of a project binding's most recent sync run.
+enum TrackerSyncStatus {
+  // Default unspecified sync status; unused in persisted states.
+  TRACKER_SYNC_STATUS_UNSPECIFIED = 0;
+  // Binding has not yet completed a synchronization run.
+  TRACKER_SYNC_STATUS_IDLE = 1;
+  // Most recent synchronization run completed without fatal errors.
+  TRACKER_SYNC_STATUS_OK = 2;
+  // Most recent synchronization run encountered an error.
+  TRACKER_SYNC_STATUS_ERROR = 3;
+}
+
+// TrackerConnection exposes the redacted, secret-free configuration and health state
+// of a workspace's external tracker connection. Raw API tokens are NEVER returned.
+message TrackerConnection {
+  // Unique tracker connection identifier (UUID).
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace tenant identifier (UUID).
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Canonical external tracker provider.
+  TrackerProvider provider = 3 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Optional human-friendly label shown in the Settings UI.
+  string display_name = 4 [(buf.validate.field).string.max_len = 128];
+  // Indicates whether a Personal API Token is configured on this server without exposing it.
+  bool has_api_token = 5;
+  // Heavily masked prefix/suffix hint (for example, "pk_...EF99") when a token is configured.
+  string api_token_hint = 6 [(buf.validate.field).string.max_len = 64];
+  // Optional custom API endpoint base URL override (validated http:// or https://).
+  string api_base_url = 7 [(buf.validate.field).string.max_len = 512];
+  // Cached default upstream team/workspace identifier resolved from the provider.
+  string default_team_id = 8 [(buf.validate.field).string.max_len = 128];
+  // Cached human-readable name for default_team_id.
+  string default_team_name = 9 [(buf.validate.field).string.max_len = 256];
+  // Whether synchronization and background polling are enabled for this connection.
+  bool enabled = 10;
+  // Background polling interval in seconds (0 disables automatic polling; non-zero must be >= 60).
+  int32 poll_interval_seconds = 11;
+  // Optional UTC timestamp of the most recent credential verification check.
+  google.protobuf.Timestamp last_tested_at = 12;
+  // Redacted diagnostic error summary from the latest failed connectivity test.
+  string last_error = 13 [(buf.validate.field).string.max_len = 2048];
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 14;
+  // UTC last-modification timestamp.
+  google.protobuf.Timestamp updated_at = 15;
+}
+
+// TrackerStatusMapping stores configurable bidirectional status translation dictionaries
+// between upstream tracker status names and Flowsk canonical workflow statuses.
+message TrackerStatusMapping {
+  // Maps upstream status names (for example, "to do") to Flowsk canonical statuses ("ready").
+  map<string, string> pull_map = 1 [(buf.validate.field).map = {
+    max_pairs: 128
+    keys: {
+      string: {max_len: 128}
+    }
+    values: {
+      string: {max_len: 128}
+    }
+  }];
+  // Maps Flowsk canonical statuses (for example, "done") to upstream status names ("complete").
+  map<string, string> push_map = 2 [(buf.validate.field).map = {
+    max_pairs: 128
+    keys: {
+      string: {max_len: 128}
+    }
+    values: {
+      string: {max_len: 128}
+    }
+  }];
+}
+
+// TrackerSyncItemOutcome summarizes the action applied to a single task during synchronization.
+message TrackerSyncItemOutcome {
+  // Flowsk human-readable task key (for example, "CORE-12"), when known.
+  string task_key = 1;
+  // Canonical Flowsk external task ID (for example, "CU-869abc").
+  string external_id = 2;
+  // Validated upstream task URL, if available.
+  string external_url = 3;
+  // Task headline.
+  string title = 4;
+  // Applied synchronization action ("created", "updated", "pushed", "drifted", "skipped", or "error").
+  string action = 5;
+  // Human/agent explanation for skips, drift alerts, or errors.
+  string reason = 6;
+}
+
+// TrackerSyncRunSummary summarizes counts and bounded item outcomes from a sync pass.
+message TrackerSyncRunSummary {
+  // Synchronized project binding UUID (unset for workspace-wide aggregate summaries).
+  string binding_id = 1;
+  // Target Flowsk logical project UUID (unset for workspace-wide aggregate summaries).
+  string project_id = 2;
+  // External tracker provider synchronized during this run.
+  TrackerProvider provider = 3 [(buf.validate.field).enum.defined_only = true];
+  // Indicates whether the run executed in non-mutating simulation mode.
+  bool dry_run = 4;
+  // Number of upstream tasks retrieved during the run.
+  int32 fetched = 5;
+  // Number of new Flowsk tasks created from upstream.
+  int32 created = 6;
+  // Number of existing Flowsk tasks updated from upstream.
+  int32 updated = 7;
+  // Number of Flowsk workflow status transitions pushed upstream.
+  int32 pushed = 8;
+  // Number of tasks flagged with upstream prose drift while preserving local specs.
+  int32 drifted = 9;
+  // Number of tasks safely skipped (for example, active ClaimLease or unresolved blockers).
+  int32 skipped = 10;
+  // Number of per-task errors encountered without aborting unaffected items.
+  int32 errors = 11;
+  // UTC timestamp when the synchronization pass started.
+  google.protobuf.Timestamp started_at = 12;
+  // UTC timestamp when the synchronization pass completed.
+  google.protobuf.Timestamp completed_at = 13;
+  // Per-item synchronization outcomes recorded during this run.
+  repeated TrackerSyncItemOutcome items = 14;
+}
+
+// TrackerProjectBinding links one Flowsk logical project to a specific upstream list
+// alongside synchronization rules, status mappings, and incremental cursor progress.
+message TrackerProjectBinding {
+  // Unique binding identifier (UUID).
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace tenant UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Bound Flowsk project UUID.
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Parent tracker connection UUID providing authentication material.
+  string connection_id = 4 [(buf.validate.field).string.uuid = true];
+  // External tracker provider identifier.
+  TrackerProvider provider = 5 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Upstream team/workspace ID containing the bound list.
+  string external_team_id = 6;
+  // Upstream space ID containing the bound list.
+  string external_space_id = 7;
+  // Cached upstream space display name.
+  string external_space_name = 8;
+  // Optional upstream folder ID when the list belongs to a folder.
+  string external_folder_id = 9;
+  // Optional cached upstream folder display name.
+  string external_folder_name = 10;
+  // Required upstream list ID synchronized into project_id.
+  string external_list_id = 11;
+  // Cached upstream list display name.
+  string external_list_name = 12;
+  // Synchronization direction mode (PULL_ONLY or TWO_WAY_STATUS).
+  TrackerSyncDirection sync_direction = 13 [(buf.validate.field).enum.defined_only = true];
+  // Restricts upstream pulls to tasks assigned to the authenticated external user.
+  bool only_assigned_to_me = 14;
+  // Controls whether closed/completed upstream tasks are pulled during sync.
+  bool include_closed = 15;
+  // Bidirectional status translation configuration.
+  TrackerStatusMapping status_mapping = 16;
+  // High-water Unix millisecond updated cursor from the most recent completed pull.
+  int64 last_cursor_ms = 17;
+  // Optional UTC timestamp of the most recent finished sync pass.
+  google.protobuf.Timestamp last_synced_at = 18;
+  // Completion state of the most recent sync pass.
+  TrackerSyncStatus last_sync_status = 19 [(buf.validate.field).enum.defined_only = true];
+  // Optional summary payload from the most recent finished sync pass.
+  TrackerSyncRunSummary last_sync_summary = 20;
+  // Redacted failure message when last_sync_status is TRACKER_SYNC_STATUS_ERROR.
+  string last_sync_error = 21;
+  // Controls whether this project binding participates in manual and scheduled sync runs.
+  bool enabled = 22;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 23;
+  // UTC last-modification timestamp.
+  google.protobuf.Timestamp updated_at = 24;
+}
+
+// TrackerExternalUser represents the authenticated account returned by an external tracker.
+message TrackerExternalUser {
+  // Provider-native user identifier.
+  string id = 1;
+  // Provider display handle or username.
+  string username = 2;
+  // Optional account email address.
+  string email = 3;
+  // Optional hex avatar accent color.
+  string color = 4;
+}
+
+// TrackerExternalStatusOption represents an upstream workflow status available on a list.
+message TrackerExternalStatusOption {
+  // Upstream status label (for example, "in progress").
+  string name = 1;
+  // Semantic category reported by the provider (for example, "open", "custom", "closed").
+  string type = 2;
+  // Optional hex badge color string.
+  string color = 3;
+  // Display ordering position on the upstream board.
+  int32 order_index = 4;
+}
+
+// TrackerExternalList describes one upstream list and its available workflow statuses.
+message TrackerExternalList {
+  // Provider-native list identifier.
+  string id = 1;
+  // Human-readable list display name.
+  string name = 2;
+  // Ordered workflow statuses available on this list.
+  repeated TrackerExternalStatusOption statuses = 3;
+}
+
+// TrackerExternalFolder groups lists inside an upstream folder.
+message TrackerExternalFolder {
+  // Provider-native folder identifier.
+  string id = 1;
+  // Human-readable folder display name.
+  string name = 2;
+  // Lists contained in this folder.
+  repeated TrackerExternalList lists = 3;
+}
+
+// TrackerExternalSpace groups folders and folderless lists inside an upstream team.
+message TrackerExternalSpace {
+  // Provider-native space identifier.
+  string id = 1;
+  // Human-readable space display name.
+  string name = 2;
+  // Folders discovered within this space.
+  repeated TrackerExternalFolder folders = 3;
+  // Top-level lists inside this space directly outside folders.
+  repeated TrackerExternalList folderless_lists = 4;
+}
+
+// TrackerExternalTeam represents an upstream workspace/team and its discovered spaces.
+message TrackerExternalTeam {
+  // Provider-native team/workspace identifier.
+  string id = 1;
+  // Human-readable team/workspace name.
+  string name = 2;
+  // Optional accent color hex string.
+  string color = 3;
+  // Spaces discovered within this team.
+  repeated TrackerExternalSpace spaces = 4;
+}
+
+// TrackerHierarchy carries the authenticated external user and nested team/space/folder/list tree.
+message TrackerHierarchy {
+  // Authenticated external user account.
+  TrackerExternalUser user = 1;
+  // Accessible upstream teams/workspaces and nested containers.
+  repeated TrackerExternalTeam teams = 2;
+}
+
+// GetConnectionRequest fetches a workspace's redacted external tracker connection by provider.
+message GetConnectionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // External tracker provider to look up.
+  TrackerProvider provider = 2 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+}
+
+// GetConnectionResponse wraps the redacted tracker connection view.
+message GetConnectionResponse {
+  // Redacted tracker connection metadata (never includes raw API tokens).
+  TrackerConnection connection = 1;
+}
+
+// ListConnectionsRequest lists all active tracker connections within a workspace.
+message ListConnectionsRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+}
+
+// ListConnectionsResponse wraps all active redacted connections for a workspace.
+message ListConnectionsResponse {
+  // Active workspace tracker connections with masked credential hints.
+  repeated TrackerConnection connections = 1;
+}
+
+// UpsertConnectionRequest creates or updates a workspace tracker connection.
+// An empty api_token preserves any previously stored token unless clear_api_token is true.
+message UpsertConnectionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // External tracker provider being configured.
+  TrackerProvider provider = 2 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Optional human-friendly display label.
+  string display_name = 3 [(buf.validate.field).string.max_len = 128];
+  // Write-only Personal API Token (empty preserves existing stored token unless clear_api_token is true).
+  string api_token = 4 [(buf.validate.field).string.max_len = 1024];
+  // When true, removes the persisted Personal API Token from this connection.
+  bool clear_api_token = 5;
+  // Optional custom API endpoint base URL override (http:// or https://).
+  string api_base_url = 6 [(buf.validate.field).string.max_len = 512];
+  // Optional default upstream team/workspace ID.
+  string default_team_id = 7 [(buf.validate.field).string.max_len = 128];
+  // Optional default upstream team/workspace display name.
+  string default_team_name = 8 [(buf.validate.field).string.max_len = 256];
+  // Enables or pauses synchronization and polling for this connection.
+  bool enabled = 9;
+  // Background poll interval in seconds (0 disables auto-polling; non-zero must be between 60 and 86400).
+  int32 poll_interval_seconds = 10 [(buf.validate.field).cel = {
+    id: "poll_interval_seconds_valid"
+    message: "poll_interval_seconds must be 0 or between 60 and 86400"
+    expression: "this == 0 || (this >= 60 && this <= 86400)"
+  }];
+}
+
+// UpsertConnectionResponse returns the saved, redacted connection view.
+message UpsertConnectionResponse {
+  // Persisted tracker connection metadata without secret token material.
+  TrackerConnection connection = 1;
+}
+
+// DeleteConnectionRequest soft-deletes a workspace tracker connection and its bindings.
+message DeleteConnectionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Provider connection to remove.
+  TrackerProvider provider = 2 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+}
+
+// DeleteConnectionResponse acknowledges connection removal.
+message DeleteConnectionResponse {
+  // True when the connection and its associated bindings were removed.
+  bool deleted = 1;
+}
+
+// TestConnectionRequest validates stored credentials (or optional candidate overrides before saving).
+message TestConnectionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Provider to verify credentials against.
+  TrackerProvider provider = 2 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Optional ad-hoc Personal API Token candidate; when empty, tests the stored connection token.
+  string api_token = 3 [(buf.validate.field).string.max_len = 1024];
+  // Optional ad-hoc custom API base URL candidate; when empty, uses stored api_base_url or default.
+  string api_base_url = 4 [(buf.validate.field).string.max_len = 512];
+}
+
+// TestConnectionResponse returns upstream identity verification details without echoing credentials.
+message TestConnectionResponse {
+  // True when upstream authentication succeeded.
+  bool ok = 1;
+  // Authenticated upstream account details.
+  TrackerExternalUser user = 2;
+  // Accessible upstream teams/workspaces discovered using the verified credentials.
+  repeated TrackerExternalTeam teams = 3;
+  // Updated redacted connection record when verifying a stored connection.
+  TrackerConnection connection = 4;
+}
+
+// DiscoverHierarchyRequest inspects teams, spaces, folders, lists, and statuses on the provider.
+message DiscoverHierarchyRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // External tracker provider to query.
+  TrackerProvider provider = 2 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Optional upstream team/workspace ID filter to narrow discovery scope.
+  string team_id = 3 [(buf.validate.field).string.max_len = 128];
+}
+
+// DiscoverHierarchyResponse wraps the discovered upstream container tree for Settings UI pickers.
+message DiscoverHierarchyResponse {
+  // Discovered authenticated user and nested team/space/folder/list tree.
+  TrackerHierarchy hierarchy = 1;
+}
+
+// ListProjectBindingsRequest queries configured project-to-list bindings in a workspace.
+message ListProjectBindingsRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Optional Flowsk project UUID filter.
+  optional string project_id = 2 [(buf.validate.field).string.uuid = true];
+}
+
+// ListProjectBindingsResponse wraps active project bindings for the requested scope.
+message ListProjectBindingsResponse {
+  // Configured project-to-list tracker bindings.
+  repeated TrackerProjectBinding bindings = 1;
+}
+
+// UpsertProjectBindingRequest creates or updates a Flowsk project to external list binding.
+message UpsertProjectBindingRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Optional existing binding UUID when editing an existing binding.
+  optional string binding_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target Flowsk logical project UUID.
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // External tracker provider identifier.
+  TrackerProvider provider = 4 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Upstream team/workspace ID.
+  string external_team_id = 5 [(buf.validate.field).string.max_len = 128];
+  // Upstream space ID.
+  string external_space_id = 6 [(buf.validate.field).string.max_len = 128];
+  // Upstream space display name.
+  string external_space_name = 7 [(buf.validate.field).string.max_len = 256];
+  // Optional upstream folder ID (empty for folderless lists).
+  string external_folder_id = 8 [(buf.validate.field).string.max_len = 128];
+  // Optional upstream folder display name.
+  string external_folder_name = 9 [(buf.validate.field).string.max_len = 256];
+  // Required upstream list ID bound to project_id.
+  string external_list_id = 10 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 128
+  }];
+  // Upstream list display name.
+  string external_list_name = 11 [(buf.validate.field).string.max_len = 256];
+  // Desired synchronization direction mode.
+  TrackerSyncDirection sync_direction = 12 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // When true, restricts pull imports to upstream tasks assigned to the authenticated user.
+  bool only_assigned_to_me = 13;
+  // When true, includes closed/completed upstream tasks during sync runs.
+  bool include_closed = 14;
+  // Explicit bidirectional status mappings between upstream names and Flowsk canonical statuses.
+  TrackerStatusMapping status_mapping = 15;
+  // Enables or pauses synchronization for this binding.
+  bool enabled = 16;
+}
+
+// UpsertProjectBindingResponse wraps the saved project binding configuration.
+message UpsertProjectBindingResponse {
+  // Persisted project-to-list binding record.
+  TrackerProjectBinding binding = 1;
+}
+
+// DeleteProjectBindingRequest soft-deletes one project binding by UUID.
+message DeleteProjectBindingRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Project binding UUID to remove.
+  string binding_id = 2 [(buf.validate.field).string.uuid = true];
+}
+
+// DeleteProjectBindingResponse acknowledges project binding removal.
+message DeleteProjectBindingResponse {
+  // True when the project binding was removed.
+  bool deleted = 1;
+}
+
+// TriggerSyncRequest runs an immediate manual or dry-run sync for a workspace, project, or binding.
+message TriggerSyncRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Optional provider filter when syncing by workspace or project.
+  TrackerProvider provider = 2 [(buf.validate.field).enum.defined_only = true];
+  // Optional Flowsk project UUID scoping sync to that project's bindings.
+  optional string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional specific project binding UUID to synchronize.
+  optional string binding_id = 4 [(buf.validate.field).string.uuid = true];
+  // When true, computes sync outcomes without modifying Flowsk tasks, cursors, or upstream ClickUp tasks.
+  bool dry_run = 5;
+}
+
+// TriggerSyncResponse wraps aggregate and per-binding synchronization summaries.
+message TriggerSyncResponse {
+  // Aggregate counts and combined outcomes across all synchronized bindings in this request.
+  TrackerSyncRunSummary summary = 1;
+  // Individual run summaries for each synchronized project binding.
+  repeated TrackerSyncRunSummary bindings = 2;
+}
+
+// TrackerService manages workspace external tracker credentials, hierarchy discovery,
+// per-project list bindings, and on-demand or dry-run synchronization over Buf Connect.
+service TrackerService {
+  // GetConnection retrieves the redacted external tracker connection for a workspace and provider.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc GetConnection(GetConnectionRequest) returns (GetConnectionResponse);
+
+  // ListConnections returns all active redacted tracker connections configured in workspace_id.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
+  rpc ListConnections(ListConnectionsRequest) returns (ListConnectionsResponse);
+
+  // UpsertConnection creates or updates workspace tracker settings and write-only credentials.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
+  rpc UpsertConnection(UpsertConnectionRequest) returns (UpsertConnectionResponse);
+
+  // DeleteConnection soft-deletes a workspace tracker connection and cascades removal to its bindings.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc DeleteConnection(DeleteConnectionRequest) returns (DeleteConnectionResponse);
+
+  // TestConnection validates stored or ad-hoc candidate credentials against upstream without returning tokens.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, UNAVAILABLE.
+  rpc TestConnection(TestConnectionRequest) returns (TestConnectionResponse);
+
+  // DiscoverHierarchy queries upstream teams, spaces, folders, lists, and list statuses for Settings UI pickers.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, UNAVAILABLE.
+  rpc DiscoverHierarchy(DiscoverHierarchyRequest) returns (DiscoverHierarchyResponse);
+
+  // ListProjectBindings lists configured Flowsk project to external list bindings within workspace_id.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
+  rpc ListProjectBindings(ListProjectBindingsRequest) returns (ListProjectBindingsResponse);
+
+  // UpsertProjectBinding creates or updates a Flowsk project to external list binding and status mapping.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS.
+  rpc UpsertProjectBinding(UpsertProjectBindingRequest) returns (UpsertProjectBindingResponse);
+
+  // DeleteProjectBinding soft-deletes a Flowsk project to external list binding.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc DeleteProjectBinding(DeleteProjectBindingRequest) returns (DeleteProjectBindingResponse);
+
+  // TriggerSync runs immediate live or dry-run synchronization across selected workspace bindings.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, UNAVAILABLE.
+  rpc TriggerSync(TriggerSyncRequest) returns (TriggerSyncResponse);
+}

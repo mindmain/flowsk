@@ -149,6 +149,20 @@ message Task {
   }];
   // Optional UTC timestamp of the most recent agent/CLI/MCP activity signal on this task (unset when NULL).
   google.protobuf.Timestamp last_signal_at = 29;
+  // Normalized external tracker provider slug (for example, "clickup") when linked upstream.
+  string external_provider = 30 [(buf.validate.field).string.max_len = 32];
+  // Validated HTTP/HTTPS deep link pointing to the corresponding task in the external tracker.
+  string external_url = 31 [(buf.validate.field).string.max_len = 2048];
+  // Raw status label last observed on or pushed to the upstream external tracker.
+  string external_status = 32 [(buf.validate.field).string.max_len = 128];
+  // Optional UTC timestamp recording when the upstream external task was last modified.
+  google.protobuf.Timestamp external_updated_at = 33;
+  // Optional UTC timestamp recording when this task completed its most recent external sync pass.
+  google.protobuf.Timestamp last_synced_at = 34;
+  // Lowercase 64-character hex SHA-256 hash of upstream title and description for drift detection.
+  string external_content_hash = 35 [(buf.validate.field).string.max_len = 128];
+  // True when upstream title or description changed after import while preserving local Flowsk prose.
+  bool external_upstream_drifted = 36;
 }
 
 // TaskRelation represents a directed dependency or semantic edge between two tasks
@@ -589,6 +603,14 @@ message UpdateTaskRequest {
   }];
   // When true, replaces the task's freeform tags with the supplied tags list (even when empty).
   bool replace_tags = 23;
+  // Optional replacement external tracker provider slug (for example, "clickup").
+  optional string external_provider = 24 [(buf.validate.field).string.max_len = 32];
+  // Optional replacement HTTP/HTTPS external tracker task deep link.
+  optional string external_url = 25 [(buf.validate.field).string.max_len = 2048];
+  // Optional replacement raw upstream tracker status label.
+  optional string external_status = 26 [(buf.validate.field).string.max_len = 128];
+  // When true, acknowledges upstream prose changes and clears external_upstream_drifted to false.
+  bool acknowledge_external_drift = 27;
 }
 
 // UpdateTaskResponse wraps the updated Task entity.

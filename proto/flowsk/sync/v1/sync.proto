@@ -462,6 +462,20 @@ message SyncTask {
   google.protobuf.Timestamp updated_at = 25;
   // Optional UTC soft-deletion timestamp (unset when active).
   google.protobuf.Timestamp deleted_at = 26;
+  // Optional normalized external tracker provider slug (for example, "clickup").
+  optional string external_provider = 27 [(buf.validate.field).string.max_len = 32];
+  // Optional validated HTTP/HTTPS external tracker task deep link.
+  optional string external_url = 28 [(buf.validate.field).string.max_len = 2048];
+  // Optional cached raw status label from the upstream external tracker.
+  optional string external_status = 29 [(buf.validate.field).string.max_len = 128];
+  // Optional UTC timestamp recording the upstream task's last modification.
+  google.protobuf.Timestamp external_updated_at = 30;
+  // Optional UTC timestamp recording the last completed external sync pass.
+  google.protobuf.Timestamp last_synced_at = 31;
+  // Optional lowercase hex SHA-256 hash of upstream content for drift detection.
+  optional string external_content_hash = 32 [(buf.validate.field).string.max_len = 128];
+  // Indicates whether upstream external content drifted relative to local specs.
+  bool external_upstream_drifted = 33;
 }
 
 // SyncTaskLabel represents one row from the `task_labels` join table.

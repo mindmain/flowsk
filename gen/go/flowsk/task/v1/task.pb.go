@@ -342,9 +342,23 @@ type Task struct {
 	// Freeform classification tags attached to this task (e.g. "security", "backend").
 	Tags []string `protobuf:"bytes,28,rep,name=tags,proto3" json:"tags,omitempty"`
 	// Optional UTC timestamp of the most recent agent/CLI/MCP activity signal on this task (unset when NULL).
-	LastSignalAt  *timestamppb.Timestamp `protobuf:"bytes,29,opt,name=last_signal_at,json=lastSignalAt,proto3" json:"last_signal_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	LastSignalAt *timestamppb.Timestamp `protobuf:"bytes,29,opt,name=last_signal_at,json=lastSignalAt,proto3" json:"last_signal_at,omitempty"`
+	// Normalized external tracker provider slug (for example, "clickup") when linked upstream.
+	ExternalProvider string `protobuf:"bytes,30,opt,name=external_provider,json=externalProvider,proto3" json:"external_provider,omitempty"`
+	// Validated HTTP/HTTPS deep link pointing to the corresponding task in the external tracker.
+	ExternalUrl string `protobuf:"bytes,31,opt,name=external_url,json=externalUrl,proto3" json:"external_url,omitempty"`
+	// Raw status label last observed on or pushed to the upstream external tracker.
+	ExternalStatus string `protobuf:"bytes,32,opt,name=external_status,json=externalStatus,proto3" json:"external_status,omitempty"`
+	// Optional UTC timestamp recording when the upstream external task was last modified.
+	ExternalUpdatedAt *timestamppb.Timestamp `protobuf:"bytes,33,opt,name=external_updated_at,json=externalUpdatedAt,proto3" json:"external_updated_at,omitempty"`
+	// Optional UTC timestamp recording when this task completed its most recent external sync pass.
+	LastSyncedAt *timestamppb.Timestamp `protobuf:"bytes,34,opt,name=last_synced_at,json=lastSyncedAt,proto3" json:"last_synced_at,omitempty"`
+	// Lowercase 64-character hex SHA-256 hash of upstream title and description for drift detection.
+	ExternalContentHash string `protobuf:"bytes,35,opt,name=external_content_hash,json=externalContentHash,proto3" json:"external_content_hash,omitempty"`
+	// True when upstream title or description changed after import while preserving local Flowsk prose.
+	ExternalUpstreamDrifted bool `protobuf:"varint,36,opt,name=external_upstream_drifted,json=externalUpstreamDrifted,proto3" json:"external_upstream_drifted,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *Task) Reset() {
@@ -578,6 +592,55 @@ func (x *Task) GetLastSignalAt() *timestamppb.Timestamp {
 		return x.LastSignalAt
 	}
 	return nil
+}
+
+func (x *Task) GetExternalProvider() string {
+	if x != nil {
+		return x.ExternalProvider
+	}
+	return ""
+}
+
+func (x *Task) GetExternalUrl() string {
+	if x != nil {
+		return x.ExternalUrl
+	}
+	return ""
+}
+
+func (x *Task) GetExternalStatus() string {
+	if x != nil {
+		return x.ExternalStatus
+	}
+	return ""
+}
+
+func (x *Task) GetExternalUpdatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExternalUpdatedAt
+	}
+	return nil
+}
+
+func (x *Task) GetLastSyncedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastSyncedAt
+	}
+	return nil
+}
+
+func (x *Task) GetExternalContentHash() string {
+	if x != nil {
+		return x.ExternalContentHash
+	}
+	return ""
+}
+
+func (x *Task) GetExternalUpstreamDrifted() bool {
+	if x != nil {
+		return x.ExternalUpstreamDrifted
+	}
+	return false
 }
 
 // TaskRelation represents a directed dependency or semantic edge between two tasks
@@ -1899,9 +1962,17 @@ type UpdateTaskRequest struct {
 	// Replacement set of freeform classification tags when replace_tags is true.
 	Tags []string `protobuf:"bytes,22,rep,name=tags,proto3" json:"tags,omitempty"`
 	// When true, replaces the task's freeform tags with the supplied tags list (even when empty).
-	ReplaceTags   bool `protobuf:"varint,23,opt,name=replace_tags,json=replaceTags,proto3" json:"replace_tags,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ReplaceTags bool `protobuf:"varint,23,opt,name=replace_tags,json=replaceTags,proto3" json:"replace_tags,omitempty"`
+	// Optional replacement external tracker provider slug (for example, "clickup").
+	ExternalProvider *string `protobuf:"bytes,24,opt,name=external_provider,json=externalProvider,proto3,oneof" json:"external_provider,omitempty"`
+	// Optional replacement HTTP/HTTPS external tracker task deep link.
+	ExternalUrl *string `protobuf:"bytes,25,opt,name=external_url,json=externalUrl,proto3,oneof" json:"external_url,omitempty"`
+	// Optional replacement raw upstream tracker status label.
+	ExternalStatus *string `protobuf:"bytes,26,opt,name=external_status,json=externalStatus,proto3,oneof" json:"external_status,omitempty"`
+	// When true, acknowledges upstream prose changes and clears external_upstream_drifted to false.
+	AcknowledgeExternalDrift bool `protobuf:"varint,27,opt,name=acknowledge_external_drift,json=acknowledgeExternalDrift,proto3" json:"acknowledge_external_drift,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *UpdateTaskRequest) Reset() {
@@ -2091,6 +2162,34 @@ func (x *UpdateTaskRequest) GetTags() []string {
 func (x *UpdateTaskRequest) GetReplaceTags() bool {
 	if x != nil {
 		return x.ReplaceTags
+	}
+	return false
+}
+
+func (x *UpdateTaskRequest) GetExternalProvider() string {
+	if x != nil && x.ExternalProvider != nil {
+		return *x.ExternalProvider
+	}
+	return ""
+}
+
+func (x *UpdateTaskRequest) GetExternalUrl() string {
+	if x != nil && x.ExternalUrl != nil {
+		return *x.ExternalUrl
+	}
+	return ""
+}
+
+func (x *UpdateTaskRequest) GetExternalStatus() string {
+	if x != nil && x.ExternalStatus != nil {
+		return *x.ExternalStatus
+	}
+	return ""
+}
+
+func (x *UpdateTaskRequest) GetAcknowledgeExternalDrift() bool {
+	if x != nil {
+		return x.AcknowledgeExternalDrift
 	}
 	return false
 }
@@ -4335,7 +4434,7 @@ var File_flowsk_task_v1_task_proto protoreflect.FileDescriptor
 
 const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\n" +
-	"\x19flowsk/task/v1/task.proto\x12\x0eflowsk.task.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fflowsk/project/v1/project.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe3\f\n" +
+	"\x19flowsk/task/v1/task.proto\x12\x0eflowsk.task.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fflowsk/project/v1/project.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x81\x10\n" +
 	"\x04Task\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -4376,7 +4475,14 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\vexternal_id\x18\x1b \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\n" +
 	"externalId\x12\"\n" +
 	"\x04tags\x18\x1c \x03(\tB\x0e\xbaH\v\x92\x01\b\"\x06r\x04\x10\x01\x18@R\x04tags\x12@\n" +
-	"\x0elast_signal_at\x18\x1d \x01(\v2\x1a.google.protobuf.TimestampR\flastSignalAtB\x0f\n" +
+	"\x0elast_signal_at\x18\x1d \x01(\v2\x1a.google.protobuf.TimestampR\flastSignalAt\x124\n" +
+	"\x11external_provider\x18\x1e \x01(\tB\a\xbaH\x04r\x02\x18 R\x10externalProvider\x12+\n" +
+	"\fexternal_url\x18\x1f \x01(\tB\b\xbaH\x05r\x03\x18\x80\x10R\vexternalUrl\x121\n" +
+	"\x0fexternal_status\x18  \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x0eexternalStatus\x12J\n" +
+	"\x13external_updated_at\x18! \x01(\v2\x1a.google.protobuf.TimestampR\x11externalUpdatedAt\x12@\n" +
+	"\x0elast_synced_at\x18\" \x01(\v2\x1a.google.protobuf.TimestampR\flastSyncedAt\x12<\n" +
+	"\x15external_content_hash\x18# \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x13externalContentHash\x12:\n" +
+	"\x19external_upstream_drifted\x18$ \x01(\bR\x17externalUpstreamDriftedB\x0f\n" +
 	"\r_objective_idB\x11\n" +
 	"\x0f_parent_task_idB\x14\n" +
 	"\x12_assignee_actor_idB\x16\n" +
@@ -4520,7 +4626,7 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\x13_external_id_filter\"g\n" +
 	"\x11ListTasksResponse\x12*\n" +
 	"\x05tasks\x18\x01 \x03(\v2\x14.flowsk.task.v1.TaskR\x05tasks\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xcd\t\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xeb\v\n" +
 	"\x11UpdateTaskRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12!\n" +
@@ -4549,7 +4655,12 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"externalId\x88\x01\x01\x12*\n" +
 	"\x11clear_external_id\x18\x15 \x01(\bR\x0fclearExternalId\x12\"\n" +
 	"\x04tags\x18\x16 \x03(\tB\x0e\xbaH\v\x92\x01\b\"\x06r\x04\x10\x01\x18@R\x04tags\x12!\n" +
-	"\freplace_tags\x18\x17 \x01(\bR\vreplaceTagsB\b\n" +
+	"\freplace_tags\x18\x17 \x01(\bR\vreplaceTags\x129\n" +
+	"\x11external_provider\x18\x18 \x01(\tB\a\xbaH\x04r\x02\x18 H\bR\x10externalProvider\x88\x01\x01\x120\n" +
+	"\fexternal_url\x18\x19 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x10H\tR\vexternalUrl\x88\x01\x01\x126\n" +
+	"\x0fexternal_status\x18\x1a \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01H\n" +
+	"R\x0eexternalStatus\x88\x01\x01\x12<\n" +
+	"\x1aacknowledge_external_drift\x18\x1b \x01(\bR\x18acknowledgeExternalDriftB\b\n" +
 	"\x06_titleB\x0e\n" +
 	"\f_descriptionB\x16\n" +
 	"\x14_acceptance_criteriaB\x0f\n" +
@@ -4557,7 +4668,10 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\x0f_parent_task_idB\x14\n" +
 	"\x12_assignee_actor_idB\x12\n" +
 	"\x10_estimate_pointsB\x0e\n" +
-	"\f_external_id\">\n" +
+	"\f_external_idB\x14\n" +
+	"\x12_external_providerB\x0f\n" +
+	"\r_external_urlB\x12\n" +
+	"\x10_external_status\">\n" +
 	"\x12UpdateTaskResponse\x12(\n" +
 	"\x04task\x18\x01 \x01(\v2\x14.flowsk.task.v1.TaskR\x04task\"\x9f\x02\n" +
 	"\x1aTransitionTaskStateRequest\x12+\n" +
@@ -4848,103 +4962,105 @@ var file_flowsk_task_v1_task_proto_depIdxs = []int32{
 	55, // 6: flowsk.task.v1.Task.created_at:type_name -> google.protobuf.Timestamp
 	55, // 7: flowsk.task.v1.Task.updated_at:type_name -> google.protobuf.Timestamp
 	55, // 8: flowsk.task.v1.Task.last_signal_at:type_name -> google.protobuf.Timestamp
-	2,  // 9: flowsk.task.v1.TaskRelation.relation_type:type_name -> flowsk.task.v1.TaskRelationType
-	55, // 10: flowsk.task.v1.TaskRelation.created_at:type_name -> google.protobuf.Timestamp
-	3,  // 11: flowsk.task.v1.TaskComment.kind:type_name -> flowsk.task.v1.TaskCommentKind
-	55, // 12: flowsk.task.v1.TaskComment.created_at:type_name -> google.protobuf.Timestamp
-	55, // 13: flowsk.task.v1.TaskComment.updated_at:type_name -> google.protobuf.Timestamp
-	0,  // 14: flowsk.task.v1.CompactTaskSummary.kind:type_name -> flowsk.task.v1.TaskKind
-	1,  // 15: flowsk.task.v1.CompactTaskSummary.priority:type_name -> flowsk.task.v1.TaskPriority
-	54, // 16: flowsk.task.v1.CompactTaskSummary.state_category:type_name -> flowsk.project.v1.WorkflowStateCategory
-	55, // 17: flowsk.task.v1.CompactTaskSummary.claim_expires_at:type_name -> google.protobuf.Timestamp
-	55, // 18: flowsk.task.v1.CompactTaskSummary.last_signal_at:type_name -> google.protobuf.Timestamp
-	54, // 19: flowsk.task.v1.StateCategoryCount.category:type_name -> flowsk.project.v1.WorkflowStateCategory
-	8,  // 20: flowsk.task.v1.ProjectDigest.counts_by_state_category:type_name -> flowsk.task.v1.StateCategoryCount
-	7,  // 21: flowsk.task.v1.ProjectDigest.active_blockers:type_name -> flowsk.task.v1.CompactTaskSummary
-	7,  // 22: flowsk.task.v1.ProjectDigest.unclaimed_high_priority_tasks:type_name -> flowsk.task.v1.CompactTaskSummary
-	55, // 23: flowsk.task.v1.ProjectDigest.generated_at:type_name -> google.protobuf.Timestamp
-	0,  // 24: flowsk.task.v1.CreateTaskRequest.kind:type_name -> flowsk.task.v1.TaskKind
-	1,  // 25: flowsk.task.v1.CreateTaskRequest.priority:type_name -> flowsk.task.v1.TaskPriority
-	55, // 26: flowsk.task.v1.CreateTaskRequest.due_at:type_name -> google.protobuf.Timestamp
-	4,  // 27: flowsk.task.v1.CreateTaskResponse.task:type_name -> flowsk.task.v1.Task
-	4,  // 28: flowsk.task.v1.GetTaskResponse.task:type_name -> flowsk.task.v1.Task
-	5,  // 29: flowsk.task.v1.GetTaskResponse.relations:type_name -> flowsk.task.v1.TaskRelation
-	4,  // 30: flowsk.task.v1.GetTaskByIdentifierResponse.task:type_name -> flowsk.task.v1.Task
-	5,  // 31: flowsk.task.v1.GetTaskByIdentifierResponse.relations:type_name -> flowsk.task.v1.TaskRelation
-	54, // 32: flowsk.task.v1.ListTasksRequest.state_category_filter:type_name -> flowsk.project.v1.WorkflowStateCategory
-	0,  // 33: flowsk.task.v1.ListTasksRequest.kind_filter:type_name -> flowsk.task.v1.TaskKind
-	1,  // 34: flowsk.task.v1.ListTasksRequest.priority_filter:type_name -> flowsk.task.v1.TaskPriority
-	4,  // 35: flowsk.task.v1.ListTasksResponse.tasks:type_name -> flowsk.task.v1.Task
-	0,  // 36: flowsk.task.v1.UpdateTaskRequest.kind:type_name -> flowsk.task.v1.TaskKind
-	1,  // 37: flowsk.task.v1.UpdateTaskRequest.priority:type_name -> flowsk.task.v1.TaskPriority
-	55, // 38: flowsk.task.v1.UpdateTaskRequest.due_at:type_name -> google.protobuf.Timestamp
-	4,  // 39: flowsk.task.v1.UpdateTaskResponse.task:type_name -> flowsk.task.v1.Task
-	4,  // 40: flowsk.task.v1.TransitionTaskStateResponse.task:type_name -> flowsk.task.v1.Task
-	4,  // 41: flowsk.task.v1.ClaimTaskResponse.task:type_name -> flowsk.task.v1.Task
-	4,  // 42: flowsk.task.v1.ReleaseTaskClaimResponse.task:type_name -> flowsk.task.v1.Task
-	2,  // 43: flowsk.task.v1.AddTaskRelationRequest.relation_type:type_name -> flowsk.task.v1.TaskRelationType
-	5,  // 44: flowsk.task.v1.AddTaskRelationResponse.relation:type_name -> flowsk.task.v1.TaskRelation
-	3,  // 45: flowsk.task.v1.AddTaskCommentRequest.kind:type_name -> flowsk.task.v1.TaskCommentKind
-	6,  // 46: flowsk.task.v1.AddTaskCommentResponse.comment:type_name -> flowsk.task.v1.TaskComment
-	3,  // 47: flowsk.task.v1.ListTaskCommentsRequest.kind_filter:type_name -> flowsk.task.v1.TaskCommentKind
-	6,  // 48: flowsk.task.v1.ListTaskCommentsResponse.comments:type_name -> flowsk.task.v1.TaskComment
-	7,  // 49: flowsk.task.v1.GetAgentWorkQueueResponse.ready_tasks:type_name -> flowsk.task.v1.CompactTaskSummary
-	7,  // 50: flowsk.task.v1.GetAgentWorkQueueResponse.claimed_by_caller:type_name -> flowsk.task.v1.CompactTaskSummary
-	9,  // 51: flowsk.task.v1.GetProjectDigestResponse.digest:type_name -> flowsk.task.v1.ProjectDigest
-	55, // 52: flowsk.task.v1.DeleteTaskResponse.deleted_at:type_name -> google.protobuf.Timestamp
-	4,  // 53: flowsk.task.v1.PutTaskMarkdownResponse.task:type_name -> flowsk.task.v1.Task
-	4,  // 54: flowsk.task.v1.DeleteTaskMarkdownResponse.task:type_name -> flowsk.task.v1.Task
-	4,  // 55: flowsk.task.v1.GetTaskByExternalIdResponse.task:type_name -> flowsk.task.v1.Task
-	5,  // 56: flowsk.task.v1.GetTaskByExternalIdResponse.relations:type_name -> flowsk.task.v1.TaskRelation
-	10, // 57: flowsk.task.v1.TaskService.CreateTask:input_type -> flowsk.task.v1.CreateTaskRequest
-	12, // 58: flowsk.task.v1.TaskService.GetTask:input_type -> flowsk.task.v1.GetTaskRequest
-	14, // 59: flowsk.task.v1.TaskService.GetTaskByIdentifier:input_type -> flowsk.task.v1.GetTaskByIdentifierRequest
-	52, // 60: flowsk.task.v1.TaskService.GetTaskByExternalId:input_type -> flowsk.task.v1.GetTaskByExternalIdRequest
-	16, // 61: flowsk.task.v1.TaskService.ListTasks:input_type -> flowsk.task.v1.ListTasksRequest
-	18, // 62: flowsk.task.v1.TaskService.UpdateTask:input_type -> flowsk.task.v1.UpdateTaskRequest
-	20, // 63: flowsk.task.v1.TaskService.TransitionTaskState:input_type -> flowsk.task.v1.TransitionTaskStateRequest
-	22, // 64: flowsk.task.v1.TaskService.ClaimTask:input_type -> flowsk.task.v1.ClaimTaskRequest
-	24, // 65: flowsk.task.v1.TaskService.ReleaseTaskClaim:input_type -> flowsk.task.v1.ReleaseTaskClaimRequest
-	26, // 66: flowsk.task.v1.TaskService.AddTaskRelation:input_type -> flowsk.task.v1.AddTaskRelationRequest
-	28, // 67: flowsk.task.v1.TaskService.RemoveTaskRelation:input_type -> flowsk.task.v1.RemoveTaskRelationRequest
-	30, // 68: flowsk.task.v1.TaskService.AddTaskComment:input_type -> flowsk.task.v1.AddTaskCommentRequest
-	32, // 69: flowsk.task.v1.TaskService.ListTaskComments:input_type -> flowsk.task.v1.ListTaskCommentsRequest
-	34, // 70: flowsk.task.v1.TaskService.GetAgentWorkQueue:input_type -> flowsk.task.v1.GetAgentWorkQueueRequest
-	36, // 71: flowsk.task.v1.TaskService.GetProjectDigest:input_type -> flowsk.task.v1.GetProjectDigestRequest
-	38, // 72: flowsk.task.v1.TaskService.DeleteTask:input_type -> flowsk.task.v1.DeleteTaskRequest
-	40, // 73: flowsk.task.v1.TaskService.GetTaskMarkdown:input_type -> flowsk.task.v1.GetTaskMarkdownRequest
-	42, // 74: flowsk.task.v1.TaskService.PutTaskMarkdown:input_type -> flowsk.task.v1.PutTaskMarkdownRequest
-	44, // 75: flowsk.task.v1.TaskService.DeleteTaskMarkdown:input_type -> flowsk.task.v1.DeleteTaskMarkdownRequest
-	46, // 76: flowsk.task.v1.TaskService.PurgeArchivedTasks:input_type -> flowsk.task.v1.PurgeArchivedTasksRequest
-	48, // 77: flowsk.task.v1.TaskService.InspectOrphanResources:input_type -> flowsk.task.v1.InspectOrphanResourcesRequest
-	50, // 78: flowsk.task.v1.TaskService.PruneOrphanResources:input_type -> flowsk.task.v1.PruneOrphanResourcesRequest
-	11, // 79: flowsk.task.v1.TaskService.CreateTask:output_type -> flowsk.task.v1.CreateTaskResponse
-	13, // 80: flowsk.task.v1.TaskService.GetTask:output_type -> flowsk.task.v1.GetTaskResponse
-	15, // 81: flowsk.task.v1.TaskService.GetTaskByIdentifier:output_type -> flowsk.task.v1.GetTaskByIdentifierResponse
-	53, // 82: flowsk.task.v1.TaskService.GetTaskByExternalId:output_type -> flowsk.task.v1.GetTaskByExternalIdResponse
-	17, // 83: flowsk.task.v1.TaskService.ListTasks:output_type -> flowsk.task.v1.ListTasksResponse
-	19, // 84: flowsk.task.v1.TaskService.UpdateTask:output_type -> flowsk.task.v1.UpdateTaskResponse
-	21, // 85: flowsk.task.v1.TaskService.TransitionTaskState:output_type -> flowsk.task.v1.TransitionTaskStateResponse
-	23, // 86: flowsk.task.v1.TaskService.ClaimTask:output_type -> flowsk.task.v1.ClaimTaskResponse
-	25, // 87: flowsk.task.v1.TaskService.ReleaseTaskClaim:output_type -> flowsk.task.v1.ReleaseTaskClaimResponse
-	27, // 88: flowsk.task.v1.TaskService.AddTaskRelation:output_type -> flowsk.task.v1.AddTaskRelationResponse
-	29, // 89: flowsk.task.v1.TaskService.RemoveTaskRelation:output_type -> flowsk.task.v1.RemoveTaskRelationResponse
-	31, // 90: flowsk.task.v1.TaskService.AddTaskComment:output_type -> flowsk.task.v1.AddTaskCommentResponse
-	33, // 91: flowsk.task.v1.TaskService.ListTaskComments:output_type -> flowsk.task.v1.ListTaskCommentsResponse
-	35, // 92: flowsk.task.v1.TaskService.GetAgentWorkQueue:output_type -> flowsk.task.v1.GetAgentWorkQueueResponse
-	37, // 93: flowsk.task.v1.TaskService.GetProjectDigest:output_type -> flowsk.task.v1.GetProjectDigestResponse
-	39, // 94: flowsk.task.v1.TaskService.DeleteTask:output_type -> flowsk.task.v1.DeleteTaskResponse
-	41, // 95: flowsk.task.v1.TaskService.GetTaskMarkdown:output_type -> flowsk.task.v1.GetTaskMarkdownResponse
-	43, // 96: flowsk.task.v1.TaskService.PutTaskMarkdown:output_type -> flowsk.task.v1.PutTaskMarkdownResponse
-	45, // 97: flowsk.task.v1.TaskService.DeleteTaskMarkdown:output_type -> flowsk.task.v1.DeleteTaskMarkdownResponse
-	47, // 98: flowsk.task.v1.TaskService.PurgeArchivedTasks:output_type -> flowsk.task.v1.PurgeArchivedTasksResponse
-	49, // 99: flowsk.task.v1.TaskService.InspectOrphanResources:output_type -> flowsk.task.v1.InspectOrphanResourcesResponse
-	51, // 100: flowsk.task.v1.TaskService.PruneOrphanResources:output_type -> flowsk.task.v1.PruneOrphanResourcesResponse
-	79, // [79:101] is the sub-list for method output_type
-	57, // [57:79] is the sub-list for method input_type
-	57, // [57:57] is the sub-list for extension type_name
-	57, // [57:57] is the sub-list for extension extendee
-	0,  // [0:57] is the sub-list for field type_name
+	55, // 9: flowsk.task.v1.Task.external_updated_at:type_name -> google.protobuf.Timestamp
+	55, // 10: flowsk.task.v1.Task.last_synced_at:type_name -> google.protobuf.Timestamp
+	2,  // 11: flowsk.task.v1.TaskRelation.relation_type:type_name -> flowsk.task.v1.TaskRelationType
+	55, // 12: flowsk.task.v1.TaskRelation.created_at:type_name -> google.protobuf.Timestamp
+	3,  // 13: flowsk.task.v1.TaskComment.kind:type_name -> flowsk.task.v1.TaskCommentKind
+	55, // 14: flowsk.task.v1.TaskComment.created_at:type_name -> google.protobuf.Timestamp
+	55, // 15: flowsk.task.v1.TaskComment.updated_at:type_name -> google.protobuf.Timestamp
+	0,  // 16: flowsk.task.v1.CompactTaskSummary.kind:type_name -> flowsk.task.v1.TaskKind
+	1,  // 17: flowsk.task.v1.CompactTaskSummary.priority:type_name -> flowsk.task.v1.TaskPriority
+	54, // 18: flowsk.task.v1.CompactTaskSummary.state_category:type_name -> flowsk.project.v1.WorkflowStateCategory
+	55, // 19: flowsk.task.v1.CompactTaskSummary.claim_expires_at:type_name -> google.protobuf.Timestamp
+	55, // 20: flowsk.task.v1.CompactTaskSummary.last_signal_at:type_name -> google.protobuf.Timestamp
+	54, // 21: flowsk.task.v1.StateCategoryCount.category:type_name -> flowsk.project.v1.WorkflowStateCategory
+	8,  // 22: flowsk.task.v1.ProjectDigest.counts_by_state_category:type_name -> flowsk.task.v1.StateCategoryCount
+	7,  // 23: flowsk.task.v1.ProjectDigest.active_blockers:type_name -> flowsk.task.v1.CompactTaskSummary
+	7,  // 24: flowsk.task.v1.ProjectDigest.unclaimed_high_priority_tasks:type_name -> flowsk.task.v1.CompactTaskSummary
+	55, // 25: flowsk.task.v1.ProjectDigest.generated_at:type_name -> google.protobuf.Timestamp
+	0,  // 26: flowsk.task.v1.CreateTaskRequest.kind:type_name -> flowsk.task.v1.TaskKind
+	1,  // 27: flowsk.task.v1.CreateTaskRequest.priority:type_name -> flowsk.task.v1.TaskPriority
+	55, // 28: flowsk.task.v1.CreateTaskRequest.due_at:type_name -> google.protobuf.Timestamp
+	4,  // 29: flowsk.task.v1.CreateTaskResponse.task:type_name -> flowsk.task.v1.Task
+	4,  // 30: flowsk.task.v1.GetTaskResponse.task:type_name -> flowsk.task.v1.Task
+	5,  // 31: flowsk.task.v1.GetTaskResponse.relations:type_name -> flowsk.task.v1.TaskRelation
+	4,  // 32: flowsk.task.v1.GetTaskByIdentifierResponse.task:type_name -> flowsk.task.v1.Task
+	5,  // 33: flowsk.task.v1.GetTaskByIdentifierResponse.relations:type_name -> flowsk.task.v1.TaskRelation
+	54, // 34: flowsk.task.v1.ListTasksRequest.state_category_filter:type_name -> flowsk.project.v1.WorkflowStateCategory
+	0,  // 35: flowsk.task.v1.ListTasksRequest.kind_filter:type_name -> flowsk.task.v1.TaskKind
+	1,  // 36: flowsk.task.v1.ListTasksRequest.priority_filter:type_name -> flowsk.task.v1.TaskPriority
+	4,  // 37: flowsk.task.v1.ListTasksResponse.tasks:type_name -> flowsk.task.v1.Task
+	0,  // 38: flowsk.task.v1.UpdateTaskRequest.kind:type_name -> flowsk.task.v1.TaskKind
+	1,  // 39: flowsk.task.v1.UpdateTaskRequest.priority:type_name -> flowsk.task.v1.TaskPriority
+	55, // 40: flowsk.task.v1.UpdateTaskRequest.due_at:type_name -> google.protobuf.Timestamp
+	4,  // 41: flowsk.task.v1.UpdateTaskResponse.task:type_name -> flowsk.task.v1.Task
+	4,  // 42: flowsk.task.v1.TransitionTaskStateResponse.task:type_name -> flowsk.task.v1.Task
+	4,  // 43: flowsk.task.v1.ClaimTaskResponse.task:type_name -> flowsk.task.v1.Task
+	4,  // 44: flowsk.task.v1.ReleaseTaskClaimResponse.task:type_name -> flowsk.task.v1.Task
+	2,  // 45: flowsk.task.v1.AddTaskRelationRequest.relation_type:type_name -> flowsk.task.v1.TaskRelationType
+	5,  // 46: flowsk.task.v1.AddTaskRelationResponse.relation:type_name -> flowsk.task.v1.TaskRelation
+	3,  // 47: flowsk.task.v1.AddTaskCommentRequest.kind:type_name -> flowsk.task.v1.TaskCommentKind
+	6,  // 48: flowsk.task.v1.AddTaskCommentResponse.comment:type_name -> flowsk.task.v1.TaskComment
+	3,  // 49: flowsk.task.v1.ListTaskCommentsRequest.kind_filter:type_name -> flowsk.task.v1.TaskCommentKind
+	6,  // 50: flowsk.task.v1.ListTaskCommentsResponse.comments:type_name -> flowsk.task.v1.TaskComment
+	7,  // 51: flowsk.task.v1.GetAgentWorkQueueResponse.ready_tasks:type_name -> flowsk.task.v1.CompactTaskSummary
+	7,  // 52: flowsk.task.v1.GetAgentWorkQueueResponse.claimed_by_caller:type_name -> flowsk.task.v1.CompactTaskSummary
+	9,  // 53: flowsk.task.v1.GetProjectDigestResponse.digest:type_name -> flowsk.task.v1.ProjectDigest
+	55, // 54: flowsk.task.v1.DeleteTaskResponse.deleted_at:type_name -> google.protobuf.Timestamp
+	4,  // 55: flowsk.task.v1.PutTaskMarkdownResponse.task:type_name -> flowsk.task.v1.Task
+	4,  // 56: flowsk.task.v1.DeleteTaskMarkdownResponse.task:type_name -> flowsk.task.v1.Task
+	4,  // 57: flowsk.task.v1.GetTaskByExternalIdResponse.task:type_name -> flowsk.task.v1.Task
+	5,  // 58: flowsk.task.v1.GetTaskByExternalIdResponse.relations:type_name -> flowsk.task.v1.TaskRelation
+	10, // 59: flowsk.task.v1.TaskService.CreateTask:input_type -> flowsk.task.v1.CreateTaskRequest
+	12, // 60: flowsk.task.v1.TaskService.GetTask:input_type -> flowsk.task.v1.GetTaskRequest
+	14, // 61: flowsk.task.v1.TaskService.GetTaskByIdentifier:input_type -> flowsk.task.v1.GetTaskByIdentifierRequest
+	52, // 62: flowsk.task.v1.TaskService.GetTaskByExternalId:input_type -> flowsk.task.v1.GetTaskByExternalIdRequest
+	16, // 63: flowsk.task.v1.TaskService.ListTasks:input_type -> flowsk.task.v1.ListTasksRequest
+	18, // 64: flowsk.task.v1.TaskService.UpdateTask:input_type -> flowsk.task.v1.UpdateTaskRequest
+	20, // 65: flowsk.task.v1.TaskService.TransitionTaskState:input_type -> flowsk.task.v1.TransitionTaskStateRequest
+	22, // 66: flowsk.task.v1.TaskService.ClaimTask:input_type -> flowsk.task.v1.ClaimTaskRequest
+	24, // 67: flowsk.task.v1.TaskService.ReleaseTaskClaim:input_type -> flowsk.task.v1.ReleaseTaskClaimRequest
+	26, // 68: flowsk.task.v1.TaskService.AddTaskRelation:input_type -> flowsk.task.v1.AddTaskRelationRequest
+	28, // 69: flowsk.task.v1.TaskService.RemoveTaskRelation:input_type -> flowsk.task.v1.RemoveTaskRelationRequest
+	30, // 70: flowsk.task.v1.TaskService.AddTaskComment:input_type -> flowsk.task.v1.AddTaskCommentRequest
+	32, // 71: flowsk.task.v1.TaskService.ListTaskComments:input_type -> flowsk.task.v1.ListTaskCommentsRequest
+	34, // 72: flowsk.task.v1.TaskService.GetAgentWorkQueue:input_type -> flowsk.task.v1.GetAgentWorkQueueRequest
+	36, // 73: flowsk.task.v1.TaskService.GetProjectDigest:input_type -> flowsk.task.v1.GetProjectDigestRequest
+	38, // 74: flowsk.task.v1.TaskService.DeleteTask:input_type -> flowsk.task.v1.DeleteTaskRequest
+	40, // 75: flowsk.task.v1.TaskService.GetTaskMarkdown:input_type -> flowsk.task.v1.GetTaskMarkdownRequest
+	42, // 76: flowsk.task.v1.TaskService.PutTaskMarkdown:input_type -> flowsk.task.v1.PutTaskMarkdownRequest
+	44, // 77: flowsk.task.v1.TaskService.DeleteTaskMarkdown:input_type -> flowsk.task.v1.DeleteTaskMarkdownRequest
+	46, // 78: flowsk.task.v1.TaskService.PurgeArchivedTasks:input_type -> flowsk.task.v1.PurgeArchivedTasksRequest
+	48, // 79: flowsk.task.v1.TaskService.InspectOrphanResources:input_type -> flowsk.task.v1.InspectOrphanResourcesRequest
+	50, // 80: flowsk.task.v1.TaskService.PruneOrphanResources:input_type -> flowsk.task.v1.PruneOrphanResourcesRequest
+	11, // 81: flowsk.task.v1.TaskService.CreateTask:output_type -> flowsk.task.v1.CreateTaskResponse
+	13, // 82: flowsk.task.v1.TaskService.GetTask:output_type -> flowsk.task.v1.GetTaskResponse
+	15, // 83: flowsk.task.v1.TaskService.GetTaskByIdentifier:output_type -> flowsk.task.v1.GetTaskByIdentifierResponse
+	53, // 84: flowsk.task.v1.TaskService.GetTaskByExternalId:output_type -> flowsk.task.v1.GetTaskByExternalIdResponse
+	17, // 85: flowsk.task.v1.TaskService.ListTasks:output_type -> flowsk.task.v1.ListTasksResponse
+	19, // 86: flowsk.task.v1.TaskService.UpdateTask:output_type -> flowsk.task.v1.UpdateTaskResponse
+	21, // 87: flowsk.task.v1.TaskService.TransitionTaskState:output_type -> flowsk.task.v1.TransitionTaskStateResponse
+	23, // 88: flowsk.task.v1.TaskService.ClaimTask:output_type -> flowsk.task.v1.ClaimTaskResponse
+	25, // 89: flowsk.task.v1.TaskService.ReleaseTaskClaim:output_type -> flowsk.task.v1.ReleaseTaskClaimResponse
+	27, // 90: flowsk.task.v1.TaskService.AddTaskRelation:output_type -> flowsk.task.v1.AddTaskRelationResponse
+	29, // 91: flowsk.task.v1.TaskService.RemoveTaskRelation:output_type -> flowsk.task.v1.RemoveTaskRelationResponse
+	31, // 92: flowsk.task.v1.TaskService.AddTaskComment:output_type -> flowsk.task.v1.AddTaskCommentResponse
+	33, // 93: flowsk.task.v1.TaskService.ListTaskComments:output_type -> flowsk.task.v1.ListTaskCommentsResponse
+	35, // 94: flowsk.task.v1.TaskService.GetAgentWorkQueue:output_type -> flowsk.task.v1.GetAgentWorkQueueResponse
+	37, // 95: flowsk.task.v1.TaskService.GetProjectDigest:output_type -> flowsk.task.v1.GetProjectDigestResponse
+	39, // 96: flowsk.task.v1.TaskService.DeleteTask:output_type -> flowsk.task.v1.DeleteTaskResponse
+	41, // 97: flowsk.task.v1.TaskService.GetTaskMarkdown:output_type -> flowsk.task.v1.GetTaskMarkdownResponse
+	43, // 98: flowsk.task.v1.TaskService.PutTaskMarkdown:output_type -> flowsk.task.v1.PutTaskMarkdownResponse
+	45, // 99: flowsk.task.v1.TaskService.DeleteTaskMarkdown:output_type -> flowsk.task.v1.DeleteTaskMarkdownResponse
+	47, // 100: flowsk.task.v1.TaskService.PurgeArchivedTasks:output_type -> flowsk.task.v1.PurgeArchivedTasksResponse
+	49, // 101: flowsk.task.v1.TaskService.InspectOrphanResources:output_type -> flowsk.task.v1.InspectOrphanResourcesResponse
+	51, // 102: flowsk.task.v1.TaskService.PruneOrphanResources:output_type -> flowsk.task.v1.PruneOrphanResourcesResponse
+	81, // [81:103] is the sub-list for method output_type
+	59, // [59:81] is the sub-list for method input_type
+	59, // [59:59] is the sub-list for extension type_name
+	59, // [59:59] is the sub-list for extension extendee
+	0,  // [0:59] is the sub-list for field type_name
 }
 
 func init() { file_flowsk_task_v1_task_proto_init() }

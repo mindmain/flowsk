@@ -2040,9 +2040,23 @@ type SyncTask struct {
 	// UTC last modification timestamp.
 	UpdatedAt *timestamppb.Timestamp `protobuf:"bytes,25,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	// Optional UTC soft-deletion timestamp (unset when active).
-	DeletedAt     *timestamppb.Timestamp `protobuf:"bytes,26,opt,name=deleted_at,json=deletedAt,proto3" json:"deleted_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	DeletedAt *timestamppb.Timestamp `protobuf:"bytes,26,opt,name=deleted_at,json=deletedAt,proto3" json:"deleted_at,omitempty"`
+	// Optional normalized external tracker provider slug (for example, "clickup").
+	ExternalProvider *string `protobuf:"bytes,27,opt,name=external_provider,json=externalProvider,proto3,oneof" json:"external_provider,omitempty"`
+	// Optional validated HTTP/HTTPS external tracker task deep link.
+	ExternalUrl *string `protobuf:"bytes,28,opt,name=external_url,json=externalUrl,proto3,oneof" json:"external_url,omitempty"`
+	// Optional cached raw status label from the upstream external tracker.
+	ExternalStatus *string `protobuf:"bytes,29,opt,name=external_status,json=externalStatus,proto3,oneof" json:"external_status,omitempty"`
+	// Optional UTC timestamp recording the upstream task's last modification.
+	ExternalUpdatedAt *timestamppb.Timestamp `protobuf:"bytes,30,opt,name=external_updated_at,json=externalUpdatedAt,proto3" json:"external_updated_at,omitempty"`
+	// Optional UTC timestamp recording the last completed external sync pass.
+	LastSyncedAt *timestamppb.Timestamp `protobuf:"bytes,31,opt,name=last_synced_at,json=lastSyncedAt,proto3" json:"last_synced_at,omitempty"`
+	// Optional lowercase hex SHA-256 hash of upstream content for drift detection.
+	ExternalContentHash *string `protobuf:"bytes,32,opt,name=external_content_hash,json=externalContentHash,proto3,oneof" json:"external_content_hash,omitempty"`
+	// Indicates whether upstream external content drifted relative to local specs.
+	ExternalUpstreamDrifted bool `protobuf:"varint,33,opt,name=external_upstream_drifted,json=externalUpstreamDrifted,proto3" json:"external_upstream_drifted,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *SyncTask) Reset() {
@@ -2255,6 +2269,55 @@ func (x *SyncTask) GetDeletedAt() *timestamppb.Timestamp {
 		return x.DeletedAt
 	}
 	return nil
+}
+
+func (x *SyncTask) GetExternalProvider() string {
+	if x != nil && x.ExternalProvider != nil {
+		return *x.ExternalProvider
+	}
+	return ""
+}
+
+func (x *SyncTask) GetExternalUrl() string {
+	if x != nil && x.ExternalUrl != nil {
+		return *x.ExternalUrl
+	}
+	return ""
+}
+
+func (x *SyncTask) GetExternalStatus() string {
+	if x != nil && x.ExternalStatus != nil {
+		return *x.ExternalStatus
+	}
+	return ""
+}
+
+func (x *SyncTask) GetExternalUpdatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExternalUpdatedAt
+	}
+	return nil
+}
+
+func (x *SyncTask) GetLastSyncedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastSyncedAt
+	}
+	return nil
+}
+
+func (x *SyncTask) GetExternalContentHash() string {
+	if x != nil && x.ExternalContentHash != nil {
+		return *x.ExternalContentHash
+	}
+	return ""
+}
+
+func (x *SyncTask) GetExternalUpstreamDrifted() bool {
+	if x != nil {
+		return x.ExternalUpstreamDrifted
+	}
+	return false
 }
 
 // SyncTaskLabel represents one row from the `task_labels` join table.
@@ -3181,7 +3244,7 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"\n" +
 	"deleted_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAtB\x16\n" +
 	"\x14_parent_objective_idB\x16\n" +
-	"\x14_created_by_actor_id\"\x8c\v\n" +
+	"\x14_created_by_actor_id\"\x93\x0f\n" +
 	"\bSyncTask\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -3217,7 +3280,15 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"\n" +
 	"updated_at\x18\x19 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x129\n" +
 	"\n" +
-	"deleted_at\x18\x1a \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAtB\x0f\n" +
+	"deleted_at\x18\x1a \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt\x129\n" +
+	"\x11external_provider\x18\x1b \x01(\tB\a\xbaH\x04r\x02\x18 H\bR\x10externalProvider\x88\x01\x01\x120\n" +
+	"\fexternal_url\x18\x1c \x01(\tB\b\xbaH\x05r\x03\x18\x80\x10H\tR\vexternalUrl\x88\x01\x01\x126\n" +
+	"\x0fexternal_status\x18\x1d \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01H\n" +
+	"R\x0eexternalStatus\x88\x01\x01\x12J\n" +
+	"\x13external_updated_at\x18\x1e \x01(\v2\x1a.google.protobuf.TimestampR\x11externalUpdatedAt\x12@\n" +
+	"\x0elast_synced_at\x18\x1f \x01(\v2\x1a.google.protobuf.TimestampR\flastSyncedAt\x12A\n" +
+	"\x15external_content_hash\x18  \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01H\vR\x13externalContentHash\x88\x01\x01\x12:\n" +
+	"\x19external_upstream_drifted\x18! \x01(\bR\x17externalUpstreamDriftedB\x0f\n" +
 	"\r_objective_idB\x11\n" +
 	"\x0f_parent_task_idB\x12\n" +
 	"\x10_estimate_pointsB\x14\n" +
@@ -3225,7 +3296,11 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"\x12_assignee_actor_idB\x16\n" +
 	"\x14_claimed_by_actor_idB\x0e\n" +
 	"\f_claim_tokenB\x0e\n" +
-	"\f_external_id\"\xbf\x01\n" +
+	"\f_external_idB\x14\n" +
+	"\x12_external_providerB\x0f\n" +
+	"\r_external_urlB\x12\n" +
+	"\x10_external_statusB\x18\n" +
+	"\x16_external_content_hash\"\xbf\x01\n" +
 	"\rSyncTaskLabel\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12!\n" +
 	"\atask_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x06taskId\x12#\n" +
@@ -3418,44 +3493,46 @@ var file_flowsk_sync_v1_sync_proto_depIdxs = []int32{
 	25, // 49: flowsk.sync.v1.SyncTask.created_at:type_name -> google.protobuf.Timestamp
 	25, // 50: flowsk.sync.v1.SyncTask.updated_at:type_name -> google.protobuf.Timestamp
 	25, // 51: flowsk.sync.v1.SyncTask.deleted_at:type_name -> google.protobuf.Timestamp
-	25, // 52: flowsk.sync.v1.SyncTaskLabel.created_at:type_name -> google.protobuf.Timestamp
-	25, // 53: flowsk.sync.v1.SyncTaskRelation.created_at:type_name -> google.protobuf.Timestamp
-	25, // 54: flowsk.sync.v1.SyncTaskComment.created_at:type_name -> google.protobuf.Timestamp
-	25, // 55: flowsk.sync.v1.SyncTaskComment.updated_at:type_name -> google.protobuf.Timestamp
-	25, // 56: flowsk.sync.v1.SyncTaskComment.deleted_at:type_name -> google.protobuf.Timestamp
-	25, // 57: flowsk.sync.v1.SyncQuestion.answered_at:type_name -> google.protobuf.Timestamp
-	25, // 58: flowsk.sync.v1.SyncQuestion.created_at:type_name -> google.protobuf.Timestamp
-	25, // 59: flowsk.sync.v1.SyncQuestion.updated_at:type_name -> google.protobuf.Timestamp
-	25, // 60: flowsk.sync.v1.SyncQuestion.deleted_at:type_name -> google.protobuf.Timestamp
-	25, // 61: flowsk.sync.v1.InstanceSnapshot.exported_at:type_name -> google.protobuf.Timestamp
-	8,  // 62: flowsk.sync.v1.InstanceSnapshot.counts:type_name -> flowsk.sync.v1.InstanceEntityCounts
-	12, // 63: flowsk.sync.v1.InstanceSnapshot.workspaces:type_name -> flowsk.sync.v1.SyncWorkspace
-	13, // 64: flowsk.sync.v1.InstanceSnapshot.actors:type_name -> flowsk.sync.v1.SyncActor
-	14, // 65: flowsk.sync.v1.InstanceSnapshot.projects:type_name -> flowsk.sync.v1.SyncProject
-	15, // 66: flowsk.sync.v1.InstanceSnapshot.project_bindings:type_name -> flowsk.sync.v1.SyncProjectBinding
-	16, // 67: flowsk.sync.v1.InstanceSnapshot.workflow_states:type_name -> flowsk.sync.v1.SyncWorkflowState
-	17, // 68: flowsk.sync.v1.InstanceSnapshot.labels:type_name -> flowsk.sync.v1.SyncLabel
-	18, // 69: flowsk.sync.v1.InstanceSnapshot.objectives:type_name -> flowsk.sync.v1.SyncObjective
-	19, // 70: flowsk.sync.v1.InstanceSnapshot.tasks:type_name -> flowsk.sync.v1.SyncTask
-	20, // 71: flowsk.sync.v1.InstanceSnapshot.task_labels:type_name -> flowsk.sync.v1.SyncTaskLabel
-	21, // 72: flowsk.sync.v1.InstanceSnapshot.task_relations:type_name -> flowsk.sync.v1.SyncTaskRelation
-	22, // 73: flowsk.sync.v1.InstanceSnapshot.task_comments:type_name -> flowsk.sync.v1.SyncTaskComment
-	23, // 74: flowsk.sync.v1.InstanceSnapshot.questions:type_name -> flowsk.sync.v1.SyncQuestion
-	11, // 75: flowsk.sync.v1.InstanceSnapshot.project_docs:type_name -> flowsk.sync.v1.MarkdownDocRecord
-	11, // 76: flowsk.sync.v1.InstanceSnapshot.task_docs:type_name -> flowsk.sync.v1.MarkdownDocRecord
-	0,  // 77: flowsk.sync.v1.SyncService.GetInstanceInfo:input_type -> flowsk.sync.v1.GetInstanceInfoRequest
-	2,  // 78: flowsk.sync.v1.SyncService.GetSyncFingerprint:input_type -> flowsk.sync.v1.GetSyncFingerprintRequest
-	4,  // 79: flowsk.sync.v1.SyncService.ExportSnapshot:input_type -> flowsk.sync.v1.ExportSnapshotRequest
-	6,  // 80: flowsk.sync.v1.SyncService.ImportSnapshot:input_type -> flowsk.sync.v1.ImportSnapshotRequest
-	1,  // 81: flowsk.sync.v1.SyncService.GetInstanceInfo:output_type -> flowsk.sync.v1.GetInstanceInfoResponse
-	3,  // 82: flowsk.sync.v1.SyncService.GetSyncFingerprint:output_type -> flowsk.sync.v1.GetSyncFingerprintResponse
-	5,  // 83: flowsk.sync.v1.SyncService.ExportSnapshot:output_type -> flowsk.sync.v1.ExportSnapshotResponse
-	7,  // 84: flowsk.sync.v1.SyncService.ImportSnapshot:output_type -> flowsk.sync.v1.ImportSnapshotResponse
-	81, // [81:85] is the sub-list for method output_type
-	77, // [77:81] is the sub-list for method input_type
-	77, // [77:77] is the sub-list for extension type_name
-	77, // [77:77] is the sub-list for extension extendee
-	0,  // [0:77] is the sub-list for field type_name
+	25, // 52: flowsk.sync.v1.SyncTask.external_updated_at:type_name -> google.protobuf.Timestamp
+	25, // 53: flowsk.sync.v1.SyncTask.last_synced_at:type_name -> google.protobuf.Timestamp
+	25, // 54: flowsk.sync.v1.SyncTaskLabel.created_at:type_name -> google.protobuf.Timestamp
+	25, // 55: flowsk.sync.v1.SyncTaskRelation.created_at:type_name -> google.protobuf.Timestamp
+	25, // 56: flowsk.sync.v1.SyncTaskComment.created_at:type_name -> google.protobuf.Timestamp
+	25, // 57: flowsk.sync.v1.SyncTaskComment.updated_at:type_name -> google.protobuf.Timestamp
+	25, // 58: flowsk.sync.v1.SyncTaskComment.deleted_at:type_name -> google.protobuf.Timestamp
+	25, // 59: flowsk.sync.v1.SyncQuestion.answered_at:type_name -> google.protobuf.Timestamp
+	25, // 60: flowsk.sync.v1.SyncQuestion.created_at:type_name -> google.protobuf.Timestamp
+	25, // 61: flowsk.sync.v1.SyncQuestion.updated_at:type_name -> google.protobuf.Timestamp
+	25, // 62: flowsk.sync.v1.SyncQuestion.deleted_at:type_name -> google.protobuf.Timestamp
+	25, // 63: flowsk.sync.v1.InstanceSnapshot.exported_at:type_name -> google.protobuf.Timestamp
+	8,  // 64: flowsk.sync.v1.InstanceSnapshot.counts:type_name -> flowsk.sync.v1.InstanceEntityCounts
+	12, // 65: flowsk.sync.v1.InstanceSnapshot.workspaces:type_name -> flowsk.sync.v1.SyncWorkspace
+	13, // 66: flowsk.sync.v1.InstanceSnapshot.actors:type_name -> flowsk.sync.v1.SyncActor
+	14, // 67: flowsk.sync.v1.InstanceSnapshot.projects:type_name -> flowsk.sync.v1.SyncProject
+	15, // 68: flowsk.sync.v1.InstanceSnapshot.project_bindings:type_name -> flowsk.sync.v1.SyncProjectBinding
+	16, // 69: flowsk.sync.v1.InstanceSnapshot.workflow_states:type_name -> flowsk.sync.v1.SyncWorkflowState
+	17, // 70: flowsk.sync.v1.InstanceSnapshot.labels:type_name -> flowsk.sync.v1.SyncLabel
+	18, // 71: flowsk.sync.v1.InstanceSnapshot.objectives:type_name -> flowsk.sync.v1.SyncObjective
+	19, // 72: flowsk.sync.v1.InstanceSnapshot.tasks:type_name -> flowsk.sync.v1.SyncTask
+	20, // 73: flowsk.sync.v1.InstanceSnapshot.task_labels:type_name -> flowsk.sync.v1.SyncTaskLabel
+	21, // 74: flowsk.sync.v1.InstanceSnapshot.task_relations:type_name -> flowsk.sync.v1.SyncTaskRelation
+	22, // 75: flowsk.sync.v1.InstanceSnapshot.task_comments:type_name -> flowsk.sync.v1.SyncTaskComment
+	23, // 76: flowsk.sync.v1.InstanceSnapshot.questions:type_name -> flowsk.sync.v1.SyncQuestion
+	11, // 77: flowsk.sync.v1.InstanceSnapshot.project_docs:type_name -> flowsk.sync.v1.MarkdownDocRecord
+	11, // 78: flowsk.sync.v1.InstanceSnapshot.task_docs:type_name -> flowsk.sync.v1.MarkdownDocRecord
+	0,  // 79: flowsk.sync.v1.SyncService.GetInstanceInfo:input_type -> flowsk.sync.v1.GetInstanceInfoRequest
+	2,  // 80: flowsk.sync.v1.SyncService.GetSyncFingerprint:input_type -> flowsk.sync.v1.GetSyncFingerprintRequest
+	4,  // 81: flowsk.sync.v1.SyncService.ExportSnapshot:input_type -> flowsk.sync.v1.ExportSnapshotRequest
+	6,  // 82: flowsk.sync.v1.SyncService.ImportSnapshot:input_type -> flowsk.sync.v1.ImportSnapshotRequest
+	1,  // 83: flowsk.sync.v1.SyncService.GetInstanceInfo:output_type -> flowsk.sync.v1.GetInstanceInfoResponse
+	3,  // 84: flowsk.sync.v1.SyncService.GetSyncFingerprint:output_type -> flowsk.sync.v1.GetSyncFingerprintResponse
+	5,  // 85: flowsk.sync.v1.SyncService.ExportSnapshot:output_type -> flowsk.sync.v1.ExportSnapshotResponse
+	7,  // 86: flowsk.sync.v1.SyncService.ImportSnapshot:output_type -> flowsk.sync.v1.ImportSnapshotResponse
+	83, // [83:87] is the sub-list for method output_type
+	79, // [79:83] is the sub-list for method input_type
+	79, // [79:79] is the sub-list for extension type_name
+	79, // [79:79] is the sub-list for extension extendee
+	0,  // [0:79] is the sub-list for field type_name
 }
 
 func init() { file_flowsk_sync_v1_sync_proto_init() }
