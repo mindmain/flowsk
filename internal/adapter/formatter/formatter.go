@@ -23,10 +23,12 @@ import (
 	"os"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 )
@@ -128,9 +130,42 @@ type BoardView struct {
 	Digest task.ProjectDigest
 }
 
+// QuestionView pairs a domain Question entity with optional resolved human/LLM
+// reference keys and actor handles for terminal, compact, TSV, JSON, and
+// Markdown rendering.
+type QuestionView struct {
+	// Question holds the core domain Question entity.
+	Question question.Question
+
+	// ProjectKey optionally identifies the owning project key or slug (for example, "FLW").
+	ProjectKey string
+
+	// ObjectiveSlug optionally identifies the linked Objective slug or key.
+	ObjectiveSlug string
+
+	// TaskKey optionally identifies the linked Task key (for example, "FLW-104").
+	TaskKey string
+
+	// AskedByHandle optionally identifies the actor handle that opened the question.
+	AskedByHandle string
+
+	// AnsweredByHandle optionally identifies the actor handle that resolved the question.
+	AnsweredByHandle string
+}
+
+// QuestionListResult wraps a paginated slice of QuestionView items with an
+// optional continuation cursor for rendering list responses.
+type QuestionListResult struct {
+	// Items holds the returned QuestionView projections.
+	Items []QuestionView
+
+	// NextCursor holds an optional opaque continuation token when more questions remain.
+	NextCursor string
+}
+
 // OutputFormatter serializes Flowsk domain projections (workspaces, projects,
-// goals/objectives, tasks, terminal boards, and audit history) into an
-// `io.Writer` while strictly respecting TokenBudgetOptions.
+// goals/objectives, tasks, questions, terminal boards, and audit history) into
+// an `io.Writer` while strictly respecting TokenBudgetOptions.
 type OutputFormatter interface {
 	// FormatWorkspaces renders a list of Workspaces in terminal-human or low-token form.
 	FormatWorkspaces(ctx context.Context, w io.Writer, items []workspace.Workspace, opts TokenBudgetOptions) error
@@ -152,6 +187,15 @@ type OutputFormatter interface {
 
 	// FormatTaskQueue renders a slice of CompactTaskSummary items within the token budget.
 	FormatTaskQueue(ctx context.Context, w io.Writer, items []task.CompactTaskSummary, opts TokenBudgetOptions) error
+
+	// FormatQuestion renders a single QuestionView with optional context and resolution details.
+	FormatQuestion(ctx context.Context, w io.Writer, item QuestionView, opts TokenBudgetOptions) error
+
+	// FormatQuestions renders a slice of QuestionView items within the token budget.
+	FormatQuestions(ctx context.Context, w io.Writer, items []QuestionView, opts TokenBudgetOptions) error
+
+	// FormatQuestionList renders a paginated QuestionListResult within the token budget.
+	FormatQuestionList(ctx context.Context, w io.Writer, result QuestionListResult, opts TokenBudgetOptions) error
 
 	// FormatProjectDigest renders a situational-awareness ProjectDigest within the token budget.
 	FormatProjectDigest(ctx context.Context, w io.Writer, digest task.ProjectDigest, opts TokenBudgetOptions) error
@@ -353,6 +397,73 @@ func (f *Formatter) FormatTaskQueue(ctx context.Context, w io.Writer, items []ta
 	}
 }
 
+// FormatQuestion renders a single QuestionView across any supported Format.
+func (f *Formatter) FormatQuestion(ctx context.Context, w io.Writer, item QuestionView, opts TokenBudgetOptions) error {
+	const op = "formatter.OutputFormatter.FormatQuestion"
+	resolved, err := validateCall(ctx, w, op, opts)
+	if err != nil {
+		return err
+	}
+	switch resolved {
+	case FormatHuman:
+		return formatQuestionHuman(w, item, opts)
+	case FormatCompact:
+		return formatQuestionCompact(w, item, opts)
+	case FormatTSV:
+		return formatQuestionTSV(w, item, opts)
+	case FormatJSONL:
+		return formatJSONLRecords(w, []map[string]any{questionViewToJSONMap(item, opts)}, opts)
+	case FormatJSON:
+		return formatSingleJSON(w, questionViewToJSONMap(item, opts), opts)
+	case FormatMarkdown, FormatMarkdownShort:
+		return formatQuestionMarkdown(w, item, opts)
+	default:
+		return errs.Validation(op, "unsupported format")
+	}
+}
+
+// FormatQuestions renders a slice of QuestionView items across any supported Format.
+func (f *Formatter) FormatQuestions(ctx context.Context, w io.Writer, items []QuestionView, opts TokenBudgetOptions) error {
+	const op = "formatter.OutputFormatter.FormatQuestions"
+	resolved, err := validateCall(ctx, w, op, opts)
+	if err != nil {
+		return err
+	}
+	return f.formatQuestionsResolved(w, resolved, op, items, opts)
+}
+
+// FormatQuestionList renders a paginated QuestionListResult across any supported Format.
+func (f *Formatter) FormatQuestionList(ctx context.Context, w io.Writer, result QuestionListResult, opts TokenBudgetOptions) error {
+	const op = "formatter.OutputFormatter.FormatQuestionList"
+	resolved, err := validateCall(ctx, w, op, opts)
+	if err != nil {
+		return err
+	}
+	if resolved == FormatJSON {
+		return formatQuestionListJSON(w, result, opts)
+	}
+	return f.formatQuestionsResolved(w, resolved, op, result.Items, opts)
+}
+
+func (f *Formatter) formatQuestionsResolved(w io.Writer, resolved Format, op string, items []QuestionView, opts TokenBudgetOptions) error {
+	switch resolved {
+	case FormatHuman:
+		return formatQuestionsHuman(w, items, opts)
+	case FormatCompact:
+		return formatQuestionsCompact(w, items, opts)
+	case FormatTSV:
+		return formatQuestionsTSV(w, items, opts)
+	case FormatJSONL:
+		return formatQuestionsJSONL(w, items, opts)
+	case FormatJSON:
+		return formatQuestionsJSON(w, items, opts)
+	case FormatMarkdown, FormatMarkdownShort:
+		return formatQuestionsMarkdown(w, items, opts)
+	default:
+		return errs.Validation(op, "unsupported format")
+	}
+}
+
 // FormatProjectDigest renders a situational-awareness ProjectDigest across any supported Format.
 func (f *Formatter) FormatProjectDigest(ctx context.Context, w io.Writer, digest task.ProjectDigest, opts TokenBudgetOptions) error {
 	const op = "formatter.OutputFormatter.FormatProjectDigest"
@@ -538,6 +649,71 @@ func statusBadge(s task.Status, blockers int32) string {
 		return "[BLOCKED]"
 	}
 	return "[" + strings.ToUpper(strings.ReplaceAll(string(s), "_", " ")) + "]"
+}
+
+func questionDisplayKey(q question.Question) string {
+	if trimmed := strings.TrimSpace(q.Identifier); trimmed != "" {
+		return trimmed
+	}
+	if q.ID != uuid.Nil {
+		return q.ID.String()
+	}
+	return "-"
+}
+
+func fallbackQuestionStatus(s question.Status) string {
+	if trimmed := strings.TrimSpace(string(s)); trimmed != "" {
+		return trimmed
+	}
+	return "unspecified"
+}
+
+func questionStatusBadge(s question.Status) string {
+	return "[" + strings.ToUpper(fallbackQuestionStatus(s)) + "]"
+}
+
+func derefUUID(id *uuid.UUID) uuid.UUID {
+	if id == nil {
+		return uuid.Nil
+	}
+	return *id
+}
+
+func questionActorLabel(handle string, actorID uuid.UUID, opts TokenBudgetOptions) string {
+	if trimmed := strings.TrimSpace(handle); trimmed != "" {
+		return "@" + trimmed
+	}
+	if !opts.OmitUUIDs && actorID != uuid.Nil {
+		return actorID.String()
+	}
+	return "-"
+}
+
+func resolveOptionalRef(label string, id *uuid.UUID, opts TokenBudgetOptions) string {
+	if trimmed := strings.TrimSpace(label); trimmed != "" {
+		return trimmed
+	}
+	if !opts.OmitUUIDs && id != nil && *id != uuid.Nil {
+		return id.String()
+	}
+	return ""
+}
+
+func questionLinkLabel(it QuestionView, opts TokenBudgetOptions) string {
+	var parts []string
+	if obj := resolveOptionalRef(it.ObjectiveSlug, it.Question.ObjectiveID, opts); obj != "" {
+		parts = append(parts, "~"+obj)
+	}
+	if tsk := resolveOptionalRef(it.TaskKey, it.Question.TaskID, opts); tsk != "" {
+		parts = append(parts, tsk)
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, " ")
+	}
+	if proj := strings.TrimSpace(it.ProjectKey); proj != "" {
+		return proj
+	}
+	return "-"
 }
 
 func omittedTrailerLine(format Format, omitted int) string {

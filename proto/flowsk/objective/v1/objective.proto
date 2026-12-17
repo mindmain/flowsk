@@ -96,24 +96,36 @@ message Objective {
 // over Buf Connect.
 service ObjectiveService {
   // CreateObjective defines a new milestone, cycle, or goal within a project.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (project/owner), ALREADY_EXISTS (slug collision).
   rpc CreateObjective(CreateObjectiveRequest) returns (CreateObjectiveResponse);
 
   // GetObjective retrieves an objective and its live task completion counts by UUID.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetObjective(GetObjectiveRequest) returns (GetObjectiveResponse);
 
   // ListObjectives enumerates objectives in a workspace with optional filtering
   // by project, kind, and status.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (project_id filter).
   rpc ListObjectives(ListObjectivesRequest) returns (ListObjectivesResponse);
 
   // UpdateObjective updates mutable metadata, dates, owner, or health status of an objective.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (slug collision).
   rpc UpdateObjective(UpdateObjectiveRequest) returns (UpdateObjectiveResponse);
 
   // CloseObjective transitions an objective into a terminal status (ACHIEVED or DROPPED)
   // and records its closing timestamp and resolution summary.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already closed or invalid transition).
   rpc CloseObjective(CloseObjectiveRequest) returns (CloseObjectiveResponse);
 
   // DeleteObjective removes an objective and unlinks any tasks referencing it
   // without deleting the tasks themselves.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
   rpc DeleteObjective(DeleteObjectiveRequest) returns (DeleteObjectiveResponse);
 }
 

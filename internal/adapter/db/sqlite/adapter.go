@@ -37,6 +37,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
@@ -117,6 +118,7 @@ type Adapter struct {
 	projectRepo   project.Repository
 	objectiveRepo objective.Repository
 	taskRepo      task.Repository
+	questionRepo  question.Repository
 	auditRepo     audit.Repository
 }
 
@@ -179,7 +181,7 @@ func buildSQLiteDSN(cfg Config, inMemory, isWriter bool) string {
 // NewAdapter opens dedicated single-writer and concurrent multi-reader `*sql.DB`
 // pools via `modernc.org/sqlite`, auto-creates missing parent directories for
 // file-backed paths, configures WAL + foreign_keys + busy_timeout PRAGMAs, and
-// wires Goose migrations, `tx.Manager`, and all 5 sqlc domain repositories.
+// wires Goose migrations, `tx.Manager`, and all 6 sqlc domain repositories.
 func NewAdapter(cfg Config) (*Adapter, error) {
 	const op = "sqlite.NewAdapter"
 	if strings.TrimSpace(cfg.FilePath) == "" {
@@ -247,6 +249,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 	a.projectRepo = &ProjectRepository{adapter: a}
 	a.objectiveRepo = &ObjectiveRepository{adapter: a}
 	a.taskRepo = &TaskRepository{adapter: a}
+	a.questionRepo = &QuestionRepository{adapter: a}
 	a.auditRepo = &AuditRepository{adapter: a}
 	return a, nil
 }
@@ -349,6 +352,11 @@ func (a *Adapter) ObjectiveRepository() objective.Repository {
 // TaskRepository returns the SQLite task.Repository implementation.
 func (a *Adapter) TaskRepository() task.Repository {
 	return a.taskRepo
+}
+
+// QuestionRepository returns the SQLite question.Repository implementation.
+func (a *Adapter) QuestionRepository() question.Repository {
+	return a.questionRepo
 }
 
 // AuditRepository returns the SQLite audit.Repository implementation.

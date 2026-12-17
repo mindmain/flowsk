@@ -56,14 +56,22 @@ const (
 type LanguageServiceClient interface {
 	// ExecuteScript evaluates a sandboxed ES6 JavaScript snippet against `flowsk.*`
 	// atomically in a single ACID transaction (or simulates it in DRY_RUN mode).
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (syntax/validation diagnostics), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (default_project_id or referenced entity), ALREADY_EXISTS, FAILED_PRECONDITION (lease/state conflict).
 	ExecuteScript(context.Context, *connect.Request[v1.ExecuteScriptRequest]) (*connect.Response[v1.ExecuteScriptResponse], error)
 	// ValidateScript performs static ECMAScript 6 syntax validation without
 	// executing database reads or mutations.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (empty or oversized script), UNAUTHENTICATED, PERMISSION_DENIED.
 	ValidateScript(context.Context, *connect.Request[v1.ValidateScriptRequest]) (*connect.Response[v1.ValidateScriptResponse], error)
 	// GetLanguageGuide returns the Markdown specification and TypeScript `.d.ts`
 	// SDK declarations teaching any LLM agent or human how to script `flowsk.*`.
+	// Authorization: public documentation endpoint; verifies tenant context when workspace_id/actor_id are supplied.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
 	GetLanguageGuide(context.Context, *connect.Request[v1.GetLanguageGuideRequest]) (*connect.Response[v1.GetLanguageGuideResponse], error)
 	// ListLanguageExamples returns curated, runnable Code Mode JavaScript examples.
+	// Authorization: public documentation endpoint; verifies tenant context when workspace_id/actor_id are supplied.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
 	ListLanguageExamples(context.Context, *connect.Request[v1.ListLanguageExamplesRequest]) (*connect.Response[v1.ListLanguageExamplesResponse], error)
 }
 
@@ -137,14 +145,22 @@ func (c *languageServiceClient) ListLanguageExamples(ctx context.Context, req *c
 type LanguageServiceHandler interface {
 	// ExecuteScript evaluates a sandboxed ES6 JavaScript snippet against `flowsk.*`
 	// atomically in a single ACID transaction (or simulates it in DRY_RUN mode).
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (syntax/validation diagnostics), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (default_project_id or referenced entity), ALREADY_EXISTS, FAILED_PRECONDITION (lease/state conflict).
 	ExecuteScript(context.Context, *connect.Request[v1.ExecuteScriptRequest]) (*connect.Response[v1.ExecuteScriptResponse], error)
 	// ValidateScript performs static ECMAScript 6 syntax validation without
 	// executing database reads or mutations.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (empty or oversized script), UNAUTHENTICATED, PERMISSION_DENIED.
 	ValidateScript(context.Context, *connect.Request[v1.ValidateScriptRequest]) (*connect.Response[v1.ValidateScriptResponse], error)
 	// GetLanguageGuide returns the Markdown specification and TypeScript `.d.ts`
 	// SDK declarations teaching any LLM agent or human how to script `flowsk.*`.
+	// Authorization: public documentation endpoint; verifies tenant context when workspace_id/actor_id are supplied.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
 	GetLanguageGuide(context.Context, *connect.Request[v1.GetLanguageGuideRequest]) (*connect.Response[v1.GetLanguageGuideResponse], error)
 	// ListLanguageExamples returns curated, runnable Code Mode JavaScript examples.
+	// Authorization: public documentation endpoint; verifies tenant context when workspace_id/actor_id are supplied.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
 	ListLanguageExamples(context.Context, *connect.Request[v1.ListLanguageExamplesRequest]) (*connect.Response[v1.ListLanguageExamplesResponse], error)
 }
 

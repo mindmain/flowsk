@@ -95,7 +95,7 @@ func (k CommentKind) ToProto() flowsk_task_pb.TaskCommentKind {
 	case CommentKindHandoff:
 		return flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_HANDOFF
 	case CommentKindDecision:
-		return flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_RESOLUTION
+		return flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_DECISION
 	case CommentKindProgress, CommentKindNote:
 		return flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_COMMENT
 	default:

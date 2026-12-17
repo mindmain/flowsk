@@ -1,6 +1,6 @@
 // Package sqlite_test verifies the pure-Go SQLite persistence adapter, automatic
 // parent directory creation, Goose migration lifecycle, ACID transaction manager
-// with atomic audit fail-fast semantics, all 5 domain repository contracts,
+// with atomic audit fail-fast semantics, all 6 domain repository contracts,
 // lossless round-tripping, and multi-goroutine race-free lease coordination.
 package sqlite_test
 
@@ -25,6 +25,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
@@ -1571,5 +1572,595 @@ func sqliteSQLCBatchByKeyParams(wsID, key string) sqlcgen.GetDSLExecutionBatchBy
 	return sqlcgen.GetDSLExecutionBatchByIdempotencyKeyParams{
 		WorkspaceID:    wsID,
 		IdempotencyKey: key,
+	}
+}
+
+// TestQuestionMigrationUpDownUp verifies Goose migration Up -> Down -> Up reversibility
+// specifically for the `20261216160000_questions` migration and QuestionRepository wiring.
+func TestQuestionMigrationUpDownUp(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "q-mig", "flowsk.db")
+	adapter, err := sqlite.NewAdapter(sqlite.Config{
+		FilePath:    dbPath,
+		EnableWAL:   true,
+		ForeignKeys: true,
+		BusyTimeout: 5 * time.Second,
+		Synchronous: sqlite.SynchronousNormal,
+	})
+	if err != nil {
+		t.Fatalf("NewAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+
+	if adapter.QuestionRepository() == nil {
+		t.Fatal("expected QuestionRepository() to be non-nil")
+	}
+
+	countQuestionsTable := func() int {
+		t.Helper()
+		var cnt int
+		row := adapter.SQLCBridge().ReadDBTX().QueryRowContext(
+			ctx,
+			"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'questions'",
+		)
+		if scanErr := row.Scan(&cnt); scanErr != nil {
+			t.Fatalf("query sqlite_master for questions: %v", scanErr)
+		}
+		return cnt
+	}
+
+	verUp, err := adapter.Migrations().Up(ctx)
+	if err != nil {
+		t.Fatalf("Migrations().Up: %v", err)
+	}
+	if countQuestionsTable() != 1 {
+		t.Fatalf("expected questions table to exist after Up")
+	}
+
+	verDown := verUp
+	for verDown >= 20261216160000 {
+		verDown, err = adapter.Migrations().Down(ctx)
+		if err != nil {
+			t.Fatalf("Migrations().Down(questions): %v", err)
+		}
+	}
+	if verDown >= verUp {
+		t.Fatalf("expected version to decrease after Down: up=%d down=%d", verUp, verDown)
+	}
+	if countQuestionsTable() != 0 {
+		t.Fatalf("expected questions table to be dropped after Down")
+	}
+
+	statusesAfterDown, err := adapter.Migrations().Status(ctx)
+	if err != nil {
+		t.Fatalf("Migrations().Status after Down: %v", err)
+	}
+	for _, st := range statusesAfterDown {
+		if st.Version >= 20261216160000 && st.IsApplied {
+			t.Fatalf("expected migration (%s) to be unapplied after Down", st.Name)
+		}
+	}
+
+	verReUp, err := adapter.Migrations().Up(ctx)
+	if err != nil {
+		t.Fatalf("Migrations().Up (re-apply questions): %v", err)
+	}
+	if verReUp != verUp {
+		t.Fatalf("re-applied version = %d, want %d", verReUp, verUp)
+	}
+	if countQuestionsTable() != 1 {
+		t.Fatalf("expected questions table to exist after re-Up")
+	}
+}
+
+// TestQuestionRepositoryLifecycleAndCascade verifies QuestionRepository CRUD,
+// monotonic KEY-Q<N> sequence allocation (including after soft-delete), Answer,
+// Reopen, Dismiss, List filtering/search/ordering/pagination, CountOpenByProject,
+// Project.SoftDelete cascading SoftDeleteQuestionsByProject, cross-workspace
+// isolation, and integration with question.Service.
+func TestQuestionRepositoryLifecycleAndCascade(t *testing.T) {
+	t.Parallel()
+
+	adapter := openMigratedSQLiteAdapter(t)
+	ctx := context.Background()
+
+	wsRepo := adapter.WorkspaceRepository()
+	projRepo := adapter.ProjectRepository()
+	objRepo := adapter.ObjectiveRepository()
+	taskRepo := adapter.TaskRepository()
+	qRepo := adapter.QuestionRepository()
+	txMgr := adapter.TxManager()
+
+	wsA := workspace.Workspace{ID: uuid.New(), Slug: "q-ws-a", Name: "Question WS A"}
+	wsB := workspace.Workspace{ID: uuid.New(), Slug: "q-ws-b", Name: "Question WS B"}
+	askerID := uuid.New()
+	responderID := uuid.New() // Unregistered actor across wsA & wsB to verify FK & stub actor isolation.
+
+	projA1 := project.Project{ID: uuid.New(), WorkspaceID: wsA.ID, Slug: "proj-a1", KeyPrefix: "KEY", Name: "Project A1", Status: project.StatusActive, CreatedBy: askerID}
+	projA2 := project.Project{ID: uuid.New(), WorkspaceID: wsA.ID, Slug: "proj-a2", KeyPrefix: "AUX", Name: "Project A2", Status: project.StatusActive, CreatedBy: askerID}
+	projB := project.Project{ID: uuid.New(), WorkspaceID: wsB.ID, Slug: "proj-b", KeyPrefix: "KEY", Name: "Project B", Status: project.StatusActive, CreatedBy: askerID}
+
+	objA1 := objective.Objective{ID: uuid.New(), WorkspaceID: wsA.ID, ProjectID: projA1.ID, Slug: "obj-a1", Title: "Obj A1", Status: objective.StatusActive, CreatedBy: askerID}
+	objB := objective.Objective{ID: uuid.New(), WorkspaceID: wsB.ID, ProjectID: projB.ID, Slug: "obj-b", Title: "Obj B", Status: objective.StatusActive, CreatedBy: askerID}
+	taskA1 := task.Task{ID: uuid.New(), WorkspaceID: wsA.ID, ProjectID: projA1.ID, Key: "KEY-1", Kind: task.KindChore, Title: "Task A1", Status: task.StatusReady, Priority: task.PriorityMedium, CreatedBy: askerID}
+	taskB := task.Task{ID: uuid.New(), WorkspaceID: wsB.ID, ProjectID: projB.ID, Key: "KEY-1", Kind: task.KindChore, Title: "Task B", Status: task.StatusReady, Priority: task.PriorityMedium, CreatedBy: askerID}
+
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		if err := wsRepo.WithScope(scope).Create(txCtx, wsA); err != nil {
+			return err
+		}
+		if err := wsRepo.WithScope(scope).Create(txCtx, wsB); err != nil {
+			return err
+		}
+		if err := wsRepo.WithScope(scope).UpsertMember(txCtx, workspace.WorkspaceMember{
+			WorkspaceID: wsA.ID,
+			ActorID:     askerID,
+			Kind:        authctx.ActorKindHuman,
+			Handle:      "asker",
+			DisplayName: "Asker User",
+			Role:        workspace.MemberRoleOwner,
+		}); err != nil {
+			return err
+		}
+		for _, p := range []project.Project{projA1, projA2, projB} {
+			if err := projRepo.WithScope(scope).Create(txCtx, p); err != nil {
+				return err
+			}
+		}
+		if err := objRepo.WithScope(scope).Create(txCtx, objA1); err != nil {
+			return err
+		}
+		if err := objRepo.WithScope(scope).Create(txCtx, objB); err != nil {
+			return err
+		}
+		if err := taskRepo.WithScope(scope).Create(txCtx, taskA1); err != nil {
+			return err
+		}
+		return taskRepo.WithScope(scope).Create(txCtx, taskB)
+	}); err != nil {
+		t.Fatalf("seed question test fixtures: %v", err)
+	}
+
+	// Cross-tenant NextSequence must return ErrNotFound.
+	if _, _, err := qRepo.NextSequence(ctx, wsB.ID, projA1.ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("cross-tenant NextSequence error = %v, want errs.ErrNotFound", err)
+	}
+
+	// Sequence allocation: KEY-Q1, KEY-Q2, AUX-Q1, soft-deleted KEY-Q3 -> KEY-Q4.
+	var q1ID, q2ID, qTempID, qAuxID, q4ID, q5ID uuid.UUID
+	q1ID = uuid.New()
+	q2ID = uuid.New()
+	qTempID = uuid.New()
+	qAuxID = uuid.New()
+	q4ID = uuid.New()
+	q5ID = uuid.New()
+
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		qTx := qRepo.WithScope(scope)
+
+		pfx, seq, err := qTx.NextSequence(txCtx, wsA.ID, projA1.ID)
+		if err != nil {
+			return err
+		}
+		if pfx != "KEY" || seq != 1 {
+			t.Fatalf("NextSequence #1 = (%q, %d), want (KEY, 1)", pfx, seq)
+		}
+		if err := qTx.Create(txCtx, question.Question{
+			ID:             q1ID,
+			WorkspaceID:    wsA.ID,
+			ProjectID:      projA1.ID,
+			ObjectiveID:    &objA1.ID,
+			TaskID:         &taskA1.ID,
+			SequenceNumber: seq,
+			Identifier:     fmt.Sprintf("%s-Q%d", pfx, seq),
+			Title:          "Should soft-deleted tasks keep links?",
+			Context:        "Initial alpha context",
+			Status:         question.StatusOpen,
+			PriorityRank:   2,
+			AskedByActorID: askerID,
+		}); err != nil {
+			return err
+		}
+
+		pfx, seq, err = qTx.NextSequence(txCtx, wsA.ID, projA1.ID)
+		if err != nil {
+			return err
+		}
+		if pfx != "KEY" || seq != 2 {
+			t.Fatalf("NextSequence #2 = (%q, %d), want (KEY, 2)", pfx, seq)
+		}
+		if err := qTx.Create(txCtx, question.Question{
+			ID:             q2ID,
+			WorkspaceID:    wsA.ID,
+			ProjectID:      projA1.ID,
+			SequenceNumber: seq,
+			Identifier:     fmt.Sprintf("%s-Q%d", pfx, seq),
+			Title:          "Should WAL checkpoint interval be configurable?",
+			Context:        "Need latency measurements for busy clusters",
+			Status:         question.StatusOpen,
+			PriorityRank:   1,
+			AskedByActorID: askerID,
+		}); err != nil {
+			return err
+		}
+
+		// Create & soft-delete KEY-Q3, then verify next sequence advances to 4.
+		pfx, seq, err = qTx.NextSequence(txCtx, wsA.ID, projA1.ID)
+		if err != nil {
+			return err
+		}
+		if seq != 3 {
+			t.Fatalf("NextSequence #3 = %d, want 3", seq)
+		}
+		if err := qTx.Create(txCtx, question.Question{
+			ID:             qTempID,
+			WorkspaceID:    wsA.ID,
+			ProjectID:      projA1.ID,
+			SequenceNumber: seq,
+			Identifier:     fmt.Sprintf("%s-Q%d", pfx, seq),
+			Title:          "Temporary question to be deleted",
+			Status:         question.StatusOpen,
+			PriorityRank:   3,
+			AskedByActorID: askerID,
+		}); err != nil {
+			return err
+		}
+		if err := qTx.SoftDelete(txCtx, wsA.ID, qTempID); err != nil {
+			return err
+		}
+
+		pfx, seq, err = qTx.NextSequence(txCtx, wsA.ID, projA1.ID)
+		if err != nil {
+			return err
+		}
+		if seq != 4 {
+			t.Fatalf("NextSequence after soft-delete = %d, want 4", seq)
+		}
+		if err := qTx.Create(txCtx, question.Question{
+			ID:             q4ID,
+			WorkspaceID:    wsA.ID,
+			ProjectID:      projA1.ID,
+			TaskID:         &taskA1.ID,
+			SequenceNumber: seq,
+			Identifier:     fmt.Sprintf("%s-Q%d", pfx, seq),
+			Title:          "Critical priority blocker question",
+			Context:        "Blocking release candidate",
+			Status:         question.StatusOpen,
+			PriorityRank:   1,
+			AskedByActorID: askerID,
+		}); err != nil {
+			return err
+		}
+
+		// Independent sequence on projA2 -> AUX-Q1.
+		pfx2, seq2, err := qTx.NextSequence(txCtx, wsA.ID, projA2.ID)
+		if err != nil {
+			return err
+		}
+		if pfx2 != "AUX" || seq2 != 1 {
+			t.Fatalf("projA2 NextSequence = (%q, %d), want (AUX, 1)", pfx2, seq2)
+		}
+		if err := qTx.Create(txCtx, question.Question{
+			ID:             qAuxID,
+			WorkspaceID:    wsA.ID,
+			ProjectID:      projA2.ID,
+			SequenceNumber: seq2,
+			Identifier:     fmt.Sprintf("%s-Q%d", pfx2, seq2),
+			Title:          "Auxiliary project unprioritized question",
+			Context:        "Low-urgency cleanup check",
+			Status:         question.StatusOpen,
+			PriorityRank:   0,
+			AskedByActorID: askerID,
+		}); err != nil {
+			return err
+		}
+
+		// Pre-seeded answered question KEY-Q5 for ordering & answer search tests.
+		pfx, seq, err = qTx.NextSequence(txCtx, wsA.ID, projA1.ID)
+		if err != nil {
+			return err
+		}
+		return qTx.Create(txCtx, question.Question{
+			ID:             q5ID,
+			WorkspaceID:    wsA.ID,
+			ProjectID:      projA1.ID,
+			SequenceNumber: seq,
+			Identifier:     fmt.Sprintf("%s-Q%d", pfx, seq),
+			Title:          "Database driver selection",
+			Context:        "Evaluate CGO-free drivers",
+			Status:         question.StatusOpen,
+			PriorityRank:   2,
+			AskedByActorID: askerID,
+		})
+	}); err != nil {
+		t.Fatalf("create questions: %v", err)
+	}
+
+	// Verify GetByID & GetByIdentifier (case-insensitive + trimmed).
+	gotQ1, err := qRepo.GetByID(ctx, wsA.ID, q1ID)
+	if err != nil {
+		t.Fatalf("GetByID(q1): %v", err)
+	}
+	if gotQ1.Identifier != "KEY-Q1" || gotQ1.ObjectiveID == nil || *gotQ1.ObjectiveID != objA1.ID ||
+		gotQ1.TaskID == nil || *gotQ1.TaskID != taskA1.ID || gotQ1.AskedByActorID != askerID ||
+		gotQ1.Status != question.StatusOpen || gotQ1.PriorityRank != 2 {
+		t.Fatalf("q1 round-trip mismatch: %+v", gotQ1)
+	}
+
+	gotByIdent, err := qRepo.GetByIdentifier(ctx, wsA.ID, "  key-q1 ")
+	if err != nil || gotByIdent.ID != q1ID {
+		t.Fatalf("GetByIdentifier('  key-q1 ') = %+v (err=%v)", gotByIdent, err)
+	}
+
+	if _, err := qRepo.GetByID(ctx, wsA.ID, qTempID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for soft-deleted qTemp, got %v", err)
+	}
+
+	// Verify Update persists metadata and clears TaskID while preserving ObjectiveID.
+	gotQ1.Title = "Should soft-deleted tasks keep question links?"
+	gotQ1.Context = "Updated alpha context"
+	gotQ1.PriorityRank = 4
+	gotQ1.TaskID = nil
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		return qRepo.WithScope(scope).Update(txCtx, gotQ1)
+	}); err != nil {
+		t.Fatalf("Update(q1): %v", err)
+	}
+	updatedQ1, err := qRepo.GetByID(ctx, wsA.ID, q1ID)
+	if err != nil {
+		t.Fatalf("GetByID after Update(q1): %v", err)
+	}
+	if updatedQ1.Title != gotQ1.Title || updatedQ1.Context != "Updated alpha context" ||
+		updatedQ1.PriorityRank != 4 || updatedQ1.TaskID != nil ||
+		updatedQ1.ObjectiveID == nil || *updatedQ1.ObjectiveID != objA1.ID {
+		t.Fatalf("Update round-trip mismatch: %+v", updatedQ1)
+	}
+
+	// Cross-tenant ObjectiveID / TaskID on Update must fail with ErrNotFound.
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		bad := updatedQ1.Clone()
+		bad.ObjectiveID = &objB.ID
+		return qRepo.WithScope(scope).Update(txCtx, bad)
+	}); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on cross-tenant ObjectiveID, got %v", err)
+	}
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		bad := updatedQ1.Clone()
+		bad.TaskID = &taskB.ID
+		return qRepo.WithScope(scope).Update(txCtx, bad)
+	}); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on cross-tenant TaskID, got %v", err)
+	}
+
+	// Verify CountOpenByProject before resolution (q1, q2, q4, q5 -> 4).
+	openCnt, err := qRepo.CountOpenByProject(ctx, wsA.ID, projA1.ID)
+	if err != nil || openCnt != 4 {
+		t.Fatalf("CountOpenByProject initial = %d (err=%v), want 4", openCnt, err)
+	}
+
+	// Answer q1 and q5, Reopen q1 (preserving context, then replacing context), Dismiss q2.
+	answeredAt := time.Now().UTC().Truncate(time.Millisecond)
+	var ansQ1 question.Question
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		qTx := qRepo.WithScope(scope)
+		var aErr error
+		ansQ1, aErr = qTx.Answer(txCtx, wsA.ID, q1ID, responderID, "Yes, preserve immutable audit links.", answeredAt)
+		if aErr != nil {
+			return aErr
+		}
+		_, aErr = qTx.Answer(txCtx, wsA.ID, q5ID, responderID, "Use modernc.org/sqlite with WAL-MAGIC-TOKEN.", answeredAt)
+		return aErr
+	}); err != nil {
+		t.Fatalf("Answer(q1, q5): %v", err)
+	}
+	if ansQ1.Status != question.StatusAnswered || ansQ1.Answer != "Yes, preserve immutable audit links." ||
+		ansQ1.AnsweredByActorID == nil || *ansQ1.AnsweredByActorID != responderID ||
+		ansQ1.AnsweredAt == nil || !ansQ1.AnsweredAt.Equal(answeredAt) {
+		t.Fatalf("Answer round-trip mismatch: %+v", ansQ1)
+	}
+
+	openCnt, err = qRepo.CountOpenByProject(ctx, wsA.ID, projA1.ID)
+	if err != nil || openCnt != 2 {
+		t.Fatalf("CountOpenByProject after Answer = %d (err=%v), want 2", openCnt, err)
+	}
+
+	// Reopen q1 with nil context (must preserve "Updated alpha context") and then non-nil context.
+	var reopenedQ1 question.Question
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		var rErr error
+		reopenedQ1, rErr = qRepo.WithScope(scope).Reopen(txCtx, wsA.ID, q1ID, nil)
+		return rErr
+	}); err != nil {
+		t.Fatalf("Reopen(q1, nil): %v", err)
+	}
+	if reopenedQ1.Status != question.StatusOpen || reopenedQ1.Answer != "" ||
+		reopenedQ1.AnsweredByActorID != nil || reopenedQ1.AnsweredAt != nil ||
+		reopenedQ1.Context != "Updated alpha context" {
+		t.Fatalf("Reopen(nil) mismatch: %+v", reopenedQ1)
+	}
+
+	nextCtx := "Reopened with edge case details"
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		var rErr error
+		reopenedQ1, rErr = qRepo.WithScope(scope).Reopen(txCtx, wsA.ID, q1ID, &nextCtx)
+		return rErr
+	}); err != nil {
+		t.Fatalf("Reopen(q1, nextCtx): %v", err)
+	}
+	if reopenedQ1.Context != nextCtx {
+		t.Fatalf("Reopen(nextCtx) context = %q, want %q", reopenedQ1.Context, nextCtx)
+	}
+
+	// Dismiss q2.
+	dismissedAt := time.Now().UTC().Add(time.Second).Truncate(time.Millisecond)
+	var dismissedQ2 question.Question
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		var dErr error
+		dismissedQ2, dErr = qRepo.WithScope(scope).Dismiss(txCtx, wsA.ID, q2ID, responderID, "Superseded by ADR-42", dismissedAt)
+		return dErr
+	}); err != nil {
+		t.Fatalf("Dismiss(q2): %v", err)
+	}
+	if dismissedQ2.Status != question.StatusDismissed || dismissedQ2.Answer != "Superseded by ADR-42" ||
+		dismissedQ2.AnsweredByActorID == nil || *dismissedQ2.AnsweredByActorID != responderID ||
+		dismissedQ2.AnsweredAt == nil || !dismissedQ2.AnsweredAt.Equal(dismissedAt) {
+		t.Fatalf("Dismiss round-trip mismatch: %+v", dismissedQ2)
+	}
+
+	// Stub responder actor must NOT appear in WorkspaceRepository.ListMembers.
+	members, err := wsRepo.ListMembers(ctx, wsA.ID)
+	if err != nil || len(members) != 1 || members[0].ActorID != askerID {
+		t.Fatalf("expected stub responder actor hidden from ListMembers, got %+v (err=%v)", members, err)
+	}
+
+	openCnt, err = qRepo.CountOpenByProject(ctx, wsA.ID, projA1.ID)
+	if err != nil || openCnt != 2 {
+		t.Fatalf("CountOpenByProject after Reopen+Dismiss = %d (err=%v), want 2", openCnt, err)
+	}
+
+	// List ordering across workspace: open (prio 1 q4, prio 4 q1, prio 0 qAux), answered (q5), dismissed (q2).
+	allWS, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID})
+	if err != nil {
+		t.Fatalf("List(wsA): %v", err)
+	}
+	wantOrder := []uuid.UUID{q4ID, q1ID, qAuxID, q5ID, q2ID}
+	if len(allWS) != len(wantOrder) {
+		t.Fatalf("len(List(wsA)) = %d, want %d", len(allWS), len(wantOrder))
+	}
+	for i, wantID := range wantOrder {
+		if allWS[i].ID != wantID {
+			t.Fatalf("List[%d].ID = %s (%s), want %s", i, allWS[i].ID, allWS[i].Identifier, wantID)
+		}
+	}
+
+	// List filters: ProjectID, ObjectiveID, TaskID, Status, SearchQuery, Offset/Limit.
+	byProj, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, ProjectID: projA1.ID})
+	if err != nil || len(byProj) != 4 {
+		t.Fatalf("List(projA1) len = %d (err=%v), want 4", len(byProj), err)
+	}
+	byObj, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, ObjectiveID: &objA1.ID})
+	if err != nil || len(byObj) != 1 || byObj[0].ID != q1ID {
+		t.Fatalf("List(objA1) = %+v (err=%v), want [q1]", byObj, err)
+	}
+	byTask, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, TaskID: &taskA1.ID})
+	if err != nil || len(byTask) != 1 || byTask[0].ID != q4ID {
+		t.Fatalf("List(taskA1) = %+v (err=%v), want [q4]", byTask, err)
+	}
+	stDismissed := question.StatusDismissed
+	byStatus, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, Status: &stDismissed})
+	if err != nil || len(byStatus) != 1 || byStatus[0].ID != q2ID {
+		t.Fatalf("List(dismissed) = %+v (err=%v), want [q2]", byStatus, err)
+	}
+	byAnswerSearch, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, SearchQuery: "wal-magic-token"})
+	if err != nil || len(byAnswerSearch) != 1 || byAnswerSearch[0].ID != q5ID {
+		t.Fatalf("List(search answer) = %+v (err=%v), want [q5]", byAnswerSearch, err)
+	}
+	byIdentSearch, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, SearchQuery: "aux-q1"})
+	if err != nil || len(byIdentSearch) != 1 || byIdentSearch[0].ID != qAuxID {
+		t.Fatalf("List(search identifier) = %+v (err=%v), want [qAux]", byIdentSearch, err)
+	}
+	byTitleSearch, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, SearchQuery: "CRITICAL PRIORITY"})
+	if err != nil || len(byTitleSearch) != 1 || byTitleSearch[0].ID != q4ID {
+		t.Fatalf("List(search title) = %+v (err=%v), want [q4]", byTitleSearch, err)
+	}
+	byCtxSearch, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, SearchQuery: "edge case details"})
+	if err != nil || len(byCtxSearch) != 1 || byCtxSearch[0].ID != q1ID {
+		t.Fatalf("List(search context) = %+v (err=%v), want [q1]", byCtxSearch, err)
+	}
+	paged, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, Offset: 1, Limit: 2})
+	if err != nil || len(paged) != 2 || paged[0].ID != q1ID || paged[1].ID != qAuxID {
+		t.Fatalf("List(offset=1, limit=2) = %+v (err=%v), want [q1, qAux]", paged, err)
+	}
+	if emptyPage, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID, Offset: 99, Limit: 10}); err != nil || len(emptyPage) != 0 {
+		t.Fatalf("List(offset=99) = %+v (err=%v), want empty", emptyPage, err)
+	}
+
+	// Cross-workspace isolation checks.
+	if crossList, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsB.ID}); err != nil || len(crossList) != 0 {
+		t.Fatalf("cross-tenant List(wsB) = %+v (err=%v), want empty", crossList, err)
+	}
+	if _, err := qRepo.GetByID(ctx, wsB.ID, q1ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("cross-tenant GetByID = %v, want errs.ErrNotFound", err)
+	}
+	if _, err := qRepo.GetByIdentifier(ctx, wsB.ID, "KEY-Q1"); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("cross-tenant GetByIdentifier = %v, want errs.ErrNotFound", err)
+	}
+	if cntB, err := qRepo.CountOpenByProject(ctx, wsB.ID, projA1.ID); err != nil || cntB != 0 {
+		t.Fatalf("cross-tenant CountOpenByProject = %d (err=%v), want 0", cntB, err)
+	}
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		bad := reopenedQ1.Clone()
+		bad.WorkspaceID = wsB.ID
+		return qRepo.WithScope(scope).Update(txCtx, bad)
+	}); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("cross-tenant Update = %v, want errs.ErrNotFound", err)
+	}
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		_, aErr := qRepo.WithScope(scope).Answer(txCtx, wsB.ID, q1ID, responderID, "cross", time.Now().UTC())
+		return aErr
+	}); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("cross-tenant Answer = %v, want errs.ErrNotFound", err)
+	}
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		_, rErr := qRepo.WithScope(scope).Reopen(txCtx, wsB.ID, q1ID, nil)
+		return rErr
+	}); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("cross-tenant Reopen = %v, want errs.ErrNotFound", err)
+	}
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		_, dErr := qRepo.WithScope(scope).Dismiss(txCtx, wsB.ID, q1ID, responderID, "cross", time.Now().UTC())
+		return dErr
+	}); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("cross-tenant Dismiss = %v, want errs.ErrNotFound", err)
+	}
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		return qRepo.WithScope(scope).SoftDelete(txCtx, wsB.ID, q1ID)
+	}); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("cross-tenant SoftDelete = %v, want errs.ErrNotFound", err)
+	}
+
+	// Project.SoftDelete cascades SoftDeleteQuestionsByProject!
+	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		return projRepo.WithScope(scope).SoftDelete(txCtx, wsA.ID, projA1.ID)
+	}); err != nil {
+		t.Fatalf("projRepo.SoftDelete(projA1): %v", err)
+	}
+	for _, deletedQID := range []uuid.UUID{q1ID, q2ID, q4ID, q5ID} {
+		if _, err := qRepo.GetByID(ctx, wsA.ID, deletedQID); !errors.Is(err, errs.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for cascaded deleted question %s, got %v", deletedQID, err)
+		}
+	}
+	if _, err := qRepo.GetByIdentifier(ctx, wsA.ID, "KEY-Q1"); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for KEY-Q1 after project soft-delete, got %v", err)
+	}
+	if cntAfterProjDel, err := qRepo.CountOpenByProject(ctx, wsA.ID, projA1.ID); err != nil || cntAfterProjDel != 0 {
+		t.Fatalf("CountOpenByProject after project delete = %d (err=%v), want 0", cntAfterProjDel, err)
+	}
+	surviving, err := qRepo.List(ctx, question.ListQuestionsFilter{WorkspaceID: wsA.ID})
+	if err != nil || len(surviving) != 1 || surviving[0].ID != qAuxID {
+		t.Fatalf("expected only projA2 question qAux to survive project SoftDelete, got %+v (err=%v)", surviving, err)
+	}
+
+	// Verify question.Service integration over surviving projA2 in SQLite.
+	qSvc := question.NewService(qRepo, txMgr)
+	authCtx := authctx.WithIdentity(ctx, authctx.Identity{
+		WorkspaceID: wsA.ID,
+		ActorID:     askerID,
+		Kind:        authctx.ActorKindHuman,
+		Handle:      "asker",
+	})
+	svcCreated, err := qSvc.CreateQuestion(authCtx, question.CreateQuestionInput{
+		WorkspaceID: wsA.ID,
+		ProjectID:   projA2.ID,
+		Title:       "Service-minted question",
+		Context:     "Created via question.NewService",
+	})
+	if err != nil {
+		t.Fatalf("question.Service.CreateQuestion: %v", err)
+	}
+	if svcCreated.Identifier != "AUX-Q2" || svcCreated.SequenceNumber != 2 {
+		t.Fatalf("expected AUX-Q2 / seq 2, got %s / %d", svcCreated.Identifier, svcCreated.SequenceNumber)
 	}
 }

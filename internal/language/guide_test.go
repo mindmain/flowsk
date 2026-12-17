@@ -24,6 +24,23 @@ func TestStaticGuideProvider(t *testing.T) {
 	if !strings.Contains(spec, "Cloudflare Code Mode") || !strings.Contains(spec, "declare const flowsk") {
 		t.Fatalf("expected MarkdownSpec to contain Cloudflare Code Mode TypeScript SDK declaration")
 	}
+	for _, want := range []string{
+		"questions: {",
+		"ask(in:",
+		"answer(idOrKey: string, answer: string): Question;",
+		"reopen(idOrKey: string, note?: string): Question;",
+		"dismiss(idOrKey: string, reason?: string): Question;",
+		"includeQuestions?: boolean",
+		"flowsk.questions.ask",
+		"snapshots: {",
+		"verify(snapshotId: string): SnapshotVerification;",
+		"restore(snapshotId: string): SnapshotRestore;",
+		"prune(keepLatest?: number):",
+	} {
+		if !strings.Contains(spec, want) {
+			t.Fatalf("expected MarkdownSpec to contain %q", want)
+		}
+	}
 
 	examples1, err := provider.Examples(context.Background())
 	if err != nil {
@@ -34,6 +51,16 @@ func TestStaticGuideProvider(t *testing.T) {
 	}
 	if pb := examples1[0].ToProto(); pb.GetSlug() == "" || !strings.Contains(pb.GetScript(), "flowsk.") {
 		t.Fatalf("expected valid JavaScript example proto conversion, got %+v", pb)
+	}
+	foundQuestionsExample := false
+	for _, ex := range examples1 {
+		if ex.Slug == "clarification-questions-lifecycle" && strings.Contains(ex.Script, "flowsk.questions.ask") {
+			foundQuestionsExample = true
+			break
+		}
+	}
+	if !foundQuestionsExample {
+		t.Fatalf("expected clarification-questions-lifecycle example in GuideProvider.Examples")
 	}
 
 	// Verify defensive slice copy across calls.
@@ -60,9 +87,9 @@ func TestExtractGuideSection(t *testing.T) {
 	sections := map[string]string{
 		"overview": "Core Guarantees",
 		"filters":  "Search Qualifiers",
-		"syntax":   "declare const flowsk",
+		"syntax":   "questions: {",
 		"verbs":    "upsertExternal",
-		"examples": "Multi-Step Atomic JavaScript Recipes",
+		"examples": "flowsk.questions.answer",
 	}
 	for sec, wantToken := range sections {
 		got := language.ExtractGuideSection(language.DefaultLanguageGuideMarkdown, sec)

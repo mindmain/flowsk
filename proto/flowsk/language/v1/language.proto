@@ -125,17 +125,25 @@ message LanguageExample {
 service LanguageService {
   // ExecuteScript evaluates a sandboxed ES6 JavaScript snippet against `flowsk.*`
   // atomically in a single ACID transaction (or simulates it in DRY_RUN mode).
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT (syntax/validation diagnostics), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (default_project_id or referenced entity), ALREADY_EXISTS, FAILED_PRECONDITION (lease/state conflict).
   rpc ExecuteScript(ExecuteScriptRequest) returns (ExecuteScriptResponse);
 
   // ValidateScript performs static ECMAScript 6 syntax validation without
   // executing database reads or mutations.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT (empty or oversized script), UNAUTHENTICATED, PERMISSION_DENIED.
   rpc ValidateScript(ValidateScriptRequest) returns (ValidateScriptResponse);
 
   // GetLanguageGuide returns the Markdown specification and TypeScript `.d.ts`
   // SDK declarations teaching any LLM agent or human how to script `flowsk.*`.
+  // Authorization: public documentation endpoint; verifies tenant context when workspace_id/actor_id are supplied.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
   rpc GetLanguageGuide(GetLanguageGuideRequest) returns (GetLanguageGuideResponse);
 
   // ListLanguageExamples returns curated, runnable Code Mode JavaScript examples.
+  // Authorization: public documentation endpoint; verifies tenant context when workspace_id/actor_id are supplied.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
   rpc ListLanguageExamples(ListLanguageExamplesRequest) returns (ListLanguageExamplesResponse);
 }
 

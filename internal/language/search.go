@@ -82,7 +82,7 @@ type SDKMethodDoc struct {
 	// Name is the fully qualified JavaScript method path (for example, "flowsk.tasks.claim").
 	Name string
 
-	// Category groups related SDK methods ("tasks", "goals", "projects", "search").
+	// Category groups related SDK methods ("tasks", "goals", "projects", "questions", "snapshots", "board", "search").
 	Category string
 
 	// Signature gives the concise TypeScript signature for LLM consumption.
@@ -212,7 +212,7 @@ func NormalizePriorityToken(raw string) (task.Priority, bool) {
 func CodeModeTypeScriptSpec() string {
 	return `// Flowsk Code Mode SDK (ES6 JavaScript — runs inside a single ACID transaction)
 declare const flowsk: {
-  search(query: string): { tasks: Task[]; goals: Goal[] };
+  search(query: string): { tasks: Task[]; goals: Goal[]; questions?: Question[] };
   board(opts?: { includeCompleted?: boolean; objective?: string; project?: string }): Board;
   projects: {
     list(): Project[];
@@ -225,13 +225,13 @@ declare const flowsk: {
     setDoc(markdown: string): Project;
     setDoc(slugOrKey: string, markdown: string): Project;
     deleteDoc(slugOrKey?: string): Project;
-    bundle(slugOrKeyOrOpts?: string | { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean }, opts?: { includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean }): ProjectBundle;
+    bundle(slugOrKeyOrOpts?: string | { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }, opts?: { includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): ProjectBundle;
   };
   goals: { // alias: flowsk.objectives
     list(filter?: string): Goal[];
     get(slugOrId: string, opts?: { project?: string }): Goal;
-    bundle(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean }): GoalBundle;
-    getDoc(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean }): GoalBundle;
+    bundle(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): GoalBundle;
+    getDoc(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): GoalBundle;
     create(in: { title: string; project?: string; kind?: "goal" | "milestone" | "cycle"; status?: "planned" | "active" | "at_risk"; slug?: string; summary?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; targetDate?: string; successCriteria?: string[] }): Goal;
     update(slugOrId: string, patch: { title?: string; kind?: "goal" | "milestone" | "cycle"; status?: "planned" | "active" | "at_risk" | "achieved" | "dropped"; summary?: string; priority?: number | string; targetDate?: string | null; successCriteria?: string[] }): Goal;
     close(slugOrId: string, note?: string): Goal;
@@ -257,7 +257,27 @@ declare const flowsk: {
     setDoc(keyOrId: string, markdown: string): TaskDetail;
     deleteDoc(keyOrId: string): TaskDetail;
   };
-};`
+  questions: {
+    ask(in: { title: string; context?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string }): Question;
+    create(in: { title: string; context?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string }): Question;
+    get(idOrKey: string): Question;
+    list(filter?: { project?: string; objective?: string; task?: string; status?: "open" | "answered" | "dismissed"; query?: string; limit?: number }): Question[];
+    update(idOrKey: string, patch: { title?: string; context?: string; priority?: number | string; objective?: string | null; task?: string | null }): Question;
+    answer(idOrKey: string, answer: string): Question;
+    reopen(idOrKey: string, note?: string): Question;
+    dismiss(idOrKey: string, reason?: string): Question;
+    delete(idOrKey: string): { id: string; key: string; identifier: string; deleted: boolean };
+  };
+  snapshots: {
+    create(label?: string): Snapshot;
+    list(): Snapshot[];
+    verify(snapshotId: string): SnapshotVerification;
+    restore(snapshotId: string): SnapshotRestore;
+    prune(keepLatest?: number): { kept: number; removed: number; dryRun: boolean };
+  };
+};
+// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, title, context, status ("open" | "answered" | "dismissed"), priority (0..4), answer, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
+// Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).`
 }
 
 // CodeModeSDKCatalog returns defensive copies of all JavaScript methods exposed
@@ -267,8 +287,8 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 		{
 			Name:      "flowsk.search",
 			Category:  "search",
-			Signature: "flowsk.search(query: string): { tasks: Task[], goals: Goal[] }",
-			Summary:   "Searches tasks and strategic goals using GitHub-style filters (state:done, #tag, @actor, is:blocked) and free text.",
+			Signature: "flowsk.search(query: string): { tasks: Task[], goals: Goal[], questions?: Question[] }",
+			Summary:   "Searches tasks, strategic goals, and clarification questions using GitHub-style filters (state:done, #tag, @actor, is:blocked) and free text.",
 			Example:   `return flowsk.search("state:done #storage sqlite");`,
 		},
 		{
@@ -344,8 +364,8 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 		{
 			Name:      "flowsk.projects.bundle",
 			Category:  "projects",
-			Signature: "flowsk.projects.bundle(slugOrKeyOrOpts?: string | { includeDone?, includeProjectDoc?, includeComments? }, opts?): ProjectBundle",
-			Summary:   "Composes the complete Project Markdown blueprint (project charter, all goals & success criteria, DAG dependency table, and every task's .md specification) in one call.",
+			Signature: "flowsk.projects.bundle(slugOrKeyOrOpts?: string | { project?, includeDone?, includeProjectDoc?, includeComments?, includeQuestions? }, opts?): ProjectBundle",
+			Summary:   "Composes the complete Project Markdown blueprint (project charter, open/answered questions, all goals & success criteria, DAG dependency table, and every task's .md specification) in one call.",
 			Example:   `return flowsk.projects.bundle("CORE", { includeDone: false }).markdown;`,
 		},
 		{
@@ -365,14 +385,14 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 		{
 			Name:      "flowsk.goals.bundle",
 			Category:  "goals",
-			Signature: "flowsk.goals.bundle(slugOrId: string, opts?: { project?, includeDone?, includeProjectDoc?, includeComments? }): GoalBundle",
-			Summary:   "Composes a supervisor-ready Markdown blueprint for a goal (project charter + goal criteria + task execution table + DAG blockers + every task's .md spec & handoff notes) in one call.",
+			Signature: "flowsk.goals.bundle(slugOrId: string, opts?: { project?, includeDone?, includeProjectDoc?, includeComments?, includeQuestions? }): GoalBundle",
+			Summary:   "Composes a supervisor-ready Markdown blueprint for a goal (project charter + goal criteria + open/answered questions + task execution table + DAG blockers + every task's .md spec & handoff notes) in one call.",
 			Example:   `return flowsk.goals.bundle("launch-v1").markdown;`,
 		},
 		{
 			Name:      "flowsk.goals.getDoc",
 			Category:  "goals",
-			Signature: "flowsk.goals.getDoc(slugOrId: string, opts?: { project?, includeDone?, includeProjectDoc?, includeComments? }): GoalBundle",
+			Signature: "flowsk.goals.getDoc(slugOrId: string, opts?: { project?, includeDone?, includeProjectDoc?, includeComments?, includeQuestions? }): GoalBundle",
 			Summary:   "Alias for flowsk.goals.bundle returning the composed Markdown blueprint and hydrated tasks for a goal.",
 			Example:   `return flowsk.goals.getDoc("launch-v1").markdown;`,
 		},
@@ -529,6 +549,104 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Signature: "flowsk.tasks.deleteDoc(keyOrId: string): TaskDetail",
 			Summary:   "Deletes the extended Markdown specification file (<task_id>.md) attached to a task atomically.",
 			Example:   `flowsk.tasks.deleteDoc("FLW-1");`,
+		},
+		{
+			Name:      "flowsk.questions.ask",
+			Category:  "questions",
+			Signature: "flowsk.questions.ask({ title, context?, priority?, project?, objective?, task? }): Question",
+			Summary:   "Opens a clarification question (minting PREFIX-Q<N>) optionally linked to a strategic goal and/or task inside the active transaction.",
+			Example:   `const q = flowsk.questions.ask({ title: "Clarify token TTL", objective: "auth-v1", task: "FLW-1", priority: "urgent" });`,
+		},
+		{
+			Name:      "flowsk.questions.create",
+			Category:  "questions",
+			Signature: "flowsk.questions.create({ title, context?, priority?, project?, objective?, task? }): Question",
+			Summary:   "Alias for flowsk.questions.ask that opens a new project-scoped clarification question.",
+			Example:   `const q = flowsk.questions.create({ title: "Choose retry backoff strategy", context: "Exponential vs jittered" });`,
+		},
+		{
+			Name:      "flowsk.questions.get",
+			Category:  "questions",
+			Signature: "flowsk.questions.get(idOrKey: string): Question",
+			Summary:   "Fetches an active clarification question by UUID or compact key (for example, FLW-Q1).",
+			Example:   `return flowsk.questions.get("FLW-Q1");`,
+		},
+		{
+			Name:      "flowsk.questions.list",
+			Category:  "questions",
+			Signature: "flowsk.questions.list(filter?: { project?, objective?, task?, status?, query?, limit? }): Question[]",
+			Summary:   "Lists clarification questions filtered by project, goal/objective, task, status (open, answered, dismissed), and search text.",
+			Example:   `return flowsk.questions.list({ objective: "auth-v1", status: "open" });`,
+		},
+		{
+			Name:      "flowsk.questions.update",
+			Category:  "questions",
+			Signature: "flowsk.questions.update(idOrKey: string, { title?, context?, priority?, objective?: string | null, task?: string | null }): Question",
+			Summary:   "Applies partial metadata updates or attaches/clears objective and task links on a non-dismissed question.",
+			Example:   `flowsk.questions.update("FLW-Q1", { priority: "high", task: null });`,
+		},
+		{
+			Name:      "flowsk.questions.answer",
+			Category:  "questions",
+			Signature: "flowsk.questions.answer(idOrKey: string, answer: string): Question",
+			Summary:   "Records an authoritative Markdown answer/decision and transitions a question to answered status.",
+			Example:   `flowsk.questions.answer("FLW-Q1", "Use 15-minute access tokens with 30s clock skew.");`,
+		},
+		{
+			Name:      "flowsk.questions.reopen",
+			Category:  "questions",
+			Signature: "flowsk.questions.reopen(idOrKey: string, note?: string): Question",
+			Summary:   "Reopens an answered or dismissed question back to open status with an optional explanatory note.",
+			Example:   `flowsk.questions.reopen("FLW-Q1", "Needs follow-up for mobile clients");`,
+		},
+		{
+			Name:      "flowsk.questions.dismiss",
+			Category:  "questions",
+			Signature: "flowsk.questions.dismiss(idOrKey: string, reason?: string): Question",
+			Summary:   "Closes a question as dismissed with an optional rationale when superseded or no longer applicable.",
+			Example:   `flowsk.questions.dismiss("FLW-Q1", "Superseded by ADR-04");`,
+		},
+		{
+			Name:      "flowsk.questions.delete",
+			Category:  "questions",
+			Signature: "flowsk.questions.delete(idOrKey: string): { id: string, key: string, identifier: string, deleted: boolean }",
+			Summary:   "Soft-deletes a clarification question atomically inside the active transaction.",
+			Example:   `return flowsk.questions.delete("FLW-Q1");`,
+		},
+		{
+			Name:      "flowsk.snapshots.create",
+			Category:  "snapshots",
+			Signature: "flowsk.snapshots.create(label?: string): Snapshot",
+			Summary:   "Creates a consistent online SQLite backup snapshot via VACUUM INTO with SHA-256 checksum and zero host paths.",
+			Example:   `const snap = flowsk.snapshots.create("pre-refactor");`,
+		},
+		{
+			Name:      "flowsk.snapshots.list",
+			Category:  "snapshots",
+			Signature: "flowsk.snapshots.list(): Snapshot[]",
+			Summary:   "Lists finalized SQLite snapshots ordered newest-first without exposing host filesystem paths.",
+			Example:   `return flowsk.snapshots.list();`,
+		},
+		{
+			Name:      "flowsk.snapshots.verify",
+			Category:  "snapshots",
+			Signature: "flowsk.snapshots.verify(snapshotId: string): SnapshotVerification",
+			Summary:   "Verifies a snapshot's SHA-256 digest and read-only SQLite PRAGMA integrity_check status.",
+			Example:   `return flowsk.snapshots.verify("20261216T120000.000000000Z-manual-abcd1234");`,
+		},
+		{
+			Name:      "flowsk.snapshots.restore",
+			Category:  "snapshots",
+			Signature: "flowsk.snapshots.restore(snapshotId: string): SnapshotRestore",
+			Summary:   "Verifies a snapshot and schedules atomic post-transaction SQLite replacement with an automatic pre-restore backup.",
+			Example:   `return flowsk.snapshots.restore("20261216T120000.000000000Z-manual-abcd1234");`,
+		},
+		{
+			Name:      "flowsk.snapshots.prune",
+			Category:  "snapshots",
+			Signature: "flowsk.snapshots.prune(keepLatest?: number): { kept: number, removed: number, dryRun: boolean }",
+			Summary:   "Deletes older SQLite snapshots exceeding keepLatest (default 10) and returns kept and removed counts.",
+			Example:   `return flowsk.snapshots.prune(5);`,
 		},
 	}
 }

@@ -33,10 +33,13 @@ type inMemoryEnv struct {
 	states     map[string][]cli.WorkflowStateView
 	labels     map[string][]cli.LabelView
 	bindings   map[string]cli.LocalProjectBinding
-	objectives map[string]cli.ObjectiveView
-	tasks      map[string]*cli.TaskView
-	taskOrder  []string
-	audits     []cli.AuditEventView
+	objectives        map[string]cli.ObjectiveView
+	tasks             map[string]*cli.TaskView
+	taskOrder         []string
+	questions         map[string]*cli.QuestionView
+	questionOrder     []string
+	questionSeqByProj map[string]int
+	audits            []cli.AuditEventView
 	projDocs   map[string]string
 	taskDocs   map[string]string
 	orphanCnt  int
@@ -50,6 +53,9 @@ type inMemoryEnv struct {
 	lastPingDSN          string
 	pingErr              error
 	allMigrationsApplied bool
+	snapshots            []cli.SnapshotView
+	snapshotVerifyFail   map[string]bool
+	lastSnapshotVolDir   string
 
 	customFormatter cli.OutputFormatter
 	projectPathLeak bool
@@ -66,9 +72,11 @@ func newInMemoryEnv() *inMemoryEnv {
 		states:      make(map[string][]cli.WorkflowStateView),
 		labels:      make(map[string][]cli.LabelView),
 		bindings:    make(map[string]cli.LocalProjectBinding),
-		objectives:  make(map[string]cli.ObjectiveView),
-		tasks:       make(map[string]*cli.TaskView),
-		projDocs:    make(map[string]string),
+		objectives:        make(map[string]cli.ObjectiveView),
+		tasks:             make(map[string]*cli.TaskView),
+		questions:         make(map[string]*cli.QuestionView),
+		questionSeqByProj: make(map[string]int),
+		projDocs:          make(map[string]string),
 		taskDocs:    make(map[string]string),
 		now:         fixedNow,
 		seqByPrefix: make(map[string]int),
@@ -91,9 +99,11 @@ func (e *inMemoryEnv) ProjectClient() cli.ProjectClient         { return e }
 func (e *inMemoryEnv) LocalPathRegistry() cli.LocalPathRegistry { return e }
 func (e *inMemoryEnv) ObjectiveClient() cli.ObjectiveClient     { return e }
 func (e *inMemoryEnv) TaskClient() cli.TaskClient               { return e }
+func (e *inMemoryEnv) QuestionClient() cli.QuestionClient       { return e }
 func (e *inMemoryEnv) LanguageClient() cli.LanguageClient       { return e }
 func (e *inMemoryEnv) AuditClient() cli.AuditClient             { return e }
 func (e *inMemoryEnv) DatabaseAdmin() cli.DatabaseAdmin         { return e }
+func (e *inMemoryEnv) SnapshotAdmin() cli.SnapshotAdmin         { return e }
 func (e *inMemoryEnv) OutputFormatter() cli.OutputFormatter     { return e.customFormatter }
 
 func (e *inMemoryEnv) nextID(prefix string) string {
@@ -1126,17 +1136,30 @@ func (e *inMemoryEnv) Digest(_ context.Context, in cli.TaskDigestInput) (cli.Pro
 			objs = append(objs, e.refreshObjectiveCountsLocked(obj))
 		}
 	}
+	var openQuestions []cli.QuestionView
+	for _, k := range e.questionOrder {
+		qv := e.questions[k]
+		if qv.WorkspaceID != in.Workspace || !strings.EqualFold(qv.ProjectID, projKey) || qv.Status != "open" {
+			continue
+		}
+		if in.Objective != "" && !strings.EqualFold(qv.ObjectiveKey, in.Objective) {
+			continue
+		}
+		openQuestions = append(openQuestions, *qv)
+	}
 	return cli.ProjectDigestView{
-		WorkspaceID:   in.Workspace,
-		ProjectID:     projKey,
-		ProjectKey:    projKey,
-		ProjectName:   projKey,
-		GeneratedAt:   e.now,
-		CountsByState: counts,
-		Objectives:    objs,
-		ActiveLeases:  leases,
-		ReadyQueue:    ready,
-		BlockedTasks:  blocked,
+		WorkspaceID:        in.Workspace,
+		ProjectID:          projKey,
+		ProjectKey:         projKey,
+		ProjectName:        projKey,
+		GeneratedAt:        e.now,
+		CountsByState:      counts,
+		Objectives:         objs,
+		ActiveLeases:       leases,
+		ReadyQueue:         ready,
+		BlockedTasks:       blocked,
+		OpenQuestionsCount: len(openQuestions),
+		OpenQuestions:      openQuestions,
 	}, nil
 }
 
@@ -1247,6 +1270,274 @@ func (e *inMemoryEnv) PruneOrphans(_ context.Context, ws, _ string, dryRun bool)
 	}, nil
 }
 
+// QuestionClient implementation.
+
+func (e *inMemoryEnv) resolveQuestionObjKeyLocked(ws, projKey, ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return ""
+	}
+	for _, obj := range e.objectives {
+		if obj.WorkspaceID != ws {
+			continue
+		}
+		if projKey != "" && !strings.EqualFold(obj.ProjectID, projKey) {
+			continue
+		}
+		if strings.EqualFold(obj.Key, trimmed) || obj.ID == trimmed {
+			return obj.Key
+		}
+	}
+	return trimmed
+}
+
+func (e *inMemoryEnv) resolveQuestionTaskKeyLocked(ws, projKey, ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return ""
+	}
+	for _, k := range e.taskOrder {
+		tv := e.tasks[k]
+		if tv.WorkspaceID != ws {
+			continue
+		}
+		if projKey != "" && !strings.EqualFold(tv.ProjectID, projKey) {
+			continue
+		}
+		if strings.EqualFold(tv.Key, trimmed) || tv.ID == trimmed {
+			return tv.Key
+		}
+	}
+	return trimmed
+}
+
+func (e *inMemoryEnv) lookupQuestionLocked(ws, proj, ref string) (*cli.QuestionView, string, error) {
+	trimmed := strings.TrimSpace(ref)
+	for _, k := range e.questionOrder {
+		qv := e.questions[k]
+		if qv.WorkspaceID != ws {
+			continue
+		}
+		if proj != "" && !strings.EqualFold(qv.ProjectID, proj) {
+			continue
+		}
+		if strings.EqualFold(qv.Key, trimmed) || qv.ID == trimmed {
+			return qv, k, nil
+		}
+	}
+	return nil, "", fmt.Errorf("question %q not found", ref)
+}
+
+func (e *inMemoryEnv) CreateQuestion(_ context.Context, in cli.CreateQuestionInput) (cli.QuestionView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checkNoHostPath(in.Project)
+	e.checkNoHostPath(in.Objective)
+	e.checkNoHostPath(in.Task)
+	projKey := strings.ToUpper(strings.TrimSpace(in.Project))
+	e.questionSeqByProj[projKey]++
+	key := fmt.Sprintf("%s-Q%d", projKey, e.questionSeqByProj[projKey])
+	qv := &cli.QuestionView{
+		ID:           e.nextID("qst"),
+		WorkspaceID:  in.Workspace,
+		ProjectID:    projKey,
+		Key:          key,
+		ObjectiveKey: e.resolveQuestionObjKeyLocked(in.Workspace, projKey, in.Objective),
+		TaskKey:      e.resolveQuestionTaskKeyLocked(in.Workspace, projKey, in.Task),
+		Title:        in.Title,
+		Context:      in.Context,
+		Status:       "open",
+		Priority:     in.Priority,
+		AskedBy:      in.Actor,
+		CreatedAt:    e.now,
+		UpdatedAt:    e.now,
+	}
+	e.questions[key] = qv
+	e.questionOrder = append(e.questionOrder, key)
+	e.recordAudit(in.Workspace, projKey, in.Actor, "question.created", "question", key, qv.Title)
+	return *qv, nil
+}
+
+func (e *inMemoryEnv) ListQuestions(_ context.Context, in cli.ListQuestionsInput) (cli.QuestionListResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checkNoHostPath(in.Project)
+	e.checkNoHostPath(in.Objective)
+	e.checkNoHostPath(in.Task)
+	projKey := strings.ToUpper(strings.TrimSpace(in.Project))
+	objKey := e.resolveQuestionObjKeyLocked(in.Workspace, projKey, in.Objective)
+	taskKey := e.resolveQuestionTaskKeyLocked(in.Workspace, projKey, in.Task)
+	qLower := strings.ToLower(strings.TrimSpace(in.Query))
+	var items []cli.QuestionView
+	for _, k := range e.questionOrder {
+		qv := e.questions[k]
+		if qv.WorkspaceID != in.Workspace {
+			continue
+		}
+		if projKey != "" && !strings.EqualFold(qv.ProjectID, projKey) {
+			continue
+		}
+		if objKey != "" && !strings.EqualFold(qv.ObjectiveKey, objKey) {
+			continue
+		}
+		if taskKey != "" && !strings.EqualFold(qv.TaskKey, taskKey) {
+			continue
+		}
+		if in.Status != "" && !strings.EqualFold(qv.Status, in.Status) {
+			continue
+		}
+		if qLower != "" {
+			haystack := strings.ToLower(qv.Key + "\n" + qv.Title + "\n" + qv.Context + "\n" + qv.Answer)
+			if !strings.Contains(haystack, qLower) {
+				continue
+			}
+		}
+		items = append(items, *qv)
+		if in.Limit > 0 && len(items) >= in.Limit {
+			break
+		}
+	}
+	return cli.QuestionListResult{Items: items}, nil
+}
+
+func (e *inMemoryEnv) GetQuestion(_ context.Context, workspaceRef, questionRef string) (cli.QuestionView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checkNoHostPath(questionRef)
+	qv, _, err := e.lookupQuestionLocked(workspaceRef, "", questionRef)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return *qv, nil
+}
+
+func (e *inMemoryEnv) UpdateQuestion(_ context.Context, in cli.UpdateQuestionInput) (cli.QuestionView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checkNoHostPath(in.Project)
+	e.checkNoHostPath(in.Question)
+	qv, _, err := e.lookupQuestionLocked(in.Workspace, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	if qv.Status == "dismissed" {
+		return cli.QuestionView{}, fmt.Errorf("question %s is dismissed and cannot be updated", qv.Key)
+	}
+	if in.Title != nil {
+		qv.Title = *in.Title
+	}
+	if in.Context != nil {
+		qv.Context = *in.Context
+	}
+	if in.Priority != nil {
+		qv.Priority = *in.Priority
+	}
+	if in.Objective != nil {
+		e.checkNoHostPath(*in.Objective)
+		qv.ObjectiveKey = e.resolveQuestionObjKeyLocked(in.Workspace, qv.ProjectID, *in.Objective)
+	}
+	if in.Task != nil {
+		e.checkNoHostPath(*in.Task)
+		qv.TaskKey = e.resolveQuestionTaskKeyLocked(in.Workspace, qv.ProjectID, *in.Task)
+	}
+	qv.UpdatedAt = e.now.Add(time.Minute)
+	e.recordAudit(in.Workspace, qv.ProjectID, in.Actor, "question.updated", "question", qv.Key, qv.Title)
+	return *qv, nil
+}
+
+func (e *inMemoryEnv) AnswerQuestion(_ context.Context, in cli.AnswerQuestionInput) (cli.QuestionView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checkNoHostPath(in.Project)
+	e.checkNoHostPath(in.Question)
+	qv, _, err := e.lookupQuestionLocked(in.Workspace, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	if qv.Status == "dismissed" {
+		return cli.QuestionView{}, fmt.Errorf("question %s is dismissed and cannot be answered", qv.Key)
+	}
+	ansAt := e.now.Add(2 * time.Minute)
+	qv.Status = "answered"
+	qv.Answer = in.Answer
+	qv.AnsweredBy = in.Actor
+	qv.AnsweredAt = &ansAt
+	qv.UpdatedAt = ansAt
+	e.recordAudit(in.Workspace, qv.ProjectID, in.Actor, "question.answered", "question", qv.Key, qv.Answer)
+	return *qv, nil
+}
+
+func (e *inMemoryEnv) ReopenQuestion(_ context.Context, in cli.ReopenQuestionInput) (cli.QuestionView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checkNoHostPath(in.Project)
+	e.checkNoHostPath(in.Question)
+	qv, _, err := e.lookupQuestionLocked(in.Workspace, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	if qv.Status == "open" {
+		return cli.QuestionView{}, fmt.Errorf("question %s is already open", qv.Key)
+	}
+	qv.Status = "open"
+	qv.AnsweredBy = ""
+	qv.AnsweredAt = nil
+	if strings.TrimSpace(in.Note) != "" {
+		if strings.TrimSpace(qv.Context) == "" {
+			qv.Context = "[Reopened] " + strings.TrimSpace(in.Note)
+		} else {
+			qv.Context += "\n\n[Reopened] " + strings.TrimSpace(in.Note)
+		}
+	}
+	qv.UpdatedAt = e.now.Add(3 * time.Minute)
+	e.recordAudit(in.Workspace, qv.ProjectID, in.Actor, "question.reopened", "question", qv.Key, in.Note)
+	return *qv, nil
+}
+
+func (e *inMemoryEnv) DismissQuestion(_ context.Context, in cli.DismissQuestionInput) (cli.QuestionView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checkNoHostPath(in.Project)
+	e.checkNoHostPath(in.Question)
+	qv, _, err := e.lookupQuestionLocked(in.Workspace, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	qv.Status = "dismissed"
+	if strings.TrimSpace(in.Reason) != "" {
+		if strings.TrimSpace(qv.Context) == "" {
+			qv.Context = "[Dismissed] " + strings.TrimSpace(in.Reason)
+		} else {
+			qv.Context += "\n\n[Dismissed] " + strings.TrimSpace(in.Reason)
+		}
+	}
+	qv.UpdatedAt = e.now.Add(4 * time.Minute)
+	e.recordAudit(in.Workspace, qv.ProjectID, in.Actor, "question.dismissed", "question", qv.Key, in.Reason)
+	return *qv, nil
+}
+
+func (e *inMemoryEnv) DeleteQuestion(_ context.Context, in cli.DeleteQuestionInput) (cli.DeleteQuestionResultView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checkNoHostPath(in.Project)
+	e.checkNoHostPath(in.Question)
+	qv, key, err := e.lookupQuestionLocked(in.Workspace, in.Project, in.Question)
+	if err != nil {
+		return cli.DeleteQuestionResultView{}, err
+	}
+	delete(e.questions, key)
+	idx := slices.Index(e.questionOrder, key)
+	if idx >= 0 {
+		e.questionOrder = slices.Delete(e.questionOrder, idx, idx+1)
+	}
+	e.recordAudit(in.Workspace, qv.ProjectID, in.Actor, "question.deleted", "question", qv.Key, qv.Title)
+	return cli.DeleteQuestionResultView{
+		WorkspaceID:       in.Workspace,
+		DeletedQuestionID: qv.ID,
+		DeletedKey:        qv.Key,
+	}, nil
+}
+
 // LanguageClient implementation.
 func (e *inMemoryEnv) ExecuteScript(_ context.Context, in cli.ExecuteScriptInput) (cli.ExecuteScriptResult, error) {
 	e.mu.Lock()
@@ -1351,6 +1642,95 @@ func (e *inMemoryEnv) PingDB(_ context.Context, driver, dsn string) error {
 	e.lastPingDriver = driver
 	e.lastPingDSN = dsn
 	return e.pingErr
+}
+
+// SnapshotAdmin implementation.
+func (e *inMemoryEnv) CreateSnapshot(_ context.Context, in cli.CreateSnapshotInput) (cli.SnapshotView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lastSnapshotVolDir = in.VolumeDir
+	label := strings.TrimSpace(in.Label)
+	if label == "" {
+		label = "manual"
+	}
+	id := fmt.Sprintf("20261125T100000.000000000Z-%s-%d", label, len(e.snapshots)+1)
+	snap := cli.SnapshotView{
+		ID:             id,
+		Filename:       id + ".db",
+		FilePath:       filepath.Join(in.VolumeDir, "snapshots", id+".db"),
+		SizeBytes:      4096,
+		ChecksumSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		CreatedAt:      e.now,
+	}
+	e.snapshots = append([]cli.SnapshotView{snap}, e.snapshots...)
+	return snap, nil
+}
+
+func (e *inMemoryEnv) ListSnapshots(_ context.Context, in cli.ListSnapshotsInput) (cli.SnapshotListResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lastSnapshotVolDir = in.VolumeDir
+	items := append([]cli.SnapshotView(nil), e.snapshots...)
+	return cli.SnapshotListResult{Items: items}, nil
+}
+
+func (e *inMemoryEnv) VerifySnapshot(_ context.Context, in cli.VerifySnapshotInput) (cli.SnapshotVerifyView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lastSnapshotVolDir = in.VolumeDir
+	for _, s := range e.snapshots {
+		if s.ID == in.SnapshotID {
+			valid := !e.snapshotVerifyFail[s.ID]
+			actual := s.ChecksumSHA256
+			if !valid {
+				actual = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			}
+			return cli.SnapshotVerifyView{
+				ID:             s.ID,
+				Filename:       s.Filename,
+				FilePath:       s.FilePath,
+				SizeBytes:      s.SizeBytes,
+				ExpectedSHA256: s.ChecksumSHA256,
+				ActualSHA256:   actual,
+				ChecksumMatch:  valid,
+				IntegrityOK:    valid,
+				Valid:          valid,
+				CheckedAt:      e.now,
+			}, nil
+		}
+	}
+	return cli.SnapshotVerifyView{}, fmt.Errorf("snapshot %q not found", in.SnapshotID)
+}
+
+func (e *inMemoryEnv) RestoreSnapshot(_ context.Context, in cli.RestoreSnapshotInput) (cli.SnapshotRestoreView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lastSnapshotVolDir = in.VolumeDir
+	for _, s := range e.snapshots {
+		if s.ID == in.SnapshotID {
+			return cli.SnapshotRestoreView{
+				RestoredID:         s.ID,
+				TargetPath:         in.DSN,
+				PreRestoreBackupID: "20261125T100001.000000000Z-pre-restore-99",
+				SizeBytes:          s.SizeBytes,
+				ChecksumSHA256:     s.ChecksumSHA256,
+				RestoredAt:         e.now,
+			}, nil
+		}
+	}
+	return cli.SnapshotRestoreView{}, fmt.Errorf("snapshot %q not found", in.SnapshotID)
+}
+
+func (e *inMemoryEnv) PruneSnapshots(_ context.Context, in cli.PruneSnapshotsInput) (cli.SnapshotPruneView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lastSnapshotVolDir = in.VolumeDir
+	if in.KeepLatest >= len(e.snapshots) {
+		return cli.SnapshotPruneView{Kept: in.KeepLatest, Removed: 0}, nil
+	}
+	removed := len(e.snapshots) - in.KeepLatest
+	e.snapshots = e.snapshots[:in.KeepLatest]
+	return cli.SnapshotPruneView{Kept: in.KeepLatest, Removed: removed}, nil
 }
 
 func execCLI(t *testing.T, deps cli.Dependencies, stdin string, args ...string) (string, string, error) {
@@ -1715,6 +2095,53 @@ func TestCodeModeDBConfigMCPAndServeCommands(t *testing.T) {
 		t.Fatal("expected unsupported --db-driver error")
 	}
 
+	// 2b. Database SQLite snapshots (`db snapshot create|list|verify|restore|prune`).
+	customVol := filepath.Join(t.TempDir(), "custom-vol")
+	snapCreateOut := mustExecCLI(t, env, "", "--format", "json", "db", "--db-driver", "sqlite", "--db-dsn", "/tmp/test.db", "snapshot", "--volume-dir", customVol, "create", "--label", "pre-release")
+	var createdSnap cli.SnapshotView
+	if err := json.Unmarshal([]byte(snapCreateOut), &createdSnap); err != nil || !strings.Contains(createdSnap.ID, "pre-release") || env.lastSnapshotVolDir != customVol {
+		t.Fatalf("unexpected db snapshot create output: err=%v view=%+v raw=%s", err, createdSnap, snapCreateOut)
+	}
+
+	_ = mustExecCLI(t, env, "", "--format", "compact", "db", "snapshots", "--volume-dir", customVol, "create", "--label", "second")
+	snapListOut := mustExecCLI(t, env, "", "--format", "human", "db", "backup", "--volume-dir", customVol, "ls")
+	if !strings.Contains(snapListOut, createdSnap.ID) || !strings.Contains(snapListOut, "second") {
+		t.Fatalf("unexpected db snapshot list output:\n%s", snapListOut)
+	}
+
+	verifyOut := mustExecCLI(t, env, "", "--format", "compact", "db", "snapshot", "--volume-dir", customVol, "verify", createdSnap.ID)
+	if !strings.Contains(verifyOut, "valid=true") {
+		t.Fatalf("expected valid=true in snapshot verify output, got: %s", verifyOut)
+	}
+
+	env.mu.Lock()
+	env.snapshotVerifyFail = map[string]bool{createdSnap.ID: true}
+	env.mu.Unlock()
+	failVerifyOut, _, failVerifyErr := execCLI(t, env, "", "--format", "json", "db", "snapshot", "--volume-dir", customVol, "verify", createdSnap.ID)
+	if failVerifyErr == nil || !strings.Contains(failVerifyOut, `"valid": false`) {
+		t.Fatalf("expected non-zero error AND rendered JSON valid=false on invalid snapshot, got err=%v out=%s", failVerifyErr, failVerifyOut)
+	}
+	env.mu.Lock()
+	env.snapshotVerifyFail = nil
+	env.mu.Unlock()
+
+	restoreOut := mustExecCLI(t, env, "", "--format", "human", "db", "snapshot", "--volume-dir", customVol, "restore", createdSnap.ID)
+	if !strings.Contains(restoreOut, createdSnap.ID) || !strings.Contains(restoreOut, "pre-restore") {
+		t.Fatalf("unexpected db snapshot restore output:\n%s", restoreOut)
+	}
+
+	pruneOut := mustExecCLI(t, env, "", "--format", "compact", "db", "snapshot", "--volume-dir", customVol, "prune", "--keep", "1")
+	if !strings.Contains(pruneOut, "kept=1 removed=1") {
+		t.Fatalf("unexpected db snapshot prune output: %s", pruneOut)
+	}
+
+	if _, _, err := execCLI(t, env, "", "db", "--db-driver", "postgres", "--db-dsn", "postgres://u:p@localhost:5432/flowsk", "snapshot", "list"); err == nil || !strings.Contains(err.Error(), "snapshots require --db-driver sqlite") {
+		t.Fatalf("expected postgres snapshot rejection, got: %v", err)
+	}
+	if _, _, err := execCLI(t, env, "", "db", "snapshot", "prune", "--keep", "-1"); err == nil {
+		t.Fatal("expected --keep -1 validation error")
+	}
+
 	// 3. Config (`init`, `show --redact`, `paths`) with strict 0700/0600 permissions inside ~/.flowsk.
 	mustExecCLI(t, env, "", "config", "init")
 	cfgFile := filepath.Join(flowskHome, "config.yaml")
@@ -1915,5 +2342,141 @@ func TestCustomOutputFormatterInjection(t *testing.T) {
 	out := mustExecCLI(t, env, "", "--format", "compact", "--max-tokens", "120", "workspace", "list")
 	if rf.calls != 1 || !strings.Contains(out, "CUSTOM_FORMAT[compact|120]") {
 		t.Fatalf("expected injected OutputFormatter to be invoked once, calls=%d out=%q", rf.calls, out)
+	}
+}
+
+// TestQuestionCommandLifecycleAndBundleIntegration verifies the full
+// `flowsk question` command group across every output format, lifecycle state
+// transition, project digest count/section, and blueprint bundle inclusion.
+func TestQuestionCommandLifecycleAndBundleIntegration(t *testing.T) {
+	t.Setenv("FLOWSK_HOME", filepath.Join(t.TempDir(), ".flowsk"))
+	env := newInMemoryEnv()
+	mustExecCLI(t, env, "", "project", "create", "CORE", "--name", "Core")
+	mustExecCLI(t, env, "", "project", "create", "WEB", "--name", "Web")
+	mustExecCLI(t, env, "", "--project", "CORE", "objective", "create", "Release v2", "--kind", "goal")
+	mustExecCLI(t, env, "", "--project", "CORE", "task", "create", "Auth migration", "--objective", "CORE-O1")
+
+	ctxPath := filepath.Join(t.TempDir(), "q-context.md")
+	if err := os.WriteFile(ctxPath, []byte("Should JWT refresh tokens rotate on every use?"), 0o600); err != nil {
+		t.Fatalf("WriteFile(q-context): %v", err)
+	}
+	q1Out := mustExecCLI(t, env, "", "--project", "CORE", "--actor", "planner", "question", "ask", "Token rotation policy?", "-f", ctxPath, "--objective", "CORE-O1", "--task", "CORE-1", "--priority", "1")
+	if !strings.Contains(q1Out, "CORE-Q1") || !strings.Contains(q1Out, "Token rotation policy?") {
+		t.Fatalf("unexpected question ask output:\n%s", q1Out)
+	}
+	if env.projectPathLeak {
+		t.Fatalf("unexpected host file path leaked into project/question refs")
+	}
+
+	q2Out := mustExecCLI(t, env, "Does cache invalidation tolerate 5s staleness?", "--project", "WEB", "--actor", "planner", "q", "create", "Cache TTL window?", "--stdin", "--priority", "3")
+	if !strings.Contains(q2Out, "WEB-Q1") {
+		t.Fatalf("unexpected stdin question create output:\n%s", q2Out)
+	}
+
+	// Workspace-wide listing (no --project required) returns both CORE-Q1 and WEB-Q1.
+	wsList := mustExecCLI(t, env, "", "q", "ls")
+	if !strings.Contains(wsList, "CORE-Q1") || !strings.Contains(wsList, "WEB-Q1") {
+		t.Fatalf("expected workspace-wide question list to include CORE-Q1 and WEB-Q1:\n%s", wsList)
+	}
+
+	// Project-scoped and filtered listing across every output encoding.
+	for _, format := range []string{"human", "compact", "tsv", "jsonl", "json", "md"} {
+		listOut := mustExecCLI(t, env, "", "--format", format, "--project", "CORE", "question", "list", "--status", "open", "--objective", "CORE-O1", "--task", "CORE-1", "-q", "rotation")
+		if !strings.Contains(listOut, "CORE-Q1") {
+			t.Fatalf("question list format=%s missing CORE-Q1:\n%s", format, listOut)
+		}
+		getOut := mustExecCLI(t, env, "", "--format", format, "q", "show", "CORE-Q1")
+		if !strings.Contains(getOut, "CORE-Q1") || !strings.Contains(getOut, "Token rotation policy?") {
+			t.Fatalf("question get format=%s unexpected:\n%s", format, getOut)
+		}
+	}
+
+	// Digest renders OpenQuestionsCount and OpenQuestions across human/compact/json/md.
+	for _, format := range []string{"human", "compact", "json", "md"} {
+		digOut := mustExecCLI(t, env, "", "--format", format, "--project", "CORE", "task", "digest")
+		if !strings.Contains(digOut, "CORE-Q1") {
+			t.Fatalf("task digest format=%s missing open question CORE-Q1:\n%s", format, digOut)
+		}
+	}
+
+	// Update question metadata and detach/reattach links.
+	updOut := mustExecCLI(t, env, "", "--project", "CORE", "question", "update", "CORE-Q1", "--title", "JWT rotation policy?", "--priority", "2", "--clear-task")
+	if !strings.Contains(updOut, "JWT rotation policy?") {
+		t.Fatalf("unexpected question update output:\n%s", updOut)
+	}
+	var updatedView cli.QuestionView
+	updJSON := mustExecCLI(t, env, "", "--format", "json", "question", "view", "CORE-Q1")
+	if err := json.Unmarshal([]byte(updJSON), &updatedView); err != nil {
+		t.Fatalf("unmarshal question json: %v", err)
+	}
+	if updatedView.TaskKey != "" || updatedView.ObjectiveKey != "CORE-O1" || updatedView.Priority != 2 {
+		t.Fatalf("unexpected updated question view: %+v", updatedView)
+	}
+
+	// Answer via -a, reopen with --note, re-answer via --stdin, and verify bundle inclusion.
+	ansOut := mustExecCLI(t, env, "", "--actor", "lead", "question", "answer", "CORE-Q1", "-a", "Initial answer")
+	if !strings.Contains(strings.ToLower(ansOut), "answered") || !strings.Contains(ansOut, "Initial answer") {
+		t.Fatalf("unexpected answer output:\n%s", ansOut)
+	}
+	reopenOut := mustExecCLI(t, env, "", "question", "reopen", "CORE-Q1", "--note", "Need token family revocation details")
+	if !strings.Contains(strings.ToLower(reopenOut), "open") {
+		t.Fatalf("unexpected reopen output:\n%s", reopenOut)
+	}
+	if _, _, err := execCLI(t, env, "", "question", "reopen", "CORE-Q1"); err == nil {
+		t.Fatalf("expected error reopening already open question")
+	}
+
+	// Ask an extra open question on CORE-O1 so bundles show both open & answered sections.
+	mustExecCLI(t, env, "", "--project", "CORE", "question", "ask", "Revocation store TTL?", "--objective", "CORE-O1", "--priority", "2")
+	mustExecCLI(t, env, "Rotate refresh token on every use with reuse detection.", "--actor", "lead", "question", "answer", "CORE-Q1", "--stdin")
+
+	goalBundle := mustExecCLI(t, env, "", "--project", "CORE", "goal", "bundle", "CORE-O1")
+	if !strings.Contains(goalBundle, "## Open Questions") || !strings.Contains(goalBundle, "CORE-Q2") ||
+		!strings.Contains(goalBundle, "## Answered Questions & Decisions") || !strings.Contains(goalBundle, "Rotate refresh token on every use") {
+		t.Fatalf("expected goal bundle to render Open & Answered question sections:\n%s", goalBundle)
+	}
+
+	goalBundleNoQ := mustExecCLI(t, env, "", "--project", "CORE", "goal", "bundle", "CORE-O1", "--no-questions")
+	if strings.Contains(goalBundleNoQ, "## Open Questions") || strings.Contains(goalBundleNoQ, "## Answered Questions & Decisions") {
+		t.Fatalf("expected --no-questions to omit question sections from goal bundle:\n%s", goalBundleNoQ)
+	}
+
+	projBundle := mustExecCLI(t, env, "", "--project", "CORE", "project", "bundle")
+	if !strings.Contains(projBundle, "## Open Questions") || !strings.Contains(projBundle, "## Answered Questions & Decisions") {
+		t.Fatalf("expected project bundle to include question sections:\n%s", projBundle)
+	}
+	projDocBundle := mustExecCLI(t, env, "", "--project", "CORE", "project", "doc", "--bundle", "--no-questions")
+	if strings.Contains(projDocBundle, "## Open Questions") {
+		t.Fatalf("expected project doc --bundle --no-questions to omit Open Questions:\n%s", projDocBundle)
+	}
+
+	// Dismiss WEB-Q1 and verify update/answer guards plus delete across formats.
+	disOut := mustExecCLI(t, env, "", "question", "dismiss", "WEB-Q1", "--reason", "Superseded by CDN edge TTL")
+	if !strings.Contains(strings.ToLower(disOut), "dismissed") {
+		t.Fatalf("unexpected dismiss output:\n%s", disOut)
+	}
+	if _, _, err := execCLI(t, env, "", "question", "update", "WEB-Q1", "--title", "Should fail"); err == nil {
+		t.Fatalf("expected update on dismissed question to fail")
+	}
+	if _, _, err := execCLI(t, env, "", "question", "answer", "WEB-Q1", "-a", "Should fail"); err == nil {
+		t.Fatalf("expected answer on dismissed question to fail")
+	}
+
+	for _, format := range []string{"human", "compact", "tsv", "jsonl", "json", "md"} {
+		askKeyOut := mustExecCLI(t, env, "", "--project", "WEB", "question", "ask", "Temp "+format)
+		var key string
+		for _, tok := range strings.Fields(askKeyOut) {
+			if strings.HasPrefix(tok, "WEB-Q") {
+				key = strings.Trim(tok, "[]()")
+				break
+			}
+		}
+		if key == "" {
+			t.Fatalf("failed to parse key from %q", askKeyOut)
+		}
+		delOut := mustExecCLI(t, env, "", "--format", format, "q", "rm", key)
+		if !strings.Contains(delOut, key) {
+			t.Fatalf("delete question format=%s missing %s:\n%s", format, key, delOut)
+		}
 	}
 }

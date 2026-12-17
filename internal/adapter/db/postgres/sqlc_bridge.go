@@ -14,7 +14,7 @@ import (
 
 // SQLCRepositoryContract defines the typed PostgreSQL query surface consumed by
 // concrete domain repository implementations (`workspace`, `project`, `objective`,
-// `task`, and `audit`).
+// `task`, `question`, and `audit`).
 type SQLCRepositoryContract interface {
 	sqlcgen.Querier
 

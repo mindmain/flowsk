@@ -5,7 +5,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -54,50 +53,24 @@ Zero Host Path Exposure:
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("serve context canceled: %w", err)
 			}
-			for _, key := range []string{"listen", "db-driver", "db-dsn", "volume-dir", "auto-migrate", "ui"} {
-				_ = h.v.BindPFlag(key, cmd.Flags().Lookup(key))
-			}
-			if h.runner == nil {
-				return ErrNotImplemented
-			}
-			driver, err := validateDBDriver(h.v.GetString("db-driver"))
+			driver, dsn, err := resolveDBDriverAndDSNConfig(cmd, h.v, h.opts, false)
 			if err != nil {
 				return err
 			}
-			listenAddr := strings.TrimSpace(h.v.GetString("listen"))
-			if !cmd.Flags().Changed("listen") && strings.TrimSpace(os.Getenv("FLOWSK_LISTEN")) == "" && !h.v.InConfig("listen") {
-				if httpAddr := strings.TrimSpace(os.Getenv("FLOWSK_HTTP_ADDR")); httpAddr != "" {
-					listenAddr = httpAddr
-				}
-			}
+			listenAddr := strings.TrimSpace(resolveViperString(cmd, h.v, "listen", "FLOWSK_HTTP_ADDR"))
 			if listenAddr == "" {
 				return errors.New("--listen must not be empty")
 			}
-			dsn := strings.TrimSpace(h.v.GetString("db-dsn"))
-			if !cmd.Flags().Changed("db-dsn") && strings.TrimSpace(os.Getenv("FLOWSK_DB_DSN")) == "" && !h.v.InConfig("db-dsn") && !h.v.InConfig("db_dsn") {
-				switch driver {
-				case "postgres":
-					if pgDSN := strings.TrimSpace(os.Getenv("FLOWSK_POSTGRES_DSN")); pgDSN != "" {
-						dsn = pgDSN
-					}
-				case "sqlite":
-					if sqlitePath := strings.TrimSpace(os.Getenv("FLOWSK_SQLITE_PATH")); sqlitePath != "" {
-						dsn = sqlitePath
-					} else if strings.TrimSpace(h.opts.DBPath) != "" {
-						dsn = strings.TrimSpace(h.opts.DBPath)
-					}
-				}
-			}
-			if dsn == "" {
-				return errors.New("--db-dsn must not be empty")
+			if h.runner == nil {
+				return ErrNotImplemented
 			}
 			effective := ServeConfig{
 				ListenAddr:  listenAddr,
 				DBDriver:    driver,
 				DBDSN:       dsn,
-				VolumeDir:   strings.TrimSpace(h.v.GetString("volume-dir")),
-				AutoMigrate: h.v.GetBool("auto-migrate"),
-				EnableUI:    h.v.GetBool("ui"),
+				VolumeDir:   strings.TrimSpace(resolveViperString(cmd, h.v, "volume-dir")),
+				AutoMigrate: resolveViperBool(cmd, h.v, "auto-migrate"),
+				EnableUI:    resolveViperBool(cmd, h.v, "ui"),
 				UIWorkspace: strings.TrimSpace(h.opts.Workspace),
 				UIProject:   strings.TrimSpace(h.opts.Project),
 				UIActor:     strings.TrimSpace(h.opts.Actor),
@@ -122,10 +95,6 @@ Zero Host Path Exposure:
 	flags.StringVar(&cfg.VolumeDir, "volume-dir", defaultVol, "Shared volume directory for advisory locks and SQLite snapshots (env FLOWSK_VOLUME_DIR)")
 	flags.BoolVar(&cfg.AutoMigrate, "auto-migrate", true, "Run pending Goose migrations automatically on startup (env FLOWSK_AUTO_MIGRATE)")
 	flags.BoolVar(&cfg.EnableUI, "ui", false, "Also serve the embedded Flowsk Web UI SPA on the same HTTP listener (env FLOWSK_UI)")
-
-	for _, key := range []string{"listen", "db-driver", "db-dsn", "volume-dir", "auto-migrate", "ui"} {
-		_ = v.BindPFlag(key, flags.Lookup(key))
-	}
 
 	return cmd
 }

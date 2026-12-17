@@ -265,6 +265,7 @@ type DigestOutput struct {
 	ReadyTasks      int
 	InProgressTasks int
 	BlockedTasks    int
+	OpenQuestions   int
 	Truncated       bool
 }
 

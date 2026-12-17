@@ -67,9 +67,13 @@ message AuditEvent {
 service AuditService {
   // ListAuditEvents queries workspace audit events ordered newest-first with
   // filtering by project, actor, entity, action, and time window.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT (invalid time bounds, page_size, or page_token), UNAUTHENTICATED, PERMISSION_DENIED.
   rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse);
 
   // GetAuditEvent retrieves a single immutable audit event by UUID within the workspace.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT (malformed UUID), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetAuditEvent(GetAuditEventRequest) returns (GetAuditEventResponse);
 }
 

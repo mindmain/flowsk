@@ -107,6 +107,11 @@ natural GitHub/Linear-style filters and free-text keywords:
 				return fmt.Errorf("invalid --type %q: must be all, tasks, goals, or sdk", scopeFlag)
 			}
 
+			effState, stateErr := resolveExclusiveStateFilter(stateFlag, onlyDone, onlyInProg, onlyTodo, false)
+			if stateErr != nil {
+				return stateErr
+			}
+
 			if tasks == nil || objectives == nil {
 				return ErrNotImplemented
 			}
@@ -114,16 +119,6 @@ natural GitHub/Linear-style filters and free-text keywords:
 			ws, proj, err := resolveActiveProject(ctx, opts, localPaths, "")
 			if err != nil {
 				return err
-			}
-
-			effState := strings.TrimSpace(stateFlag)
-			switch {
-			case onlyDone && effState == "":
-				effState = "done"
-			case onlyInProg && effState == "":
-				effState = "in_progress"
-			case onlyTodo && effState == "":
-				effState = "todo"
 			}
 
 			normScope := "all"
@@ -244,20 +239,20 @@ database transaction (rolling back automatically on error or --dry-run).`,
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("code context canceled: %w", err)
 			}
-			if client == nil {
-				return ErrNotImplemented
-			}
 			inlineSources := 0
 			inlineSnippet := ""
-			if evalCode != "" {
+			if cmd.Flags().Changed("eval") || evalCode != "" {
 				inlineSources++
 				inlineSnippet = evalCode
 			}
-			if commandCode != "" {
+			if cmd.Flags().Changed("command") || commandCode != "" {
 				inlineSources++
 				inlineSnippet = commandCode
 			}
-			if len(args) == 1 && args[0] != "" {
+			if len(args) == 1 {
+				if strings.TrimSpace(args[0]) == "" {
+					return errors.New("JavaScript code content must not be empty")
+				}
 				inlineSources++
 				inlineSnippet = args[0]
 			}
@@ -267,6 +262,9 @@ database transaction (rolling back automatically on error or --dry-run).`,
 			script, err := readExclusiveTextInput(cmd.InOrStdin(), inlineSnippet, codeFile, stdin, "JavaScript code")
 			if err != nil {
 				return err
+			}
+			if client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, opts, localPaths)
 			res, err := client.ExecuteScript(ctx, ExecuteScriptInput{

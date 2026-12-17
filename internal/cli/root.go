@@ -1,8 +1,8 @@
 // File root.go assembles the top-level `flowsk` Cobra command tree, wires Viper
 // persistent flags, and mounts all local/remote subcommands (`init`, `install`,
 // `doctor`, `update`, `board`/`status`, `ui`/`web`, `prune`, `search`, `code`,
-// `serve`, `mcp`, `workspace`, `project`, `objective`/`goal`, `task`, `audit`,
-// `db`, and `config`).
+// `serve`, `mcp`, `workspace`, `project`, `objective`/`goal`, `task`,
+// `question`, `audit`, `db`, and `config`).
 package cli
 
 import (
@@ -84,6 +84,7 @@ Core Capabilities:
 		newProjectCommand(opts, deps),
 		newObjectiveCommand(opts, deps),
 		newTaskCommand(opts, deps),
+		newQuestionCommand(opts, deps),
 		newAuditCommand(opts, deps),
 		newDBCommand(v, opts, deps),
 		newConfigCommand(v, opts, deps),

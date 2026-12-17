@@ -300,7 +300,7 @@ func CanonicalTools() []ToolSpec {
 		{
 			Name:        ToolNameDigest,
 			Title:       "Poll Ultra-Low-Token Project & Task Queue Digest",
-			Description: "Fetches an ultra-compact snapshot of active objectives, in-progress agent leases, unblocked claimable tasks, and dependency blockers within a strict token budget.",
+			Description: "Fetches an ultra-compact snapshot of active objectives, open clarification questions, in-progress agent leases, unblocked claimable tasks, and dependency blockers within a strict token budget.",
 			InputSchema: digestInputSchema,
 			Annotations: ToolAnnotations{
 				ReadOnlyHint:    true,
@@ -604,6 +604,9 @@ func (s *ServerSkeleton) HandleDigest(ctx context.Context, rawArgs json.RawMessa
 	text := strings.TrimSpace(out.FormattedDigest)
 	if text == "" {
 		text = fmt.Sprintf("digest ready=%d in_progress=%d blocked=%d", out.ReadyTasks, out.InProgressTasks, out.BlockedTasks)
+		if out.OpenQuestions > 0 {
+			text += fmt.Sprintf(" open_questions=%d", out.OpenQuestions)
+		}
 	}
 	return ToolResult{
 		Content: []ToolContent{{Type: "text", Text: text}},

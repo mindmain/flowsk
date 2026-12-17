@@ -65,28 +65,39 @@ const (
 // WorkspaceServiceClient is a client for the flowsk.workspace.v1.WorkspaceService service.
 type WorkspaceServiceClient interface {
 	// CreateWorkspace provisions a new isolated workspace tenant.
-	// Returns ALREADY_EXISTS if the requested slug is already taken.
+	// Authorization: public bootstrap endpoint (optional caller identity); rejects host paths in descriptions.
+	// Errors: INVALID_ARGUMENT (invalid slug/name/payload), ALREADY_EXISTS (slug already taken).
 	CreateWorkspace(context.Context, *connect.Request[v1.CreateWorkspaceRequest]) (*connect.Response[v1.CreateWorkspaceResponse], error)
 	// GetWorkspace retrieves a single workspace by its UUID.
-	// Returns NOT_FOUND if the workspace does not exist.
+	// Authorization: verifies caller tenant access when credentials or actor_id are supplied.
+	// Errors: INVALID_ARGUMENT (malformed UUID), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetWorkspace(context.Context, *connect.Request[v1.GetWorkspaceRequest]) (*connect.Response[v1.GetWorkspaceResponse], error)
 	// ListWorkspaces enumerates workspaces available on this Flowsk instance
-	// using cursor-based pagination.
+	// using deterministic cursor-based pagination.
+	// Authorization: scopes results to the authenticated caller workspace when identity is present.
+	// Errors: INVALID_ARGUMENT (invalid page_size or malformed page_token), UNAUTHENTICATED, PERMISSION_DENIED.
 	ListWorkspaces(context.Context, *connect.Request[v1.ListWorkspacesRequest]) (*connect.Response[v1.ListWorkspacesResponse], error)
-	// UpdateWorkspace modifies mutable metadata (name, description) of an existing
-	// workspace after verifying the caller actor belongs to the workspace.
+	// UpdateWorkspace modifies mutable metadata (name, description) of an existing workspace.
+	// Authorization: requires authenticated caller identity matching workspace_id and active actor_id membership.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	UpdateWorkspace(context.Context, *connect.Request[v1.UpdateWorkspaceRequest]) (*connect.Response[v1.UpdateWorkspaceResponse], error)
-	// DeleteWorkspace permanently removes a workspace and its tenant-scoped data
-	// after verifying caller authorization within the workspace.
+	// DeleteWorkspace permanently removes a workspace and its tenant-scoped data.
+	// Authorization: requires authenticated caller identity matching workspace_id and authorized actor_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	DeleteWorkspace(context.Context, *connect.Request[v1.DeleteWorkspaceRequest]) (*connect.Response[v1.DeleteWorkspaceResponse], error)
 	// RegisterActor enrolls a human collaborator or software agent inside a workspace,
-	// or returns/updates the registration if idempotently invoked by handle.
+	// or updates an existing registration when invoked idempotently by handle.
+	// Authorization: verifies workspace_id ownership and active caller actor_id (except initial workspace bootstrap).
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS.
 	RegisterActor(context.Context, *connect.Request[v1.RegisterActorRequest]) (*connect.Response[v1.RegisterActorResponse], error)
 	// GetActor retrieves a single actor profile scoped to the given workspace.
-	// Returns NOT_FOUND if the actor does not exist in the specified workspace.
+	// Authorization: requires workspace_id tenant isolation and caller verification when actor_id is provided.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetActor(context.Context, *connect.Request[v1.GetActorRequest]) (*connect.Response[v1.GetActorResponse], error)
 	// ListActors enumerates actors registered in a workspace with optional filtering
 	// by actor kind and active state.
+	// Authorization: requires workspace_id tenant isolation and caller verification when actor_id is provided.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	ListActors(context.Context, *connect.Request[v1.ListActorsRequest]) (*connect.Response[v1.ListActorsResponse], error)
 }
 
@@ -207,28 +218,39 @@ func (c *workspaceServiceClient) ListActors(ctx context.Context, req *connect.Re
 // WorkspaceServiceHandler is an implementation of the flowsk.workspace.v1.WorkspaceService service.
 type WorkspaceServiceHandler interface {
 	// CreateWorkspace provisions a new isolated workspace tenant.
-	// Returns ALREADY_EXISTS if the requested slug is already taken.
+	// Authorization: public bootstrap endpoint (optional caller identity); rejects host paths in descriptions.
+	// Errors: INVALID_ARGUMENT (invalid slug/name/payload), ALREADY_EXISTS (slug already taken).
 	CreateWorkspace(context.Context, *connect.Request[v1.CreateWorkspaceRequest]) (*connect.Response[v1.CreateWorkspaceResponse], error)
 	// GetWorkspace retrieves a single workspace by its UUID.
-	// Returns NOT_FOUND if the workspace does not exist.
+	// Authorization: verifies caller tenant access when credentials or actor_id are supplied.
+	// Errors: INVALID_ARGUMENT (malformed UUID), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetWorkspace(context.Context, *connect.Request[v1.GetWorkspaceRequest]) (*connect.Response[v1.GetWorkspaceResponse], error)
 	// ListWorkspaces enumerates workspaces available on this Flowsk instance
-	// using cursor-based pagination.
+	// using deterministic cursor-based pagination.
+	// Authorization: scopes results to the authenticated caller workspace when identity is present.
+	// Errors: INVALID_ARGUMENT (invalid page_size or malformed page_token), UNAUTHENTICATED, PERMISSION_DENIED.
 	ListWorkspaces(context.Context, *connect.Request[v1.ListWorkspacesRequest]) (*connect.Response[v1.ListWorkspacesResponse], error)
-	// UpdateWorkspace modifies mutable metadata (name, description) of an existing
-	// workspace after verifying the caller actor belongs to the workspace.
+	// UpdateWorkspace modifies mutable metadata (name, description) of an existing workspace.
+	// Authorization: requires authenticated caller identity matching workspace_id and active actor_id membership.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	UpdateWorkspace(context.Context, *connect.Request[v1.UpdateWorkspaceRequest]) (*connect.Response[v1.UpdateWorkspaceResponse], error)
-	// DeleteWorkspace permanently removes a workspace and its tenant-scoped data
-	// after verifying caller authorization within the workspace.
+	// DeleteWorkspace permanently removes a workspace and its tenant-scoped data.
+	// Authorization: requires authenticated caller identity matching workspace_id and authorized actor_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	DeleteWorkspace(context.Context, *connect.Request[v1.DeleteWorkspaceRequest]) (*connect.Response[v1.DeleteWorkspaceResponse], error)
 	// RegisterActor enrolls a human collaborator or software agent inside a workspace,
-	// or returns/updates the registration if idempotently invoked by handle.
+	// or updates an existing registration when invoked idempotently by handle.
+	// Authorization: verifies workspace_id ownership and active caller actor_id (except initial workspace bootstrap).
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS.
 	RegisterActor(context.Context, *connect.Request[v1.RegisterActorRequest]) (*connect.Response[v1.RegisterActorResponse], error)
 	// GetActor retrieves a single actor profile scoped to the given workspace.
-	// Returns NOT_FOUND if the actor does not exist in the specified workspace.
+	// Authorization: requires workspace_id tenant isolation and caller verification when actor_id is provided.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetActor(context.Context, *connect.Request[v1.GetActorRequest]) (*connect.Response[v1.GetActorResponse], error)
 	// ListActors enumerates actors registered in a workspace with optional filtering
 	// by actor kind and active state.
+	// Authorization: requires workspace_id tenant isolation and caller verification when actor_id is provided.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	ListActors(context.Context, *connect.Request[v1.ListActorsRequest]) (*connect.Response[v1.ListActorsResponse], error)
 }
 

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,12 +22,14 @@ import (
 	"github.com/mindmain/flowsk/internal/adapter/db/postgres"
 	"github.com/mindmain/flowsk/internal/adapter/db/sqlite"
 	"github.com/mindmain/flowsk/internal/adapter/mdstore"
+	"github.com/mindmain/flowsk/internal/adapter/volume"
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
@@ -42,12 +45,14 @@ type localEngine struct {
 	projectRepo   project.Repository
 	objectiveRepo objective.Repository
 	taskRepo      task.Repository
+	questionRepo  question.Repository
 	auditRepo     audit.Repository
 
 	workspaceSvc workspace.Service
 	projectSvc   project.Service
 	objectiveSvc objective.Service
 	taskSvc      task.Service
+	questionSvc  question.Service
 	auditSvc     audit.Service
 	codeMode     *codemode.Engine
 	guideProv    language.GuideProvider
@@ -86,9 +91,54 @@ func (b *projectDocBridge) ClearProjectMarkdownFlag(ctx context.Context, scope t
 	return err
 }
 
+type localSnapshotManager struct {
+	vol           *volume.Adapter
+	adapter       db.DatabaseAdapter
+	beforeRestore func() error
+}
+
+func (m *localSnapshotManager) CreateSnapshot(ctx context.Context, label string) (volume.SnapshotMetadata, error) {
+	return m.vol.Snapshots().CreateSnapshot(ctx, label)
+}
+
+func (m *localSnapshotManager) ListSnapshots(ctx context.Context) ([]volume.SnapshotMetadata, error) {
+	return m.vol.Snapshots().ListSnapshots(ctx)
+}
+
+func (m *localSnapshotManager) VerifySnapshot(ctx context.Context, snapshotID string) (volume.SnapshotVerification, error) {
+	return m.vol.Snapshots().VerifySnapshot(ctx, snapshotID)
+}
+
+func (m *localSnapshotManager) RestoreSnapshot(ctx context.Context, snapshotID string) (volume.SnapshotRestoreResult, error) {
+	return m.vol.Snapshots().RestoreSnapshot(ctx, snapshotID)
+}
+
+func (m *localSnapshotManager) PruneSnapshots(ctx context.Context, keepLatest int) (int, error) {
+	return m.vol.Snapshots().PruneSnapshots(ctx, keepLatest)
+}
+
+func (m *localSnapshotManager) BeforeRestore(_ context.Context) error {
+	var errsOut []error
+	if m.beforeRestore != nil {
+		if err := m.beforeRestore(); err != nil {
+			errsOut = append(errsOut, err)
+		}
+	}
+	if m.adapter != nil {
+		if err := m.adapter.Close(); err != nil {
+			errsOut = append(errsOut, err)
+		}
+	}
+	return errors.Join(errsOut...)
+}
+
 func newSQLiteEngine(ctx context.Context, filePath string, autoMigrate bool) (*localEngine, error) {
+	return newSQLiteEngineWithEvict(ctx, filePath, autoMigrate, nil)
+}
+
+func newSQLiteEngineWithEvict(ctx context.Context, filePath string, autoMigrate bool, onBeforeRestore func() error) (*localEngine, error) {
 	mdRoot := ""
-	if filePath != ":memory:" && !strings.HasPrefix(filePath, "file::memory:") {
+	if filePath != ":memory:" && !strings.HasPrefix(filePath, "file::memory:") && !strings.Contains(filePath, "mode=memory") {
 		mdRoot = filepath.Dir(filePath)
 		if err := os.MkdirAll(mdRoot, 0o750); err != nil {
 			return nil, fmt.Errorf("create flowsk data directory: %w", err)
@@ -105,7 +155,18 @@ func newSQLiteEngine(ctx context.Context, filePath string, autoMigrate bool) (*l
 	if err != nil {
 		return nil, err
 	}
-	return buildEngineFromAdapter(ctx, adapter, autoMigrate, mdRoot)
+	var snapMgr codemode.SnapshotManager
+	if mdRoot != "" {
+		if vol, volErr := volume.NewSharedVolumeAdapterWithDB(mdRoot, filePath); volErr == nil {
+			_, _ = vol.EnsureLayout(ctx)
+			snapMgr = &localSnapshotManager{
+				vol:           vol,
+				adapter:       adapter,
+				beforeRestore: onBeforeRestore,
+			}
+		}
+	}
+	return buildEngineFromAdapter(ctx, adapter, autoMigrate, mdRoot, snapMgr)
 }
 
 func newPostgresEngine(ctx context.Context, dsn string, autoMigrate bool) (*localEngine, error) {
@@ -119,10 +180,10 @@ func newPostgresEngine(ctx context.Context, dsn string, autoMigrate bool) (*loca
 	if mdRoot == "" {
 		mdRoot, _ = cli.DefaultDataDir()
 	}
-	return buildEngineFromAdapter(ctx, adapter, autoMigrate, mdRoot)
+	return buildEngineFromAdapter(ctx, adapter, autoMigrate, mdRoot, nil)
 }
 
-func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, autoMigrate bool, mdRoot string) (*localEngine, error) {
+func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, autoMigrate bool, mdRoot string, snapMgr codemode.SnapshotManager) (*localEngine, error) {
 	if autoMigrate {
 		if _, err := adapter.Migrations().Up(ctx); err != nil {
 			_ = adapter.Close()
@@ -135,6 +196,7 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 	projRepo := adapter.ProjectRepository()
 	objRepo := adapter.ObjectiveRepository()
 	taskRepo := adapter.TaskRepository()
+	qRepo := adapter.QuestionRepository()
 	auditRepo := adapter.AuditRepository()
 
 	keyAlloc := task.KeyAllocatorFunc(func(allocCtx context.Context, scope tx.Scope, wsID, projID uuid.UUID) (string, error) {
@@ -165,19 +227,23 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 		projectRepo:   projRepo,
 		objectiveRepo: objRepo,
 		taskRepo:      taskRepo,
+		questionRepo:  qRepo,
 		auditRepo:     auditRepo,
 		workspaceSvc:  workspace.NewService(wsRepo, txMgr),
 		projectSvc:    projSvc,
 		objectiveSvc:  objective.NewService(objRepo, txMgr),
 		taskSvc:       taskSvc,
+		questionSvc:   question.NewService(qRepo, txMgr),
 		auditSvc:      audit.NewService(auditRepo, txMgr),
 		codeMode: codemode.NewEngine(codemode.Dependencies{
-			TxManager:     txMgr,
-			ProjectRepo:   projRepo,
-			ObjectiveRepo: objRepo,
-			TaskRepo:      taskRepo,
-			KeyAllocator:  keyAlloc,
-			MarkdownStore: mdFileStore,
+			TxManager:       txMgr,
+			ProjectRepo:     projRepo,
+			ObjectiveRepo:   objRepo,
+			TaskRepo:        taskRepo,
+			QuestionRepo:    qRepo,
+			KeyAllocator:    keyAlloc,
+			MarkdownStore:   mdFileStore,
+			SnapshotManager: snapMgr,
 		}),
 		guideProv:    language.NewGuideProvider(),
 		mdStore:      mdFileStore,
@@ -205,6 +271,9 @@ func (e *localEngine) ObjectiveService() objective.Service { return e.objectiveS
 
 // TaskService satisfies connectrpc handler ServicesDependencies.
 func (e *localEngine) TaskService() task.Service { return e.taskSvc }
+
+// QuestionService satisfies connectrpc handler ServicesDependencies.
+func (e *localEngine) QuestionService() question.Service { return e.questionSvc }
 
 // AuditService satisfies connectrpc handler ServicesDependencies.
 func (e *localEngine) AuditService() audit.Service { return e.auditSvc }
@@ -1606,6 +1675,9 @@ func (c *dualModeClient) ListTasks(ctx context.Context, in cli.ListTasksInput) (
 	extFilter := firstNonEmpty(in.ExternalID, parsedQ.ExternalID)
 
 	pollLimit := int32(max(100, min(max(1, in.Limit)*5, 1000)))
+	if len(parsedQ.Terms) > 0 {
+		pollLimit = 1000
+	}
 	rows, err := eng.taskSvc.PollWorkQueue(authCtx, task.AgentWorkQueueFilter{
 		WorkspaceID:   ws.ID,
 		ProjectID:     projID,
@@ -1637,6 +1709,29 @@ func (c *dualModeClient) ListTasks(ctx context.Context, in cli.ListTasksInput) (
 			}
 			if effActorID == uuid.Nil {
 				effActorID = deterministicUUID("actor", ws.ID.String(), effActorNorm)
+			}
+		}
+	}
+
+	var (
+		ftsRank   map[uuid.UUID]int
+		useFTSHit bool
+	)
+	if len(parsedQ.Terms) > 0 {
+		if ftsSearcher, ok := eng.taskRepo.(db.TaskFullTextSearcher); ok {
+			var ftsProjID *uuid.UUID
+			if projID != uuid.Nil {
+				pid := projID
+				ftsProjID = &pid
+			}
+			if matches, ftsErr := ftsSearcher.SearchTasksFullText(authCtx, ws.ID, ftsProjID, parsedQ.Terms, int(pollLimit)); ftsErr == nil && len(matches) > 0 {
+				ftsRank = make(map[uuid.UUID]int, len(matches))
+				for idx, m := range matches {
+					if _, exists := ftsRank[m.TaskID]; !exists {
+						ftsRank[m.TaskID] = idx
+					}
+				}
+				useFTSHit = true
 			}
 		}
 	}
@@ -1692,28 +1787,47 @@ func (c *dualModeClient) ListTasks(ctx context.Context, in cli.ListTasksInput) (
 			continue
 		}
 		if len(parsedQ.Terms) > 0 {
-			full, gErr := loadFull()
-			var commentText string
-			if cms, cErr := eng.taskSvc.ListComments(authCtx, ws.ID, r.ID, 20); cErr == nil {
-				var cb strings.Builder
-				for _, cm := range cms {
-					cb.WriteString(cm.Body)
-					cb.WriteByte('\n')
-				}
-				commentText = cb.String()
-			}
-			if gErr == nil {
-				if !parsedQ.MatchesText(r.Key, r.ExternalID, r.Title, full.Description, strings.Join(full.AcceptanceCriteriaCopy(), " "), strings.Join(r.Tags, " "), commentText) {
+			if useFTSHit {
+				if _, matched := ftsRank[r.ID]; !matched {
 					continue
 				}
-			} else if !parsedQ.MatchesText(r.Key, r.ExternalID, r.Title, strings.Join(r.Tags, " ")) {
-				continue
+			} else {
+				full, gErr := loadFull()
+				var commentText string
+				if cms, cErr := eng.taskSvc.ListComments(authCtx, ws.ID, r.ID, 20); cErr == nil {
+					var cb strings.Builder
+					for _, cm := range cms {
+						cb.WriteString(cm.Body)
+						cb.WriteByte('\n')
+					}
+					commentText = cb.String()
+				}
+				if gErr == nil {
+					if !parsedQ.MatchesText(r.Key, r.ExternalID, r.Title, full.Description, strings.Join(full.AcceptanceCriteriaCopy(), " "), strings.Join(r.Tags, " "), commentText) {
+						continue
+					}
+				} else if !parsedQ.MatchesText(r.Key, r.ExternalID, r.Title, strings.Join(r.Tags, " ")) {
+					continue
+				}
 			}
 		}
 		out = append(out, toTaskSummaryView(r))
-		if in.Limit > 0 && len(out) >= in.Limit {
+		if !useFTSHit && in.Limit > 0 && len(out) >= in.Limit {
 			break
 		}
+	}
+	if useFTSHit && len(out) > 1 {
+		sort.SliceStable(out, func(i, j int) bool {
+			idI, errI := uuid.Parse(out[i].ID)
+			idJ, errJ := uuid.Parse(out[j].ID)
+			if errI != nil || errJ != nil {
+				return false
+			}
+			return ftsRank[idI] < ftsRank[idJ]
+		})
+	}
+	if useFTSHit && in.Limit > 0 && len(out) > in.Limit {
+		out = out[:in.Limit]
 	}
 	return cli.TaskListResult{Items: out}, nil
 }
@@ -2263,17 +2377,55 @@ func (c *dualModeClient) Digest(ctx context.Context, in cli.TaskDigestInput) (cl
 			blocked = append(blocked, toTaskSummaryView(it))
 		}
 	}
+	openStatus := question.StatusOpen
+	var objFilterID *uuid.UUID
+	if strings.TrimSpace(in.Objective) != "" {
+		if obj, objErr := eng.resolveObjective(authCtx, ws.ID, proj.ID, in.Objective); objErr == nil {
+			objFilterID = &obj.ID
+		}
+	}
+	qLimit := int32(min(max(5, int(lim)), 200))
+	openQs, qErr := eng.questionSvc.ListQuestions(authCtx, question.ListQuestionsFilter{
+		WorkspaceID: ws.ID,
+		ProjectID:   proj.ID,
+		ObjectiveID: objFilterID,
+		Status:      &openStatus,
+		Limit:       qLimit,
+	})
+	var openQCount int
+	var openQViews []cli.QuestionView
+	if qErr == nil {
+		openQViews = eng.buildQuestionViews(authCtx, ws.ID, openQs)
+		openQCount = len(openQViews)
+		if objFilterID == nil {
+			if cnt, cntErr := eng.questionSvc.CountOpenByProject(authCtx, ws.ID, proj.ID); cntErr == nil && int(cnt) > openQCount {
+				openQCount = int(cnt)
+			}
+		} else if int32(len(openQViews)) == qLimit && qLimit < 200 {
+			if allOpen, aErr := eng.questionSvc.ListQuestions(authCtx, question.ListQuestionsFilter{
+				WorkspaceID: ws.ID,
+				ProjectID:   proj.ID,
+				ObjectiveID: objFilterID,
+				Status:      &openStatus,
+				Limit:       200,
+			}); aErr == nil && len(allOpen) > openQCount {
+				openQCount = len(allOpen)
+			}
+		}
+	}
 	return cli.ProjectDigestView{
-		WorkspaceID:  ws.ID.String(),
-		ProjectID:    proj.ID.String(),
-		ProjectKey:   proj.KeyPrefix,
-		ProjectName:  proj.Name,
-		GeneratedAt:  dig.GeneratedAt,
-		CountsByState: counts,
-		Objectives:   objViews,
-		ActiveLeases: leases,
-		ReadyQueue:   ready,
-		BlockedTasks: blocked,
+		WorkspaceID:        ws.ID.String(),
+		ProjectID:          proj.ID.String(),
+		ProjectKey:         proj.KeyPrefix,
+		ProjectName:        proj.Name,
+		GeneratedAt:        dig.GeneratedAt,
+		CountsByState:      counts,
+		Objectives:         objViews,
+		ActiveLeases:       leases,
+		ReadyQueue:         ready,
+		BlockedTasks:       blocked,
+		OpenQuestionsCount: openQCount,
+		OpenQuestions:      openQViews,
 	}, nil
 }
 
@@ -2623,6 +2775,480 @@ func (c *dualModeClient) PruneOrphans(ctx context.Context, workspaceRef, actor s
 }
 
 // =============================================================================
+// QuestionClient Implementation (Local Mode)
+// =============================================================================
+
+func (e *localEngine) resolveQuestionInProjectRef(
+	ctx context.Context,
+	workspaceID uuid.UUID,
+	projectRef, questionRef string,
+) (question.Question, error) {
+	var scopeProjID uuid.UUID
+	if strings.TrimSpace(projectRef) != "" {
+		proj, err := e.resolveProject(ctx, workspaceID, projectRef)
+		if err != nil {
+			return question.Question{}, err
+		}
+		scopeProjID = proj.ID
+	}
+	return e.resolveQuestionInProject(ctx, workspaceID, scopeProjID, questionRef)
+}
+
+func (e *localEngine) resolveQuestionInProject(
+	ctx context.Context,
+	workspaceID, projectID uuid.UUID,
+	questionRef string,
+) (question.Question, error) {
+	ref := strings.TrimSpace(questionRef)
+	if ref == "" {
+		return question.Question{}, errs.Validation("app.resolveQuestion", "question identifier is required")
+	}
+	var (
+		q   question.Question
+		err error
+	)
+	if id, parseErr := uuid.Parse(ref); parseErr == nil && id != uuid.Nil {
+		q, err = e.questionSvc.GetQuestion(ctx, workspaceID, id)
+	} else {
+		q, err = e.questionSvc.GetQuestionByIdentifier(ctx, workspaceID, strings.ToUpper(ref))
+	}
+	if err != nil {
+		return question.Question{}, err
+	}
+	if projectID != uuid.Nil && q.ProjectID != projectID {
+		return question.Question{}, errs.New(errs.ErrNotFound, "app.resolveQuestion", fmt.Sprintf("question %q not found in project", ref))
+	}
+	return q, nil
+}
+
+func parseCLIQuestionStatus(raw string) (*question.Status, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return nil, nil
+	}
+	switch question.Status(trimmed) {
+	case question.StatusOpen:
+		st := question.StatusOpen
+		return &st, nil
+	case question.StatusAnswered:
+		st := question.StatusAnswered
+		return &st, nil
+	case question.StatusDismissed:
+		st := question.StatusDismissed
+		return &st, nil
+	default:
+		return nil, errs.Validation("app.ListQuestions", fmt.Sprintf("invalid question status %q: expected open, answered, or dismissed", raw))
+	}
+}
+
+func decodeQuestionOffsetCursor(raw string) (int32, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 0 {
+		return 0, errs.Validation("app.ListQuestions", fmt.Sprintf("invalid pagination cursor %q", raw))
+	}
+	return int32(n), nil
+}
+
+// CreateQuestion mints a sequential question key and opens a new Question.
+func (c *dualModeClient) CreateQuestion(ctx context.Context, in cli.CreateQuestionInput) (cli.QuestionView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteCreateQuestion(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	proj, err := eng.resolveProject(authCtx, ws.ID, firstNonEmpty(in.Project, opts.Project))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	var objID *uuid.UUID
+	if strings.TrimSpace(in.Objective) != "" {
+		obj, oErr := eng.resolveObjective(authCtx, ws.ID, proj.ID, in.Objective)
+		if oErr != nil {
+			return cli.QuestionView{}, oErr
+		}
+		objID = &obj.ID
+	}
+	var taskID *uuid.UUID
+	if strings.TrimSpace(in.Task) != "" {
+		t, tErr := eng.resolveTaskInProject(authctx.WithSuppressTaskSignal(authCtx), ws.ID, proj.ID, in.Task)
+		if tErr != nil {
+			return cli.QuestionView{}, tErr
+		}
+		taskID = &t.ID
+	}
+	prio := int32(in.Priority)
+	created, err := eng.questionSvc.CreateQuestion(authCtx, question.CreateQuestionInput{
+		WorkspaceID:  ws.ID,
+		ProjectID:    proj.ID,
+		ObjectiveID:  objID,
+		TaskID:       taskID,
+		Title:        in.Title,
+		Context:      in.Context,
+		PriorityRank: &prio,
+	})
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return eng.buildQuestionView(authCtx, ws.ID, created), nil
+}
+
+// ListQuestions queries questions matching filters across a workspace or project.
+func (c *dualModeClient) ListQuestions(ctx context.Context, in cli.ListQuestionsInput) (cli.QuestionListResult, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteListQuestions(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.QuestionListResult{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), opts.Actor, "")
+	var projID uuid.UUID
+	if strings.TrimSpace(in.Project) != "" {
+		proj, pErr := eng.resolveProject(authCtx, ws.ID, in.Project)
+		if pErr != nil {
+			return cli.QuestionListResult{}, pErr
+		}
+		projID = proj.ID
+	}
+	var objID *uuid.UUID
+	if strings.TrimSpace(in.Objective) != "" {
+		obj, oErr := eng.resolveObjective(authCtx, ws.ID, projID, in.Objective)
+		if oErr != nil {
+			return cli.QuestionListResult{}, oErr
+		}
+		objID = &obj.ID
+	}
+	var taskID *uuid.UUID
+	if strings.TrimSpace(in.Task) != "" {
+		t, tErr := eng.resolveTaskInProject(authctx.WithSuppressTaskSignal(authCtx), ws.ID, projID, in.Task)
+		if tErr != nil {
+			return cli.QuestionListResult{}, tErr
+		}
+		taskID = &t.ID
+	}
+	statusPtr, err := parseCLIQuestionStatus(in.Status)
+	if err != nil {
+		return cli.QuestionListResult{}, err
+	}
+	offset, err := decodeQuestionOffsetCursor(in.Cursor)
+	if err != nil {
+		return cli.QuestionListResult{}, err
+	}
+	effectiveLimit := int32(in.Limit)
+	if effectiveLimit <= 0 {
+		effectiveLimit = 50
+	} else if effectiveLimit > 200 {
+		effectiveLimit = 200
+	}
+	fetchLimit := effectiveLimit + 1
+	if fetchLimit > 200 {
+		fetchLimit = 200
+	}
+	filter := question.ListQuestionsFilter{
+		WorkspaceID: ws.ID,
+		ProjectID:   projID,
+		ObjectiveID: objID,
+		TaskID:      taskID,
+		Status:      statusPtr,
+		SearchQuery: strings.TrimSpace(in.Query),
+		Limit:       fetchLimit,
+		Offset:      offset,
+	}
+	items, err := eng.questionSvc.ListQuestions(authCtx, filter)
+	if err != nil {
+		return cli.QuestionListResult{}, err
+	}
+	var nextCursor string
+	if len(items) > int(effectiveLimit) {
+		items = items[:effectiveLimit]
+		nextCursor = strconv.Itoa(int(offset + effectiveLimit))
+	} else if effectiveLimit == 200 && len(items) == int(effectiveLimit) {
+		probeFilter := filter
+		probeFilter.Limit = 1
+		probeFilter.Offset = offset + effectiveLimit
+		if more, probeErr := eng.questionSvc.ListQuestions(authCtx, probeFilter); probeErr == nil && len(more) > 0 {
+			nextCursor = strconv.Itoa(int(offset + effectiveLimit))
+		}
+	}
+	return cli.QuestionListResult{
+		Items:      eng.buildQuestionViews(authCtx, ws.ID, items),
+		NextCursor: nextCursor,
+	}, nil
+}
+
+// GetQuestion retrieves a single question by UUID or compact key.
+func (c *dualModeClient) GetQuestion(ctx context.Context, workspaceRef, questionRef string) (cli.QuestionView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteGetQuestion(ctx, opts, workspaceRef, questionRef)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), opts.Actor, "")
+	q, err := eng.resolveQuestionInProject(authCtx, ws.ID, uuid.Nil, questionRef)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return eng.buildQuestionView(authCtx, ws.ID, q), nil
+}
+
+// UpdateQuestion updates mutable question metadata and optional objective/task links.
+func (c *dualModeClient) UpdateQuestion(ctx context.Context, in cli.UpdateQuestionInput) (cli.QuestionView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteUpdateQuestion(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	target, err := eng.resolveQuestionInProjectRef(authCtx, ws.ID, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	upd := question.UpdateQuestionInput{
+		WorkspaceID: ws.ID,
+		QuestionID:  target.ID,
+		Title:       in.Title,
+		Context:     in.Context,
+	}
+	if in.Priority != nil {
+		pr := int32(*in.Priority)
+		upd.PriorityRank = &pr
+	}
+	if in.Objective != nil {
+		if strings.TrimSpace(*in.Objective) == "" {
+			upd.ClearObjective = true
+		} else {
+			obj, oErr := eng.resolveObjective(authCtx, ws.ID, target.ProjectID, *in.Objective)
+			if oErr != nil {
+				return cli.QuestionView{}, oErr
+			}
+			upd.ObjectiveID = &obj.ID
+		}
+	}
+	if in.Task != nil {
+		if strings.TrimSpace(*in.Task) == "" {
+			upd.ClearTask = true
+		} else {
+			t, tErr := eng.resolveTaskInProject(authctx.WithSuppressTaskSignal(authCtx), ws.ID, target.ProjectID, *in.Task)
+			if tErr != nil {
+				return cli.QuestionView{}, tErr
+			}
+			upd.TaskID = &t.ID
+		}
+	}
+	updated, err := eng.questionSvc.UpdateQuestion(authCtx, upd)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return eng.buildQuestionView(authCtx, ws.ID, updated), nil
+}
+
+// AnswerQuestion records an authoritative answer and marks the question answered.
+func (c *dualModeClient) AnswerQuestion(ctx context.Context, in cli.AnswerQuestionInput) (cli.QuestionView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteAnswerQuestion(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	target, err := eng.resolveQuestionInProjectRef(authCtx, ws.ID, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	answered, err := eng.questionSvc.AnswerQuestion(authCtx, question.AnswerQuestionInput{
+		WorkspaceID: ws.ID,
+		QuestionID:  target.ID,
+		Answer:      in.Answer,
+	})
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return eng.buildQuestionView(authCtx, ws.ID, answered), nil
+}
+
+// ReopenQuestion transitions a resolved or dismissed question back to open status.
+func (c *dualModeClient) ReopenQuestion(ctx context.Context, in cli.ReopenQuestionInput) (cli.QuestionView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteReopenQuestion(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	target, err := eng.resolveQuestionInProjectRef(authCtx, ws.ID, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	reopened, err := eng.questionSvc.ReopenQuestion(authCtx, question.ReopenQuestionInput{
+		WorkspaceID: ws.ID,
+		QuestionID:  target.ID,
+		Note:        in.Note,
+	})
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return eng.buildQuestionView(authCtx, ws.ID, reopened), nil
+}
+
+// DismissQuestion closes a question as dismissed with an optional rationale.
+func (c *dualModeClient) DismissQuestion(ctx context.Context, in cli.DismissQuestionInput) (cli.QuestionView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteDismissQuestion(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	target, err := eng.resolveQuestionInProjectRef(authCtx, ws.ID, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	dismissed, err := eng.questionSvc.DismissQuestion(authCtx, question.DismissQuestionInput{
+		WorkspaceID: ws.ID,
+		QuestionID:  target.ID,
+		Reason:      in.Reason,
+	})
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return eng.buildQuestionView(authCtx, ws.ID, dismissed), nil
+}
+
+// DeleteQuestion soft-deletes a question within a workspace.
+func (c *dualModeClient) DeleteQuestion(ctx context.Context, in cli.DeleteQuestionInput) (cli.DeleteQuestionResultView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteDeleteQuestion(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.DeleteQuestionResultView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	target, err := eng.resolveQuestionInProjectRef(authCtx, ws.ID, in.Project, in.Question)
+	if err != nil {
+		return cli.DeleteQuestionResultView{}, err
+	}
+	if err := eng.questionSvc.DeleteQuestion(authCtx, ws.ID, target.ID); err != nil {
+		return cli.DeleteQuestionResultView{}, err
+	}
+	return cli.DeleteQuestionResultView{
+		WorkspaceID:       ws.ID.String(),
+		DeletedQuestionID: target.ID.String(),
+		DeletedKey:        target.Identifier,
+	}, nil
+}
+
+func (e *localEngine) buildQuestionView(ctx context.Context, wsID uuid.UUID, q question.Question) cli.QuestionView {
+	views := e.buildQuestionViews(ctx, wsID, []question.Question{q})
+	if len(views) == 0 {
+		return cli.QuestionView{}
+	}
+	return views[0]
+}
+
+func (e *localEngine) buildQuestionViews(ctx context.Context, wsID uuid.UUID, items []question.Question) []cli.QuestionView {
+	if len(items) == 0 {
+		return nil
+	}
+	suppressCtx := authctx.WithSuppressTaskSignal(ctx)
+	actorHandles := make(map[uuid.UUID]string)
+	if members, err := e.workspaceRepo.ListMembers(suppressCtx, wsID); err == nil {
+		for _, m := range members {
+			actorHandles[m.ActorID] = firstNonEmpty(m.Handle, m.ActorID.String())
+		}
+	}
+	objSlugs := make(map[uuid.UUID]string)
+	taskKeys := make(map[uuid.UUID]string)
+
+	out := make([]cli.QuestionView, 0, len(items))
+	for _, q := range items {
+		askedBy := q.AskedByActorID.String()
+		if h, ok := actorHandles[q.AskedByActorID]; ok && h != "" {
+			askedBy = h
+		}
+		var answeredBy string
+		if q.AnsweredByActorID != nil && *q.AnsweredByActorID != uuid.Nil {
+			answeredBy = q.AnsweredByActorID.String()
+			if h, ok := actorHandles[*q.AnsweredByActorID]; ok && h != "" {
+				answeredBy = h
+			}
+		}
+		var objKey string
+		if q.ObjectiveID != nil && *q.ObjectiveID != uuid.Nil {
+			oid := *q.ObjectiveID
+			if cached, ok := objSlugs[oid]; ok {
+				objKey = cached
+			} else if obj, err := e.objectiveSvc.GetObjective(suppressCtx, wsID, oid); err == nil {
+				objKey = firstNonEmpty(obj.Slug, oid.String())
+				objSlugs[oid] = objKey
+			} else {
+				objKey = oid.String()
+				objSlugs[oid] = objKey
+			}
+		}
+		var taskKey string
+		if q.TaskID != nil && *q.TaskID != uuid.Nil {
+			tid := *q.TaskID
+			if cached, ok := taskKeys[tid]; ok {
+				taskKey = cached
+			} else if t, err := e.taskSvc.GetTask(suppressCtx, wsID, tid); err == nil {
+				taskKey = firstNonEmpty(t.Key, tid.String())
+				taskKeys[tid] = taskKey
+			} else {
+				taskKey = tid.String()
+				taskKeys[tid] = taskKey
+			}
+		}
+		var answeredAtCopy *time.Time
+		if q.AnsweredAt != nil && !q.AnsweredAt.IsZero() {
+			ts := q.AnsweredAt.UTC()
+			answeredAtCopy = &ts
+		}
+		out = append(out, cli.QuestionView{
+			ID:           q.ID.String(),
+			WorkspaceID:  q.WorkspaceID.String(),
+			ProjectID:    q.ProjectID.String(),
+			Key:          q.Identifier,
+			ObjectiveKey: objKey,
+			TaskKey:      taskKey,
+			Title:        q.Title,
+			Context:      q.Context,
+			Status:       string(q.Status),
+			Priority:     int(q.PriorityRank),
+			Answer:       q.Answer,
+			AskedBy:      askedBy,
+			AnsweredBy:   answeredBy,
+			AnsweredAt:   answeredAtCopy,
+			CreatedAt:    q.CreatedAt,
+			UpdatedAt:    q.UpdatedAt,
+		})
+	}
+	return out
+}
+
+// =============================================================================
 // Projection & Rollup Helpers
 // =============================================================================
 
@@ -2841,17 +3467,23 @@ func toTaskSummaryView(s task.CompactTaskSummary) cli.TaskSummaryView {
 		sig := s.LastSignalAt.UTC()
 		lastSignalCopy = &sig
 	}
+	var leaseExpCopy *time.Time
+	if s.LeaseExpiresAt != nil && !s.LeaseExpiresAt.IsZero() {
+		exp := s.LeaseExpiresAt.UTC()
+		leaseExpCopy = &exp
+	}
 	return cli.TaskSummaryView{
-		ID:           s.ID.String(),
-		Key:          s.Key,
-		ExternalID:   s.ExternalID,
-		Title:        s.Title,
-		State:        displayWorkflowStateName(s.Status),
-		Category:     canonicalCategoryForStatus(s.Status),
-		Priority:     mapDomainPriorityToCLI(s.Priority),
-		ObjectiveKey: s.ObjectiveSlug,
-		ParentKey:    s.ParentKey,
-		Holder:       s.HolderHandle,
+		ID:             s.ID.String(),
+		Key:            s.Key,
+		ExternalID:     s.ExternalID,
+		Title:          s.Title,
+		State:          displayWorkflowStateName(s.Status),
+		Category:       canonicalCategoryForStatus(s.Status),
+		Priority:       mapDomainPriorityToCLI(s.Priority),
+		ObjectiveKey:   s.ObjectiveSlug,
+		ParentKey:      s.ParentKey,
+		Holder:         s.HolderHandle,
+		LeaseExpiresAt: leaseExpCopy,
 		Labels:         append([]string(nil), s.Tags...),
 		Blocked:        s.UnresolvedBlockerCount > 0 || s.Status == task.StatusBlocked,
 		HasMarkdownDoc: s.HasMarkdownDoc,

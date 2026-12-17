@@ -85,20 +85,17 @@ func (h *mcpHandler) newServeSubcommand(v *viper.Viper) *cobra.Command {
 			if err := cmd.Context().Err(); err != nil {
 				return fmt.Errorf("mcp serve context canceled: %w", err)
 			}
-			rawTransport := strings.TrimSpace(v.GetString("mcp-transport"))
-			if rawTransport == "" {
-				rawTransport = transport
-			}
+			rawTransport := strings.TrimSpace(resolveMCPSetting(cmd, v, "transport", "mcp-transport", "FLOWSK_MCP_TRANSPORT", transport))
 			kind := mcp.TransportKind(strings.ToLower(rawTransport))
 			if !kind.Valid() {
 				return fmt.Errorf("invalid --transport %q: must be stdio or http", rawTransport)
 			}
+			resolvedAddr := strings.TrimSpace(resolveMCPSetting(cmd, v, "http-addr", "mcp-http-addr", "FLOWSK_MCP_HTTP_ADDR", httpAddr))
+			if kind == mcp.TransportHTTP && resolvedAddr == "" {
+				return errors.New("--http-addr must not be empty when --transport=http")
+			}
 			if h.runner == nil {
 				return ErrNotImplemented
-			}
-			resolvedAddr := strings.TrimSpace(v.GetString("mcp-http-addr"))
-			if resolvedAddr == "" {
-				resolvedAddr = httpAddr
 			}
 			mcpCfg := mcp.Config{
 				Transport:          kind,
@@ -124,10 +121,27 @@ func (h *mcpHandler) newServeSubcommand(v *viper.Viper) *cobra.Command {
 	flags := cmd.Flags()
 	flags.StringVar(&transport, "transport", string(mcp.TransportStdio), "MCP wire transport: stdio|http (env FLOWSK_MCP_TRANSPORT)")
 	flags.StringVar(&httpAddr, "http-addr", "127.0.0.1:8081", "Listen address when --transport=http (env FLOWSK_MCP_HTTP_ADDR)")
-	_ = v.BindPFlag("mcp-transport", flags.Lookup("transport"))
-	_ = v.BindPFlag("mcp-http-addr", flags.Lookup("http-addr"))
 
 	return cmd
+}
+
+func resolveMCPSetting(cmd *cobra.Command, v *viper.Viper, flagName, configKey, envVar, flagVal string) string {
+	if cmd != nil && cmd.Flags().Changed(flagName) {
+		return flagVal
+	}
+	if env := strings.TrimSpace(os.Getenv(envVar)); env != "" {
+		return env
+	}
+	if v != nil {
+		under := strings.ReplaceAll(configKey, "-", "_")
+		if v.InConfig(configKey) {
+			return v.GetString(configKey)
+		}
+		if under != configKey && v.InConfig(under) {
+			return v.GetString(under)
+		}
+	}
+	return flagVal
 }
 
 func (h *mcpHandler) newToolsSubcommand() *cobra.Command {

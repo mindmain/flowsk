@@ -21,6 +21,7 @@ import (
 
 	"github.com/mindmain/flowsk/internal/app"
 	"github.com/mindmain/flowsk/internal/cli"
+	"github.com/mindmain/flowsk/internal/transport/mcp"
 )
 
 func runCLI(t *testing.T, rt *app.Runtime, args ...string) string {
@@ -867,4 +868,301 @@ func TestExternalIDUniquenessCodeModeUpsertAndDoctor(t *testing.T) {
 	if !strings.Contains(docOut, "FLOWSK DOCTOR") || !strings.Contains(docOut, "up-to-date") {
 		t.Fatalf("unexpected flowsk doctor output:\n%s", docOut)
 	}
+}
+
+// TestMCPQuestionsDigestAndCodeModeExecute verifies end-to-end MCP tool
+// invocations (`flowsk_execute` with `flowsk.questions.*` and `flowsk_digest`)
+// surface active open questions cleanly within the digest token budget.
+func TestMCPQuestionsDigestAndCodeModeExecute(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("FLOWSK_HOME", tmpHome)
+
+	rt := app.NewRuntime()
+	t.Cleanup(func() { _ = rt.Close() })
+
+	_ = runCLI(t, rt, "project", "create", "MCPQ", "--name", "MCP Question Project")
+	_ = runCLI(t, rt, "--project", "MCPQ", "goal", "create", "Question Spec", "--kind", "goal", "--slug", "q-spec")
+	_ = runCLI(t, rt, "--project", "MCPQ", "task", "create", "Wire storage backend", "--objective", "q-spec", "--priority", "1")
+
+	script := `
+		const q1 = flowsk.questions.ask({
+			project: "MCPQ",
+			objective: "q-spec",
+			task: "MCPQ-1",
+			title: "Choose primary queue storage",
+			context: "SQLite WAL vs Postgres LISTEN",
+			priority: 1
+		});
+		const q2 = flowsk.questions.create({
+			project: "MCPQ",
+			title: "Confirm telemetry retention days",
+			priority: 3
+		});
+		const q3 = flowsk.questions.create({
+			project: "MCPQ",
+			title: "Legacy flag cleanup?",
+			priority: 4
+		});
+		flowsk.questions.answer(q2.key, "Retain 30 days by default.");
+		flowsk.questions.dismiss(q3.key, "No longer needed.");
+		const openOnly = flowsk.questions.list({ project: "MCPQ", status: "open" });
+		return { created: [q1.key, q2.key, q3.key], openCount: openOnly.length, openKey: openOnly[0].key };
+	`
+
+	execArgs, err := json.Marshal(map[string]any{
+		"project_id": "MCPQ",
+		"script":     script,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	requests := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"codex-test","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"flowsk_execute","arguments":` + string(execArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"flowsk_digest","arguments":{"project_id":"MCPQ","max_tokens":400}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"flowsk_digest","arguments":{"project_id":"MCPQ","max_tokens":18}}}`,
+	}
+
+	var stdout, stderr bytes.Buffer
+	mcpSrv := rt.CLIDependencies().MCPRunner().NewMCPServer(mcp.Config{
+		Transport:          mcp.TransportStdio,
+		Stdin:              strings.NewReader(strings.Join(requests, "\n") + "\n"),
+		Stdout:             &stdout,
+		Stderr:             &stderr,
+		DefaultWorkspaceID: "default",
+		DefaultProjectID:   "MCPQ",
+		DefaultActorID:     "agent-codex",
+	})
+	if err := mcpSrv.Serve(context.Background()); err != nil {
+		t.Fatalf("mcp Serve: %v (stderr=%s)", err, stderr.String())
+	}
+
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 JSON-RPC responses, got %d:\n%s", len(lines), stdout.String())
+	}
+
+	decodeToolResult := func(line string) mcp.ToolResult {
+		var env struct {
+			Result mcp.ToolResult `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			t.Fatalf("unmarshal envelope %q: %v", line, err)
+		}
+		return env.Result
+	}
+
+	execRes := decodeToolResult(lines[1])
+	if execRes.IsError || !strings.Contains(execRes.Content[0].Text, "MCPQ-Q1") || !strings.Contains(execRes.Content[0].Text, `"openCount":1`) {
+		t.Fatalf("unexpected flowsk_execute result with flowsk.questions.*: %+v", execRes)
+	}
+
+	digestRes := decodeToolResult(lines[2])
+	digestText := digestRes.Content[0].Text
+	if digestRes.IsError ||
+		!strings.Contains(digestText, "open_questions=1") ||
+		!strings.Contains(digestText, "QUESTION MCPQ-Q1 [P1|open] Choose primary queue storage") ||
+		strings.Contains(digestText, "MCPQ-Q2") ||
+		strings.Contains(digestText, "MCPQ-Q3") {
+		t.Fatalf("unexpected project flowsk_digest output:\n%s", digestText)
+	}
+
+	tightDigestRes := decodeToolResult(lines[3])
+	if tightDigestRes.IsError || !strings.Contains(tightDigestRes.Content[0].Text, "--max-tokens=18") {
+		t.Fatalf("expected truncated tight max_tokens digest, got: %+v", tightDigestRes)
+	}
+
+	// Verify workspace-wide MCP digest across multiple projects (`DefaultProjectID` empty).
+	_ = runCLI(t, rt, "project", "create", "OPSQ", "--name", "Ops Questions")
+	_, err = rt.CLIDependencies().QuestionClient().CreateQuestion(
+		cli.WithGlobalOptions(context.Background(), cli.GlobalOptions{
+			DBPath:    filepath.Join(tmpHome, "flowsk.db"),
+			Workspace: "default",
+		}),
+		cli.CreateQuestionInput{
+			Workspace: "default",
+			Project:   "OPSQ",
+			Title:     "Configure alert threshold",
+			Priority:  2,
+			Actor:     "agent-ops",
+		},
+	)
+	if err != nil {
+		t.Fatalf("CreateQuestion OPSQ: %v", err)
+	}
+
+	wsRequests := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"codex-test","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"flowsk_digest","arguments":{"max_tokens":500}}}`,
+	}
+	var wsStdout bytes.Buffer
+	wsMCPSrv := rt.CLIDependencies().MCPRunner().NewMCPServer(mcp.Config{
+		Transport:          mcp.TransportStdio,
+		Stdin:              strings.NewReader(strings.Join(wsRequests, "\n") + "\n"),
+		Stdout:             &wsStdout,
+		Stderr:             &bytes.Buffer{},
+		DefaultWorkspaceID: "default",
+		DefaultActorID:     "agent-codex",
+	})
+	if err := wsMCPSrv.Serve(context.Background()); err != nil {
+		t.Fatalf("workspace mcp Serve: %v", err)
+	}
+	wsLines := strings.Split(strings.TrimSpace(wsStdout.String()), "\n")
+	if len(wsLines) != 2 {
+		t.Fatalf("expected 2 JSON-RPC responses for workspace digest, got %d:\n%s", len(wsLines), wsStdout.String())
+	}
+	wsDigestRes := decodeToolResult(wsLines[1])
+	wsDigestText := wsDigestRes.Content[0].Text
+	if wsDigestRes.IsError ||
+		!strings.Contains(wsDigestText, "open_questions=2") ||
+		!strings.Contains(wsDigestText, "QUESTION MCPQ-Q1 [P1|open] Choose primary queue storage") ||
+		!strings.Contains(wsDigestText, "QUESTION OPSQ-Q1 [P2|open] Configure alert threshold") {
+		t.Fatalf("unexpected workspace-wide flowsk_digest output:\n%s", wsDigestText)
+	}
+}
+
+// TestCLIDBSnapshotLifecycleAndCodeModeRestoreIntegration verifies end-to-end
+// SQLite WAL snapshot creation, listing, SHA-256 + integrity verification,
+// atomic restore with Runtime engine eviction and pre-restore backup, retention
+// pruning via both `flowsk db snapshot ...` CLI and `flowsk code` (`flowsk.snapshots.*`),
+// and strict zero-host-path output in Code Mode.
+func TestCLIDBSnapshotLifecycleAndCodeModeRestoreIntegration(t *testing.T) {
+	flowskHome := filepath.Join(t.TempDir(), ".flowsk")
+	t.Setenv("FLOWSK_HOME", flowskHome)
+	t.Setenv("FLOWSK_VOLUME_DIR", "")
+	t.Setenv("FLOWSK_DB_DRIVER", "")
+	t.Setenv("FLOWSK_DB_DSN", "")
+
+	rt := app.NewRuntime()
+	t.Cleanup(func() { _ = rt.Close() })
+
+	// 1. Create project SNAP and task SNAP-1 (Row A).
+	_ = runCLI(t, rt, "--actor", "operator", "project", "create", "SNAP", "--name", "Snapshot Integration")
+	_ = runCLI(t, rt, "--project", "SNAP", "--actor", "operator", "task", "create", "Row A before snapshot", "--priority", "1")
+
+	// 2. CLI `flowsk db snapshot create --label checkpoint-a`.
+	createOut := runCLI(t, rt, "--format", "json", "db", "snapshot", "create", "--label", "checkpoint-a")
+	var snapA cli.SnapshotView
+	if err := json.Unmarshal([]byte(createOut), &snapA); err != nil {
+		t.Fatalf("unmarshal db snapshot create: %v\nraw: %s", err, createOut)
+	}
+	if snapA.ID == "" || !strings.Contains(snapA.ID, "checkpoint-a") || snapA.SizeBytes <= 0 || snapA.ChecksumSHA256 == "" {
+		t.Fatalf("unexpected SnapshotView: %+v", snapA)
+	}
+
+	// 3. Mutate live WAL database after snapshot: create task SNAP-2 (Row B).
+	_ = runCLI(t, rt, "--project", "SNAP", "--actor", "operator", "task", "create", "Row B after snapshot", "--priority", "2")
+	tasksBeforeRestore := runCLI(t, rt, "--project", "SNAP", "--format", "compact", "task", "list")
+	if !strings.Contains(tasksBeforeRestore, "SNAP-1") || !strings.Contains(tasksBeforeRestore, "SNAP-2") {
+		t.Fatalf("expected both SNAP-1 and SNAP-2 before restore, got:\n%s", tasksBeforeRestore)
+	}
+
+	// 4. List & Verify snapshot via CLI.
+	listOut := runCLI(t, rt, "--format", "json", "db", "snapshot", "list")
+	var listRes cli.SnapshotListResult
+	if err := json.Unmarshal([]byte(listOut), &listRes); err != nil {
+		t.Fatalf("unmarshal db snapshot list: %v", err)
+	}
+	if len(listRes.Items) != 1 || listRes.Items[0].ID != snapA.ID {
+		t.Fatalf("expected 1 snapshot %q in list, got: %+v", snapA.ID, listRes.Items)
+	}
+
+	verifyOut := runCLI(t, rt, "--format", "json", "db", "snapshot", "verify", snapA.ID)
+	var verifyRes cli.SnapshotVerifyView
+	if err := json.Unmarshal([]byte(verifyOut), &verifyRes); err != nil {
+		t.Fatalf("unmarshal db snapshot verify: %v", err)
+	}
+	if !verifyRes.Valid || !verifyRes.ChecksumMatch || !verifyRes.IntegrityOK {
+		t.Fatalf("expected valid snapshot verification, got: %+v", verifyRes)
+	}
+
+	// 5. Restore snapshot via CLI (must evict cached localEngine, take pre-restore backup, and restore Row A without Row B).
+	restoreOut := runCLI(t, rt, "--format", "json", "db", "snapshot", "restore", snapA.ID)
+	var restoreRes cli.SnapshotRestoreView
+	if err := json.Unmarshal([]byte(restoreOut), &restoreRes); err != nil {
+		t.Fatalf("unmarshal db snapshot restore: %v", err)
+	}
+	if restoreRes.RestoredID != snapA.ID || restoreRes.PreRestoreBackupID == "" {
+		t.Fatalf("unexpected SnapshotRestoreView: %+v", restoreRes)
+	}
+
+	tasksAfterRestore := runCLI(t, rt, "--project", "SNAP", "--format", "compact", "task", "list")
+	if !strings.Contains(tasksAfterRestore, "SNAP-1") || strings.Contains(tasksAfterRestore, "SNAP-2") {
+		t.Fatalf("expected only SNAP-1 (and NOT SNAP-2) after CLI restore, got:\n%s", tasksAfterRestore)
+	}
+
+	// Verify the pre-restore backup exists and passes verification, then prune down to 1.
+	preVerifyOut := runCLI(t, rt, "--format", "json", "db", "snapshot", "verify", restoreRes.PreRestoreBackupID)
+	var preVerify cli.SnapshotVerifyView
+	if err := json.Unmarshal([]byte(preVerifyOut), &preVerify); err != nil || !preVerify.Valid {
+		t.Fatalf("expected valid pre-restore backup, err=%v view=%+v", err, preVerify)
+	}
+	pruneOut := runCLI(t, rt, "--format", "json", "db", "snapshot", "prune", "--keep", "1")
+	var pruneRes cli.SnapshotPruneView
+	if err := json.Unmarshal([]byte(pruneOut), &pruneRes); err != nil || pruneRes.Removed != 1 {
+		t.Fatalf("expected 1 snapshot pruned, err=%v view=%+v", err, pruneRes)
+	}
+
+	// 6. Code Mode (`flowsk code`) snapshot create -> task create -> restore -> verify zero host paths & restored state.
+	cmSnapOut := runCLI(t, rt, "--project", "SNAP", "--actor", "agent-snap", "--format", "compact", "code", "-e", `
+		const snap = flowsk.snapshots.create("codemode-pt");
+		const ver = flowsk.snapshots.verify(snap.id);
+		const all = flowsk.snapshots.list();
+		return { id: snap.id, filename: snap.filename, valid: ver.valid, count: all.length };
+	`)
+	if strings.Contains(cmSnapOut, flowskHome) {
+		t.Fatalf("Code Mode snapshot output leaked host filesystem path %q:\n%s", flowskHome, cmSnapOut)
+	}
+	if !strings.Contains(cmSnapOut, "codemode-pt") || !strings.Contains(cmSnapOut, `"valid":true`) {
+		t.Fatalf("unexpected Code Mode snapshot create/verify output:\n%s", cmSnapOut)
+	}
+
+	// Extract snapshot ID cleanly from Code Mode result output.
+	cmListOut := runCLI(t, rt, "--project", "SNAP", "--format", "compact", "code", "-e", `
+		return flowsk.snapshots.list()[0].id;
+	`)
+	if strings.Contains(cmListOut, flowskHome) {
+		t.Fatalf("Code Mode snapshot list leaked host path %q:\n%s", flowskHome, cmListOut)
+	}
+	var cmSnapID string
+	for _, line := range strings.Split(strings.TrimSpace(cmListOut), "\n") {
+		if strings.Contains(line, "codemode-pt") {
+			trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "result:"))
+			if err := json.Unmarshal([]byte(trimmed), &cmSnapID); err != nil {
+				cmSnapID = strings.Trim(trimmed, `"`)
+			}
+			break
+		}
+	}
+	if cmSnapID == "" {
+		t.Fatalf("failed to parse Code Mode snapshot ID from:\n%s", cmListOut)
+	}
+
+	// Create task SNAP-2 again after snapshot, then restore via `flowsk.snapshots.restore`.
+	_ = runCLI(t, rt, "--project", "SNAP", "--actor", "operator", "task", "create", "Ephemeral after Code Mode snapshot", "--priority", "3")
+	beforeCMRestore := runCLI(t, rt, "--project", "SNAP", "--format", "compact", "task", "list")
+	if !strings.Contains(beforeCMRestore, "Ephemeral after Code Mode snapshot") {
+		t.Fatalf("expected ephemeral task before Code Mode restore, got:\n%s", beforeCMRestore)
+	}
+
+	cmRestoreOut := runCLI(t, rt, "--project", "SNAP", "--actor", "agent-snap", "--format", "compact", "code", "-e",
+		`return flowsk.snapshots.restore(`+strconvQuote(cmSnapID)+`);`)
+	if strings.Contains(cmRestoreOut, flowskHome) {
+		t.Fatalf("Code Mode restore output leaked host path %q:\n%s", flowskHome, cmRestoreOut)
+	}
+	if !strings.Contains(cmRestoreOut, `"scheduled":true`) {
+		t.Fatalf("expected \"scheduled\":true from Code Mode restore, got:\n%s", cmRestoreOut)
+	}
+
+	afterCMRestore := runCLI(t, rt, "--project", "SNAP", "--format", "compact", "task", "list")
+	if !strings.Contains(afterCMRestore, "SNAP-1") || strings.Contains(afterCMRestore, "Ephemeral after Code Mode snapshot") {
+		t.Fatalf("expected restored DB to contain SNAP-1 and omit ephemeral post-snapshot task, got:\n%s", afterCMRestore)
+	}
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

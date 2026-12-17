@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 )
 
@@ -25,6 +26,7 @@ type bundleOptions struct {
 	includeDone       bool
 	includeProjectDoc bool
 	includeComments   bool
+	includeQuestions  bool
 }
 
 func defaultBundleOptions() bundleOptions {
@@ -32,6 +34,7 @@ func defaultBundleOptions() bundleOptions {
 		includeDone:       true,
 		includeProjectDoc: true,
 		includeComments:   true,
+		includeQuestions:  true,
 	}
 }
 
@@ -49,6 +52,9 @@ func applyBundleOptionsMap(opts *bundleOptions, m map[string]any) {
 	}
 	if b, ok := m["includeComments"].(bool); ok {
 		opts.includeComments = b
+	}
+	if b, ok := m["includeQuestions"].(bool); ok {
+		opts.includeQuestions = b
 	}
 }
 
@@ -303,13 +309,36 @@ func (s *scriptSession) buildGoalBundle(ref string, opts bundleOptions) (map[str
 		jsTasks = append(jsTasks, ht.jsMap)
 	}
 
-	md := composeGoalBundleMarkdown(p, projMD, obj, stats, hydrated, opts)
+	taskKeyByID := make(map[uuid.UUID]string, len(allTasks))
+	for _, it := range allTasks {
+		taskKeyByID[it.ID] = it.Key
+	}
+	projCache := map[uuid.UUID]string{p.ID: p.KeyPrefix}
+	objSlugCache := map[uuid.UUID]string{obj.ID: obj.Slug}
+
+	var questions []question.Question
+	if opts.includeQuestions && s.questionSvc != nil {
+		questions, err = s.listAllQuestions(question.ListQuestionsFilter{
+			WorkspaceID: s.wsID,
+			ProjectID:   p.ID,
+			ObjectiveID: &obj.ID,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	questionMaps := s.buildQuestionMaps(questions, projCache, objSlugCache, taskKeyByID)
+	openQuestionsCount := countOpenQuestions(questions)
+
+	md := composeGoalBundleMarkdown(p, projMD, obj, stats, hydrated, questions, objSlugCache, taskKeyByID, opts)
 	return map[string]any{
-		"project":  projView,
-		"goal":     goalView,
-		"stats":    stats,
-		"tasks":    jsTasks,
-		"markdown": md,
+		"project":            projView,
+		"goal":               goalView,
+		"stats":              stats,
+		"tasks":              jsTasks,
+		"questions":          questionMaps,
+		"openQuestionsCount": openQuestionsCount,
+		"markdown":           md,
 	}, nil
 }
 
@@ -367,14 +396,39 @@ func (s *scriptSession) buildProjectBundle(opts bundleOptions) (map[string]any, 
 		jsTasks = append(jsTasks, ht.jsMap)
 	}
 
+	taskKeyByID := make(map[uuid.UUID]string, len(allTasks))
+	for _, it := range allTasks {
+		taskKeyByID[it.ID] = it.Key
+	}
+	projCache := map[uuid.UUID]string{p.ID: p.KeyPrefix}
+	objSlugCache := make(map[uuid.UUID]string, len(objs))
+	for _, o := range objs {
+		objSlugCache[o.ID] = o.Slug
+	}
+
+	var questions []question.Question
+	if opts.includeQuestions && s.questionSvc != nil {
+		questions, err = s.listAllQuestions(question.ListQuestionsFilter{
+			WorkspaceID: s.wsID,
+			ProjectID:   p.ID,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	questionMaps := s.buildQuestionMaps(questions, projCache, objSlugCache, taskKeyByID)
+	openQuestionsCount := countOpenQuestions(questions)
+
 	stats := computeBundleStats(allTasks)
-	md := composeProjectBundleMarkdown(p, projMD, objs, stats, hydrated, opts)
+	md := composeProjectBundleMarkdown(p, projMD, objs, stats, hydrated, questions, objSlugCache, taskKeyByID, opts)
 	return map[string]any{
-		"project":  projView,
-		"goals":    goalViews,
-		"stats":    stats,
-		"tasks":    jsTasks,
-		"markdown": md,
+		"project":            projView,
+		"goals":              goalViews,
+		"stats":              stats,
+		"tasks":              jsTasks,
+		"questions":          questionMaps,
+		"openQuestionsCount": openQuestionsCount,
+		"markdown":           md,
 	}, nil
 }
 
@@ -509,12 +563,89 @@ func writeHydratedTaskSection(b *strings.Builder, ht hydratedBundleTask) {
 	b.WriteString("\n---\n\n")
 }
 
+func countOpenQuestions(items []question.Question) int {
+	n := 0
+	for _, q := range items {
+		if q.Status == question.StatusOpen {
+			n++
+		}
+	}
+	return n
+}
+
+func splitBundleQuestions(items []question.Question) (openQ, answeredQ []question.Question) {
+	for _, q := range items {
+		switch q.Status {
+		case question.StatusOpen:
+			openQ = append(openQ, q)
+		case question.StatusAnswered:
+			answeredQ = append(answeredQ, q)
+		}
+	}
+	return openQ, answeredQ
+}
+
+func writeBundleQuestionMeta(b *strings.Builder, q question.Question, objSlugByID, taskKeyByID map[uuid.UUID]string) {
+	var parts []string
+	if q.ObjectiveID != nil && *q.ObjectiveID != uuid.Nil {
+		if slug := objSlugByID[*q.ObjectiveID]; slug != "" {
+			parts = append(parts, fmt.Sprintf("**Goal**: `%s`", slug))
+		}
+	}
+	if q.TaskID != nil && *q.TaskID != uuid.Nil {
+		if key := taskKeyByID[*q.TaskID]; key != "" {
+			parts = append(parts, fmt.Sprintf("**Task**: `%s`", key))
+		}
+	}
+	if q.Status == question.StatusAnswered && q.AnsweredAt != nil && !q.AnsweredAt.IsZero() {
+		parts = append(parts, fmt.Sprintf("**Answered**: `%s`", q.AnsweredAt.UTC().Format(time.RFC3339)))
+	}
+	if len(parts) > 0 {
+		fmt.Fprintf(b, "- %s\n\n", strings.Join(parts, " | "))
+	}
+}
+
+func writeBundleQuestionsSections(
+	b *strings.Builder,
+	questions []question.Question,
+	objSlugByID map[uuid.UUID]string,
+	taskKeyByID map[uuid.UUID]string,
+) {
+	openQ, answeredQ := splitBundleQuestions(questions)
+	if len(openQ) > 0 {
+		b.WriteString("## Open Questions\n\n")
+		for _, q := range openQ {
+			fmt.Fprintf(b, "### `%s` — %s [`%s`]\n\n", q.Identifier, strings.TrimSpace(q.Title), formatBundlePriority(int(q.PriorityRank)))
+			writeBundleQuestionMeta(b, q, objSlugByID, taskKeyByID)
+			if ctx := strings.TrimSpace(q.Context); ctx != "" {
+				fmt.Fprintf(b, "%s\n\n", ctx)
+			}
+		}
+	}
+	if len(answeredQ) > 0 {
+		b.WriteString("## Answered Questions & Decisions\n\n")
+		for _, q := range answeredQ {
+			fmt.Fprintf(b, "### `%s` — %s [`%s`]\n\n", q.Identifier, strings.TrimSpace(q.Title), formatBundlePriority(int(q.PriorityRank)))
+			writeBundleQuestionMeta(b, q, objSlugByID, taskKeyByID)
+			if ctx := strings.TrimSpace(q.Context); ctx != "" {
+				fmt.Fprintf(b, "**Context:**\n\n%s\n\n", ctx)
+			}
+			if ans := strings.TrimSpace(q.Answer); ans != "" {
+				fmt.Fprintf(b, "**Answer / Decision:**\n\n%s\n\n", ans)
+			}
+		}
+	}
+}
+
 func composeGoalBundleMarkdown(
 	p project.Project,
 	projMD string,
 	obj objective.Objective,
 	stats map[string]any,
 	tasks []hydratedBundleTask,
+	questions []question.Question,
+	objSlugByID map[uuid.UUID]string,
+	taskKeyByID map[uuid.UUID]string,
 	opts bundleOptions,
 ) string {
 	var b strings.Builder
@@ -527,6 +658,12 @@ func composeGoalBundleMarkdown(
 	fmt.Fprintf(&b, "- **Kind / Status / Priority**: `%s` | `%s` | `%s`\n", kind, obj.Status, formatBundlePriority(int(obj.PriorityRank)))
 	fmt.Fprintf(&b, "- **Progress**: `%v/%v` done (`%v` in progress, `%v` in review, `%v` ready, `%v` backlog, `%v` blocked)\n",
 		stats["done"], stats["total"], stats["inProgress"], stats["inReview"], stats["ready"], stats["backlog"], stats["blocked"])
+	if opts.includeQuestions {
+		openQ, answeredQ := splitBundleQuestions(questions)
+		if len(openQ)+len(answeredQ) > 0 {
+			fmt.Fprintf(&b, "- **Questions**: `%d` open, `%d` answered\n", len(openQ), len(answeredQ))
+		}
+	}
 	if obj.TargetDate != nil && !obj.TargetDate.IsZero() {
 		fmt.Fprintf(&b, "- **Target Date**: `%s`\n", obj.TargetDate.UTC().Format("2006-01-02"))
 	}
@@ -554,6 +691,10 @@ func composeGoalBundleMarkdown(
 		fmt.Fprintf(&b, "## Project Charter (`%s.md`)\n\n%s\n\n", p.KeyPrefix, strings.TrimSpace(projMD))
 	}
 
+	if opts.includeQuestions {
+		writeBundleQuestionsSections(&b, questions, objSlugByID, taskKeyByID)
+	}
+
 	fmt.Fprintf(&b, "## Task Execution Map (%d shown)\n\n", len(tasks))
 	writeTaskExecutionTable(&b, tasks)
 
@@ -572,6 +713,9 @@ func composeProjectBundleMarkdown(
 	objs []objective.Objective,
 	stats map[string]any,
 	tasks []hydratedBundleTask,
+	questions []question.Question,
+	objSlugByID map[uuid.UUID]string,
+	taskKeyByID map[uuid.UUID]string,
 	opts bundleOptions,
 ) string {
 	var b strings.Builder
@@ -579,6 +723,12 @@ func composeProjectBundleMarkdown(
 	fmt.Fprintf(&b, "- **Status**: `%s`\n", p.Status)
 	fmt.Fprintf(&b, "- **Tasks Overview**: `%v/%v` done (`%v` in progress, `%v` in review, `%v` ready, `%v` backlog, `%v` blocked)\n",
 		stats["done"], stats["total"], stats["inProgress"], stats["inReview"], stats["ready"], stats["backlog"], stats["blocked"])
+	if opts.includeQuestions {
+		openQ, answeredQ := splitBundleQuestions(questions)
+		if len(openQ)+len(answeredQ) > 0 {
+			fmt.Fprintf(&b, "- **Questions**: `%d` open, `%d` answered\n", len(openQ), len(answeredQ))
+		}
+	}
 	if desc := strings.TrimSpace(p.Description); desc != "" {
 		fmt.Fprintf(&b, "- **Description**: %s\n", desc)
 	}
@@ -586,6 +736,10 @@ func composeProjectBundleMarkdown(
 
 	if opts.includeProjectDoc && strings.TrimSpace(projMD) != "" {
 		fmt.Fprintf(&b, "## Project Charter (`%s.md`)\n\n%s\n\n", p.KeyPrefix, strings.TrimSpace(projMD))
+	}
+
+	if opts.includeQuestions {
+		writeBundleQuestionsSections(&b, questions, objSlugByID, taskKeyByID)
 	}
 
 	tasksByGoal := make(map[string][]hydratedBundleTask)

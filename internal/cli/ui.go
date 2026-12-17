@@ -86,10 +86,7 @@ Capabilities:
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("ui context canceled: %w", err)
 			}
-			if h.runner == nil {
-				return ErrNotImplemented
-			}
-			driver, err := validateDBDriver(dbDriver)
+			driver, dsn, err := resolveDBDriverAndDSNConfig(cmd, h.v, h.opts, true)
 			if err != nil {
 				return err
 			}
@@ -97,12 +94,8 @@ Capabilities:
 			if addr == "" {
 				return errors.New("--listen must not be empty")
 			}
-			dsn := strings.TrimSpace(dbDSN)
-			if !cmd.Flags().Changed("db-dsn") && driver == "sqlite" && strings.TrimSpace(h.opts.DBPath) != "" {
-				dsn = strings.TrimSpace(h.opts.DBPath)
-			}
-			if dsn == "" && !h.opts.IsRemoteMode() {
-				return errors.New("--db-dsn must not be empty")
+			if h.runner == nil {
+				return ErrNotImplemented
 			}
 
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)

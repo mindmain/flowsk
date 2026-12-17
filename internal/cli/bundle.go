@@ -1,7 +1,7 @@
 // File bundle.go composes full Goal and Project Markdown blueprints (`flowsk goal bundle`
 // and `flowsk project bundle`) through the abstract ProjectClient, ObjectiveClient,
-// and TaskClient ports so both local SQLite and remote ConnectRPC executions
-// produce identical supervisor- and developer-ready specification documents.
+// TaskClient, and QuestionClient ports so both local SQLite and remote ConnectRPC
+// executions produce identical supervisor- and developer-ready specification documents.
 package cli
 
 import (
@@ -11,12 +11,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type cliBundleOptions struct {
 	IncludeDone       bool
 	IncludeProjectDoc bool
 	IncludeComments   bool
+	IncludeQuestions  bool
 }
 
 func extractCLITaskKeyNumber(key string) (string, int) {
@@ -122,6 +124,7 @@ func composeCLIGoalBundle(
 	projClient ProjectClient,
 	objClient ObjectiveClient,
 	taskClient TaskClient,
+	questionClient QuestionClient,
 ) (BlueprintBundleView, error) {
 	obj, err := objClient.GetObjective(ctx, ws, proj, objRef)
 	if err != nil {
@@ -174,15 +177,31 @@ func composeCLIGoalBundle(
 		tasks = []BundledTaskView{}
 	}
 
-	md := renderCLIGoalBundleMarkdown(pv, projMD, obj, tasks, opts)
+	var questions []QuestionView
+	if opts.IncludeQuestions && questionClient != nil {
+		qRes, qErr := questionClient.ListQuestions(ctx, ListQuestionsInput{
+			Workspace: ws,
+			Project:   proj,
+			Objective: obj.Key,
+			Limit:     500,
+		})
+		if qErr != nil {
+			return BlueprintBundleView{}, qErr
+		}
+		questions = qRes.Items
+	}
+
+	md := renderCLIGoalBundleMarkdown(pv, projMD, obj, tasks, questions, opts)
 	objCopy := obj
 	return BlueprintBundleView{
-		Kind:            "goal",
-		Project:         pv,
-		ProjectMarkdown: projMD,
-		Goal:            &objCopy,
-		Tasks:           tasks,
-		Markdown:        md,
+		Kind:               "goal",
+		Project:            pv,
+		ProjectMarkdown:    projMD,
+		Goal:               &objCopy,
+		Tasks:              tasks,
+		OpenQuestionsCount: countCLIOpenQuestions(questions),
+		Questions:          questions,
+		Markdown:           md,
 	}, nil
 }
 
@@ -193,6 +212,7 @@ func composeCLIProjectBundle(
 	projClient ProjectClient,
 	objClient ObjectiveClient,
 	taskClient TaskClient,
+	questionClient QuestionClient,
 ) (BlueprintBundleView, error) {
 	pv, err := projClient.GetProject(ctx, ws, proj)
 	if err != nil {
@@ -255,14 +275,29 @@ func composeCLIProjectBundle(
 		tasks = []BundledTaskView{}
 	}
 
-	md := renderCLIProjectBundleMarkdown(pv, projMD, goals, tasks, opts)
+	var questions []QuestionView
+	if opts.IncludeQuestions && questionClient != nil {
+		qRes, qErr := questionClient.ListQuestions(ctx, ListQuestionsInput{
+			Workspace: ws,
+			Project:   proj,
+			Limit:     500,
+		})
+		if qErr != nil {
+			return BlueprintBundleView{}, qErr
+		}
+		questions = qRes.Items
+	}
+
+	md := renderCLIProjectBundleMarkdown(pv, projMD, goals, tasks, questions, opts)
 	return BlueprintBundleView{
-		Kind:            "project",
-		Project:         pv,
-		ProjectMarkdown: projMD,
-		Goals:           goals,
-		Tasks:           tasks,
-		Markdown:        md,
+		Kind:               "project",
+		Project:            pv,
+		ProjectMarkdown:    projMD,
+		Goals:              goals,
+		Tasks:              tasks,
+		OpenQuestionsCount: countCLIOpenQuestions(questions),
+		Questions:          questions,
+		Markdown:           md,
 	}, nil
 }
 
@@ -375,11 +410,79 @@ func writeCLIBundledTaskSection(b *strings.Builder, bt BundledTaskView) {
 	b.WriteString("\n---\n\n")
 }
 
+func countCLIOpenQuestions(items []QuestionView) int {
+	n := 0
+	for _, q := range items {
+		if strings.EqualFold(strings.TrimSpace(q.Status), "open") {
+			n++
+		}
+	}
+	return n
+}
+
+func splitCLIBundleQuestions(items []QuestionView) (openQ, answeredQ []QuestionView) {
+	for _, q := range items {
+		switch strings.ToLower(strings.TrimSpace(q.Status)) {
+		case "open":
+			openQ = append(openQ, q)
+		case "answered":
+			answeredQ = append(answeredQ, q)
+		}
+	}
+	return openQ, answeredQ
+}
+
+func writeCLIBundleQuestionMeta(b *strings.Builder, q QuestionView) {
+	var parts []string
+	if obj := strings.TrimSpace(q.ObjectiveKey); obj != "" {
+		parts = append(parts, fmt.Sprintf("**Goal**: `%s`", obj))
+	}
+	if tsk := strings.TrimSpace(q.TaskKey); tsk != "" {
+		parts = append(parts, fmt.Sprintf("**Task**: `%s`", tsk))
+	}
+	if strings.EqualFold(strings.TrimSpace(q.Status), "answered") && q.AnsweredAt != nil && !q.AnsweredAt.IsZero() {
+		parts = append(parts, fmt.Sprintf("**Answered**: `%s`", q.AnsweredAt.UTC().Format(time.RFC3339)))
+	}
+	if len(parts) > 0 {
+		fmt.Fprintf(b, "- %s\n\n", strings.Join(parts, " | "))
+	}
+}
+
+func writeCLIBundleQuestionsSections(b *strings.Builder, questions []QuestionView) {
+	openQ, answeredQ := splitCLIBundleQuestions(questions)
+	if len(openQ) > 0 {
+		b.WriteString("## Open Questions\n\n")
+		for _, q := range openQ {
+			key := firstNonEmptyCLI(q.Key, q.ID, "-")
+			fmt.Fprintf(b, "### `%s` — %s [`%s`]\n\n", key, strings.TrimSpace(q.Title), formatCLIBundlePriority(q.Priority))
+			writeCLIBundleQuestionMeta(b, q)
+			if ctx := strings.TrimSpace(q.Context); ctx != "" {
+				fmt.Fprintf(b, "%s\n\n", ctx)
+			}
+		}
+	}
+	if len(answeredQ) > 0 {
+		b.WriteString("## Answered Questions & Decisions\n\n")
+		for _, q := range answeredQ {
+			key := firstNonEmptyCLI(q.Key, q.ID, "-")
+			fmt.Fprintf(b, "### `%s` — %s [`%s`]\n\n", key, strings.TrimSpace(q.Title), formatCLIBundlePriority(q.Priority))
+			writeCLIBundleQuestionMeta(b, q)
+			if ctx := strings.TrimSpace(q.Context); ctx != "" {
+				fmt.Fprintf(b, "**Context:**\n\n%s\n\n", ctx)
+			}
+			if ans := strings.TrimSpace(q.Answer); ans != "" {
+				fmt.Fprintf(b, "**Answer / Decision:**\n\n%s\n\n", ans)
+			}
+		}
+	}
+}
+
 func renderCLIGoalBundleMarkdown(
 	pv ProjectView,
 	projMD string,
 	obj ObjectiveView,
 	tasks []BundledTaskView,
+	questions []QuestionView,
 	opts cliBundleOptions,
 ) string {
 	var b strings.Builder
@@ -391,6 +494,12 @@ func renderCLIGoalBundleMarkdown(
 	fmt.Fprintf(&b, "- **Project**: `%s` — %s\n", pv.Key, firstNonEmptyCLI(pv.Name, pv.Key))
 	fmt.Fprintf(&b, "- **Kind / Status / Priority**: `%s` | `%s` | `%s`\n", kind, obj.Status, formatCLIBundlePriority(obj.Priority))
 	fmt.Fprintf(&b, "- **Progress**: `%d/%d` done (`%d` blocked)\n", obj.CompletedTasks, obj.TotalTasks, obj.BlockedTasks)
+	if opts.IncludeQuestions {
+		openQ, answeredQ := splitCLIBundleQuestions(questions)
+		if len(openQ)+len(answeredQ) > 0 {
+			fmt.Fprintf(&b, "- **Questions**: `%d` open, `%d` answered\n", len(openQ), len(answeredQ))
+		}
+	}
 	if strings.TrimSpace(obj.TargetDate) != "" {
 		fmt.Fprintf(&b, "- **Target Date**: `%s`\n", strings.TrimSpace(obj.TargetDate))
 	}
@@ -415,6 +524,9 @@ func renderCLIGoalBundleMarkdown(
 	if opts.IncludeProjectDoc && strings.TrimSpace(projMD) != "" {
 		fmt.Fprintf(&b, "## Project Charter (`%s.md`)\n\n%s\n\n", pv.Key, strings.TrimSpace(projMD))
 	}
+	if opts.IncludeQuestions {
+		writeCLIBundleQuestionsSections(&b, questions)
+	}
 
 	fmt.Fprintf(&b, "## Task Execution Map (%d shown)\n\n", len(tasks))
 	writeCLIBundleTaskTable(&b, tasks)
@@ -433,11 +545,18 @@ func renderCLIProjectBundleMarkdown(
 	projMD string,
 	goals []ObjectiveView,
 	tasks []BundledTaskView,
+	questions []QuestionView,
 	opts cliBundleOptions,
 ) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Project Blueprint: %s — %s\n\n", pv.Key, firstNonEmptyCLI(pv.Name, pv.Key))
 	fmt.Fprintf(&b, "- **Status**: `%s`\n", firstNonEmptyCLI(pv.Status, "active"))
+	if opts.IncludeQuestions {
+		openQ, answeredQ := splitCLIBundleQuestions(questions)
+		if len(openQ)+len(answeredQ) > 0 {
+			fmt.Fprintf(&b, "- **Questions**: `%d` open, `%d` answered\n", len(openQ), len(answeredQ))
+		}
+	}
 	if desc := strings.TrimSpace(pv.Description); desc != "" {
 		fmt.Fprintf(&b, "- **Description**: %s\n", desc)
 	}
@@ -445,6 +564,9 @@ func renderCLIProjectBundleMarkdown(
 
 	if opts.IncludeProjectDoc && strings.TrimSpace(projMD) != "" {
 		fmt.Fprintf(&b, "## Project Charter (`%s.md`)\n\n%s\n\n", pv.Key, strings.TrimSpace(projMD))
+	}
+	if opts.IncludeQuestions {
+		writeCLIBundleQuestionsSections(&b, questions)
 	}
 
 	tasksByGoal := make(map[string][]BundledTaskView)

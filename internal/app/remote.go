@@ -17,6 +17,7 @@ import (
 	flowsk_language_pb "github.com/mindmain/flowsk/gen/go/flowsk/language/v1"
 	flowsk_objective_pb "github.com/mindmain/flowsk/gen/go/flowsk/objective/v1"
 	flowsk_project_pb "github.com/mindmain/flowsk/gen/go/flowsk/project/v1"
+	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
 	flowsk_task_pb "github.com/mindmain/flowsk/gen/go/flowsk/task/v1"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/internal/adapter/client"
@@ -1532,15 +1533,52 @@ func (c *dualModeClient) remoteDigest(ctx context.Context, opts cli.GlobalOption
 			blocked = append(blocked, protoCompactSummaryToCLI(b))
 		}
 	}
+	var objFilterID *string
+	if strings.TrimSpace(in.Objective) != "" {
+		if o, oErr := c.remoteGetObjective(ctx, opts, in.Workspace, p.GetId(), in.Objective); oErr == nil && o.ID != "" {
+			oid := o.ID
+			objFilterID = &oid
+		}
+	}
+	qDisplayLimit := max(5, in.Limit)
+	projID := p.GetId()
+	var allOpenPB []*flowsk_question_pb.Question
+	pageToken := ""
+	for {
+		qResp, qErr := sess.prov.QuestionClient().ListQuestions(sess.ctx, connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+			WorkspaceId:  sess.workspaceID.String(),
+			ActorId:      sess.actorID.String(),
+			ProjectId:    &projID,
+			ObjectiveId:  objFilterID,
+			StatusFilter: flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN,
+			PageSize:     200,
+			PageToken:    pageToken,
+		}))
+		if qErr != nil {
+			break
+		}
+		allOpenPB = append(allOpenPB, qResp.Msg.GetQuestions()...)
+		pageToken = strings.TrimSpace(qResp.Msg.GetNextPageToken())
+		if pageToken == "" || len(allOpenPB) >= 1000 {
+			break
+		}
+	}
+	openQCount := len(allOpenPB)
+	if len(allOpenPB) > qDisplayLimit {
+		allOpenPB = allOpenPB[:qDisplayLimit]
+	}
+	openQViews := sess.protoQuestionsToCLI(allOpenPB)
 	return cli.ProjectDigestView{
-		WorkspaceID:   sess.workspaceID.String(),
-		ProjectID:     p.GetId(),
-		ProjectKey:    p.GetKeyPrefix(),
-		ProjectName:   p.GetName(),
-		GeneratedAt:   dig.GetGeneratedAt().AsTime(),
-		CountsByState: counts,
-		ReadyQueue:    ready,
-		BlockedTasks:  blocked,
+		WorkspaceID:        sess.workspaceID.String(),
+		ProjectID:          p.GetId(),
+		ProjectKey:         p.GetKeyPrefix(),
+		ProjectName:        p.GetName(),
+		GeneratedAt:        dig.GetGeneratedAt().AsTime(),
+		CountsByState:      counts,
+		ReadyQueue:         ready,
+		BlockedTasks:       blocked,
+		OpenQuestionsCount: openQCount,
+		OpenQuestions:      openQViews,
 	}, nil
 }
 
@@ -1595,8 +1633,11 @@ func (c *dualModeClient) remoteListAuditEvents(ctx context.Context, opts cli.Glo
 		} else if t, _, tErr := sess.resolveRemoteTaskInProjectQuiet(in.Project, eid); tErr == nil && t.GetId() != "" {
 			resolvedID := t.GetId()
 			entityIDPtr = &resolvedID
+		} else if q, qErr := sess.resolveRemoteQuestion(in.Project, eid); qErr == nil && q.GetId() != "" {
+			resolvedID := q.GetId()
+			entityIDPtr = &resolvedID
 		} else {
-			entityIDPtr = &eid
+			return cli.AuditEventListResult{}, nil
 		}
 	}
 	resp, err := sess.prov.AuditClient().ListAuditEvents(sess.ctx, connect.NewRequest(&flowsk_audit_pb.ListAuditEventsRequest{
@@ -1872,6 +1913,460 @@ func (c *dualModeClient) remotePruneOrphans(ctx context.Context, opts cli.Global
 }
 
 // =============================================================================
+// QuestionClient Remote Implementation
+// =============================================================================
+
+func (s *remoteSession) resolveRemoteQuestion(projectRef, questionRef string) (*flowsk_question_pb.Question, error) {
+	ref := strings.TrimSpace(questionRef)
+	if ref == "" {
+		return nil, errs.Validation("app.resolveRemoteQuestion", "question identifier is required")
+	}
+	var projFilterID string
+	if strings.TrimSpace(projectRef) != "" {
+		p, pErr := s.resolveRemoteProject(projectRef)
+		if pErr != nil {
+			return nil, pErr
+		}
+		projFilterID = p.GetId()
+	}
+	if _, err := uuid.Parse(ref); err == nil {
+		resp, gErr := s.prov.QuestionClient().GetQuestion(s.ctx, connect.NewRequest(&flowsk_question_pb.GetQuestionRequest{
+			WorkspaceId: s.workspaceID.String(),
+			ActorId:     s.actorID.String(),
+			QuestionId:  ref,
+		}))
+		if gErr != nil {
+			return nil, gErr
+		}
+		q := resp.Msg.GetQuestion()
+		if projFilterID != "" && q.GetProjectId() != projFilterID {
+			return nil, errs.New(errs.ErrNotFound, "app.resolveRemoteQuestion", fmt.Sprintf("question %q not found in project", ref))
+		}
+		return q, nil
+	}
+
+	var projIDPtr *string
+	if projFilterID != "" {
+		projIDPtr = &projFilterID
+	}
+	pageToken := ""
+	for {
+		resp, lErr := s.prov.QuestionClient().ListQuestions(s.ctx, connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+			WorkspaceId: s.workspaceID.String(),
+			ActorId:     s.actorID.String(),
+			ProjectId:   projIDPtr,
+			SearchQuery: ref,
+			PageSize:    200,
+			PageToken:   pageToken,
+		}))
+		if lErr != nil {
+			return nil, lErr
+		}
+		for _, q := range resp.Msg.GetQuestions() {
+			if strings.EqualFold(q.GetIdentifier(), ref) {
+				return q, nil
+			}
+		}
+		pageToken = strings.TrimSpace(resp.Msg.GetNextPageToken())
+		if pageToken == "" {
+			break
+		}
+	}
+	return nil, errs.New(errs.ErrNotFound, "app.resolveRemoteQuestion", fmt.Sprintf("question %q not found", ref))
+}
+
+func mapCLIQuestionStatusToProto(raw string) (flowsk_question_pb.QuestionStatus, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_UNSPECIFIED, nil
+	case "open":
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN, nil
+	case "answered":
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_ANSWERED, nil
+	case "dismissed":
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_DISMISSED, nil
+	default:
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_UNSPECIFIED,
+			errs.Validation("app.ListQuestions", fmt.Sprintf("invalid question status %q: expected open, answered, or dismissed", raw))
+	}
+}
+
+func (c *dualModeClient) remoteCreateQuestion(ctx context.Context, opts cli.GlobalOptions, in cli.CreateQuestionInput) (cli.QuestionView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	p, err := sess.resolveRemoteProject(firstNonEmpty(in.Project, opts.Project))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	var objIDPtr *string
+	if strings.TrimSpace(in.Objective) != "" {
+		o, oErr := c.remoteGetObjective(ctx, opts, in.Workspace, p.GetId(), in.Objective)
+		if oErr != nil {
+			return cli.QuestionView{}, oErr
+		}
+		objIDPtr = &o.ID
+	}
+	var taskIDPtr *string
+	if strings.TrimSpace(in.Task) != "" {
+		t, _, tErr := sess.resolveRemoteTaskInProjectQuiet(p.GetId(), in.Task)
+		if tErr != nil {
+			return cli.QuestionView{}, tErr
+		}
+		tid := t.GetId()
+		taskIDPtr = &tid
+	}
+	prio := int32(in.Priority)
+	resp, err := sess.prov.QuestionClient().CreateQuestion(sess.ctx, connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId:  sess.workspaceID.String(),
+		ActorId:      sess.actorID.String(),
+		ProjectId:    p.GetId(),
+		ObjectiveId:  objIDPtr,
+		TaskId:       taskIDPtr,
+		Title:        in.Title,
+		Context:      in.Context,
+		PriorityRank: &prio,
+	}))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return sess.protoQuestionToCLI(resp.Msg.GetQuestion()), nil
+}
+
+func (c *dualModeClient) remoteListQuestions(ctx context.Context, opts cli.GlobalOptions, in cli.ListQuestionsInput) (cli.QuestionListResult, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, opts.Actor)
+	if err != nil {
+		return cli.QuestionListResult{}, err
+	}
+	var projFilter string
+	var projIDPtr *string
+	if strings.TrimSpace(in.Project) != "" {
+		p, pErr := sess.resolveRemoteProject(in.Project)
+		if pErr != nil {
+			return cli.QuestionListResult{}, pErr
+		}
+		projFilter = p.GetId()
+		projIDPtr = &projFilter
+	}
+	var objIDPtr *string
+	if strings.TrimSpace(in.Objective) != "" {
+		o, oErr := c.remoteGetObjective(ctx, opts, in.Workspace, projFilter, in.Objective)
+		if oErr != nil {
+			return cli.QuestionListResult{}, oErr
+		}
+		objIDPtr = &o.ID
+	}
+	var taskIDPtr *string
+	if strings.TrimSpace(in.Task) != "" {
+		t, _, tErr := sess.resolveRemoteTaskInProjectQuiet(projFilter, in.Task)
+		if tErr != nil {
+			return cli.QuestionListResult{}, tErr
+		}
+		tid := t.GetId()
+		taskIDPtr = &tid
+	}
+	stFilter, err := mapCLIQuestionStatusToProto(in.Status)
+	if err != nil {
+		return cli.QuestionListResult{}, err
+	}
+	pageSize := int32(50)
+	if in.Limit > 0 {
+		pageSize = int32(min(in.Limit, 200))
+	}
+	resp, err := sess.prov.QuestionClient().ListQuestions(sess.ctx, connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+		WorkspaceId:  sess.workspaceID.String(),
+		ActorId:      sess.actorID.String(),
+		ProjectId:    projIDPtr,
+		ObjectiveId:  objIDPtr,
+		TaskId:       taskIDPtr,
+		StatusFilter: stFilter,
+		SearchQuery:  strings.TrimSpace(in.Query),
+		PageSize:     pageSize,
+		PageToken:    strings.TrimSpace(in.Cursor),
+	}))
+	if err != nil {
+		return cli.QuestionListResult{}, err
+	}
+	return cli.QuestionListResult{
+		Items:      sess.protoQuestionsToCLI(resp.Msg.GetQuestions()),
+		NextCursor: resp.Msg.GetNextPageToken(),
+	}, nil
+}
+
+func (c *dualModeClient) remoteGetQuestion(ctx context.Context, opts cli.GlobalOptions, wsRef, questionRef string) (cli.QuestionView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, wsRef, opts.Actor)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	q, err := sess.resolveRemoteQuestion("", questionRef)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return sess.protoQuestionToCLI(q), nil
+}
+
+func (c *dualModeClient) remoteUpdateQuestion(ctx context.Context, opts cli.GlobalOptions, in cli.UpdateQuestionInput) (cli.QuestionView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	target, err := sess.resolveRemoteQuestion(in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	req := &flowsk_question_pb.UpdateQuestionRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ActorId:     sess.actorID.String(),
+		QuestionId:  target.GetId(),
+		Title:       in.Title,
+		Context:     in.Context,
+	}
+	if in.Priority != nil {
+		pr := int32(*in.Priority)
+		req.PriorityRank = &pr
+	}
+	if in.Objective != nil {
+		trimmed := strings.TrimSpace(*in.Objective)
+		if trimmed == "" {
+			req.ClearObjective = true
+		} else {
+			o, oErr := c.remoteGetObjective(ctx, opts, in.Workspace, target.GetProjectId(), trimmed)
+			if oErr != nil {
+				return cli.QuestionView{}, oErr
+			}
+			req.ObjectiveId = &o.ID
+		}
+	}
+	if in.Task != nil {
+		trimmed := strings.TrimSpace(*in.Task)
+		if trimmed == "" {
+			req.ClearTask = true
+		} else {
+			t, _, tErr := sess.resolveRemoteTaskInProjectQuiet(target.GetProjectId(), trimmed)
+			if tErr != nil {
+				return cli.QuestionView{}, tErr
+			}
+			tid := t.GetId()
+			req.TaskId = &tid
+		}
+	}
+	resp, err := sess.prov.QuestionClient().UpdateQuestion(sess.ctx, connect.NewRequest(req))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return sess.protoQuestionToCLI(resp.Msg.GetQuestion()), nil
+}
+
+func (c *dualModeClient) remoteAnswerQuestion(ctx context.Context, opts cli.GlobalOptions, in cli.AnswerQuestionInput) (cli.QuestionView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	target, err := sess.resolveRemoteQuestion(in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	resp, err := sess.prov.QuestionClient().AnswerQuestion(sess.ctx, connect.NewRequest(&flowsk_question_pb.AnswerQuestionRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ActorId:     sess.actorID.String(),
+		QuestionId:  target.GetId(),
+		Answer:      in.Answer,
+	}))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return sess.protoQuestionToCLI(resp.Msg.GetQuestion()), nil
+}
+
+func (c *dualModeClient) remoteReopenQuestion(ctx context.Context, opts cli.GlobalOptions, in cli.ReopenQuestionInput) (cli.QuestionView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	target, err := sess.resolveRemoteQuestion(in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	resp, err := sess.prov.QuestionClient().ReopenQuestion(sess.ctx, connect.NewRequest(&flowsk_question_pb.ReopenQuestionRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ActorId:     sess.actorID.String(),
+		QuestionId:  target.GetId(),
+		Note:        in.Note,
+	}))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return sess.protoQuestionToCLI(resp.Msg.GetQuestion()), nil
+}
+
+func (c *dualModeClient) remoteDismissQuestion(ctx context.Context, opts cli.GlobalOptions, in cli.DismissQuestionInput) (cli.QuestionView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	target, err := sess.resolveRemoteQuestion(in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	resp, err := sess.prov.QuestionClient().DismissQuestion(sess.ctx, connect.NewRequest(&flowsk_question_pb.DismissQuestionRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ActorId:     sess.actorID.String(),
+		QuestionId:  target.GetId(),
+		Reason:      in.Reason,
+	}))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return sess.protoQuestionToCLI(resp.Msg.GetQuestion()), nil
+}
+
+func (c *dualModeClient) remoteDeleteQuestion(ctx context.Context, opts cli.GlobalOptions, in cli.DeleteQuestionInput) (cli.DeleteQuestionResultView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.DeleteQuestionResultView{}, err
+	}
+	target, err := sess.resolveRemoteQuestion(in.Project, in.Question)
+	if err != nil {
+		return cli.DeleteQuestionResultView{}, err
+	}
+	resp, err := sess.prov.QuestionClient().DeleteQuestion(sess.ctx, connect.NewRequest(&flowsk_question_pb.DeleteQuestionRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ActorId:     sess.actorID.String(),
+		QuestionId:  target.GetId(),
+	}))
+	if err != nil {
+		return cli.DeleteQuestionResultView{}, err
+	}
+	return cli.DeleteQuestionResultView{
+		WorkspaceID:       sess.workspaceID.String(),
+		DeletedQuestionID: firstNonEmpty(resp.Msg.GetDeletedQuestionId(), target.GetId()),
+		DeletedKey:        target.GetIdentifier(),
+	}, nil
+}
+
+func (s *remoteSession) protoQuestionToCLI(q *flowsk_question_pb.Question) cli.QuestionView {
+	if q == nil {
+		return cli.QuestionView{}
+	}
+	views := s.protoQuestionsToCLI([]*flowsk_question_pb.Question{q})
+	if len(views) == 0 {
+		return cli.QuestionView{}
+	}
+	return views[0]
+}
+
+func (s *remoteSession) protoQuestionsToCLI(items []*flowsk_question_pb.Question) []cli.QuestionView {
+	if len(items) == 0 {
+		return nil
+	}
+	actorHandles := make(map[string]string)
+	if s != nil {
+		actorStr := s.actorID.String()
+		if aResp, aErr := s.prov.WorkspaceClient().ListActors(s.ctx, connect.NewRequest(&flowsk_workspace_pb.ListActorsRequest{
+			WorkspaceId: s.workspaceID.String(),
+			ActorId:     &actorStr,
+			PageSize:    200,
+		})); aErr == nil {
+			for _, a := range aResp.Msg.GetActors() {
+				actorHandles[a.GetId()] = firstNonEmpty(a.GetHandle(), a.GetId())
+			}
+		}
+	}
+	objSlugsByProj := make(map[string]map[string]string)
+	taskKeysByID := make(map[string]string)
+
+	out := make([]cli.QuestionView, 0, len(items))
+	for _, q := range items {
+		if q == nil {
+			continue
+		}
+		status := "open"
+		switch q.GetStatus() {
+		case flowsk_question_pb.QuestionStatus_QUESTION_STATUS_ANSWERED:
+			status = "answered"
+		case flowsk_question_pb.QuestionStatus_QUESTION_STATUS_DISMISSED:
+			status = "dismissed"
+		}
+		askedBy := q.GetAskedByActorId()
+		if h := actorHandles[askedBy]; h != "" {
+			askedBy = h
+		}
+		var answeredBy string
+		if q.GetAnsweredByActorId() != "" {
+			answeredBy = q.GetAnsweredByActorId()
+			if h := actorHandles[answeredBy]; h != "" {
+				answeredBy = h
+			}
+		}
+		var objKey string
+		if q.GetObjectiveId() != "" {
+			objID := q.GetObjectiveId()
+			projID := q.GetProjectId()
+			if _, loaded := objSlugsByProj[projID]; !loaded && s != nil {
+				m := make(map[string]string)
+				if oResp, oErr := s.prov.ObjectiveClient().ListObjectives(s.ctx, connect.NewRequest(&flowsk_objective_pb.ListObjectivesRequest{
+					WorkspaceId: s.workspaceID.String(),
+					ActorId:     s.actorID.String(),
+					ProjectId:   &projID,
+					PageSize:    200,
+				})); oErr == nil {
+					for _, obj := range oResp.Msg.GetObjectives() {
+						m[obj.GetId()] = firstNonEmpty(obj.GetSlug(), slugifyIdentifier(obj.GetTitle()), obj.GetId())
+					}
+				}
+				objSlugsByProj[projID] = m
+			}
+			if m := objSlugsByProj[projID]; m != nil && m[objID] != "" {
+				objKey = m[objID]
+			} else {
+				objKey = objID
+			}
+		}
+		var taskKey string
+		if q.GetTaskId() != "" {
+			tid := q.GetTaskId()
+			if cached, ok := taskKeysByID[tid]; ok {
+				taskKey = cached
+			} else if s != nil {
+				if t, _, tErr := s.resolveRemoteTaskQuiet(tid); tErr == nil && t != nil {
+					taskKey = firstNonEmpty(t.GetIdentifier(), tid)
+				} else {
+					taskKey = tid
+				}
+				taskKeysByID[tid] = taskKey
+			} else {
+				taskKey = tid
+			}
+		}
+		var answeredAt *time.Time
+		if q.GetAnsweredAt() != nil && !q.GetAnsweredAt().AsTime().IsZero() {
+			ts := q.GetAnsweredAt().AsTime().UTC()
+			answeredAt = &ts
+		}
+		out = append(out, cli.QuestionView{
+			ID:           q.GetId(),
+			WorkspaceID:  q.GetWorkspaceId(),
+			ProjectID:    q.GetProjectId(),
+			Key:          q.GetIdentifier(),
+			ObjectiveKey: objKey,
+			TaskKey:      taskKey,
+			Title:        q.GetTitle(),
+			Context:      q.GetContext(),
+			Status:       status,
+			Priority:     int(q.GetPriorityRank()),
+			Answer:       q.GetAnswer(),
+			AskedBy:      askedBy,
+			AnsweredBy:   answeredBy,
+			AnsweredAt:   answeredAt,
+			CreatedAt:    q.GetCreatedAt().AsTime(),
+			UpdatedAt:    q.GetUpdatedAt().AsTime(),
+		})
+	}
+	return out
+}
+
+// =============================================================================
 // Protobuf -> CLI View Converters
 // =============================================================================
 
@@ -2127,6 +2622,17 @@ func isRemoteTaskTerminal(t *flowsk_task_pb.Task) bool {
 	}
 }
 
+func protoTimestampPtr(tsPB *timestamppb.Timestamp) *time.Time {
+	if tsPB == nil || !tsPB.IsValid() {
+		return nil
+	}
+	ts := tsPB.AsTime().UTC()
+	if ts.IsZero() {
+		return nil
+	}
+	return &ts
+}
+
 func protoTaskToSummaryCLI(t *flowsk_task_pb.Task) cli.TaskSummaryView {
 	if t == nil {
 		return cli.TaskSummaryView{}
@@ -2138,13 +2644,8 @@ func protoTaskToSummaryCLI(t *flowsk_task_pb.Task) cli.TaskSummaryView {
 		cat = canonicalCategoryForStatus(parsedSt)
 		state = displayWorkflowStateName(parsedSt)
 	}
-	var lastSignalAt *time.Time
-	if t.GetLastSignalAt() != nil {
-		ts := t.GetLastSignalAt().AsTime().UTC()
-		if !ts.IsZero() {
-			lastSignalAt = &ts
-		}
-	}
+	lastSignalAt := protoTimestampPtr(t.GetLastSignalAt())
+	leaseExpiresAt := protoTimestampPtr(t.GetClaimExpiresAt())
 	return cli.TaskSummaryView{
 		ID:             t.GetId(),
 		Key:            t.GetIdentifier(),
@@ -2154,6 +2655,7 @@ func protoTaskToSummaryCLI(t *flowsk_task_pb.Task) cli.TaskSummaryView {
 		Category:       cat,
 		Priority:       mapProtoPriorityToCLI(t.GetPriority()),
 		Holder:         t.GetClaimedByActorId(),
+		LeaseExpiresAt: leaseExpiresAt,
 		Labels:         append([]string(nil), t.GetTags()...),
 		Blocked:        cat == "blocked",
 		HasMarkdownDoc: t.GetHasMarkdownDoc(),
@@ -2166,13 +2668,8 @@ func protoCompactSummaryToCLI(s *flowsk_task_pb.CompactTaskSummary) cli.TaskSumm
 	if s == nil {
 		return cli.TaskSummaryView{}
 	}
-	var lastSignalAt *time.Time
-	if s.GetLastSignalAt() != nil {
-		ts := s.GetLastSignalAt().AsTime().UTC()
-		if !ts.IsZero() {
-			lastSignalAt = &ts
-		}
-	}
+	lastSignalAt := protoTimestampPtr(s.GetLastSignalAt())
+	leaseExpiresAt := protoTimestampPtr(s.GetClaimExpiresAt())
 	return cli.TaskSummaryView{
 		ID:             s.GetId(),
 		Key:            s.GetIdentifier(),
@@ -2182,6 +2679,7 @@ func protoCompactSummaryToCLI(s *flowsk_task_pb.CompactTaskSummary) cli.TaskSumm
 		Category:       protoCategoryToCLICategory(s.GetStateCategory()),
 		Priority:       mapProtoPriorityToCLI(s.GetPriority()),
 		Holder:         s.GetClaimedByActorId(),
+		LeaseExpiresAt: leaseExpiresAt,
 		Blocked:        s.GetIsBlocked(),
 		HasMarkdownDoc: s.GetHasMarkdownDoc(),
 		LastSignalAt:   lastSignalAt,

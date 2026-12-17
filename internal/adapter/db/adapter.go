@@ -17,9 +17,11 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
@@ -115,10 +117,37 @@ type AuditRepoProvider interface {
 	AuditRepository() audit.Repository
 }
 
+// QuestionRepoProvider is a single-method DI accessor exposing the dialect-backed
+// `question.Repository`.
+type QuestionRepoProvider interface {
+	QuestionRepository() question.Repository
+}
+
 // MigrationRunnerProvider is a single-method DI accessor exposing the dialect-specific
 // Goose `MigrationRunner`.
 type MigrationRunnerProvider interface {
 	Migrations() MigrationRunner
+}
+
+// TaskSearchMatch represents a single active task hit returned by an adapter-backed
+// full-text search query, pairing the matched task UUID with a normalized relevance
+// score where higher positive values indicate stronger matches.
+type TaskSearchMatch struct {
+	// TaskID is the UUID of the matching active task.
+	TaskID uuid.UUID
+
+	// Score is the relevance rank score (higher positive values rank first).
+	Score float64
+}
+
+// TaskFullTextSearcher is an optional repository extension interface for database
+// backends that support native full-text search and relevance ranking (for example,
+// SQLite FTS5 with weighted BM25 scoring).
+type TaskFullTextSearcher interface {
+	// SearchTasksFullText searches active tasks within workspaceID (optionally
+	// restricted to projectID) for all non-empty tokens in terms, returning matches
+	// ordered from most relevant to least relevant up to limit results.
+	SearchTasksFullText(ctx context.Context, workspaceID uuid.UUID, projectID *uuid.UUID, terms []string, limit int) ([]TaskSearchMatch, error)
 }
 
 // DatabaseConnection composes the fine-grained repository and transaction manager
@@ -131,6 +160,7 @@ type DatabaseConnection interface {
 	ObjectiveRepoProvider
 	TaskRepoProvider
 	AuditRepoProvider
+	QuestionRepoProvider
 	MigrationRunnerProvider
 }
 

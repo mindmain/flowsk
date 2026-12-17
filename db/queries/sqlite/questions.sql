@@ -1,0 +1,196 @@
+-- SQLite queries for workspace- and project-scoped open questions.
+-- All queries strictly enforce workspace_id tenant isolation and soft-delete safety (deleted_at IS NULL).
+
+-- NextQuestionSequenceNumber returns the next 1-based monotonic sequence number for minting a project question identifier (e.g. "FLW-Q12").
+-- Considers all historical rows (including soft-deleted ones) so question keys are never reused.
+-- name: NextQuestionSequenceNumber :one
+SELECT CAST(COALESCE(MAX(sequence_number), 0) + 1 AS INTEGER) AS next_seq
+FROM questions
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND project_id = sqlc.arg('project_id');
+
+-- CreateQuestion inserts a new question record within a project and returns the persisted row.
+-- name: CreateQuestion :one
+INSERT INTO questions (
+    id,
+    workspace_id,
+    project_id,
+    objective_id,
+    task_id,
+    sequence_number,
+    identifier,
+    title,
+    context,
+    status,
+    priority_rank,
+    answer,
+    asked_by_actor_id,
+    answered_by_actor_id,
+    answered_at
+) VALUES (
+    sqlc.arg('id'),
+    sqlc.arg('workspace_id'),
+    sqlc.arg('project_id'),
+    sqlc.narg('objective_id'),
+    sqlc.narg('task_id'),
+    sqlc.arg('sequence_number'),
+    sqlc.arg('identifier'),
+    sqlc.arg('title'),
+    sqlc.arg('context'),
+    sqlc.arg('status'),
+    sqlc.arg('priority_rank'),
+    sqlc.arg('answer'),
+    sqlc.narg('asked_by_actor_id'),
+    sqlc.narg('answered_by_actor_id'),
+    sqlc.narg('answered_at')
+)
+RETURNING *;
+
+-- GetQuestionByID retrieves a single active question within an active project by its UUID string.
+-- name: GetQuestionByID :one
+SELECT q.*
+FROM questions q
+WHERE q.workspace_id = sqlc.arg('workspace_id')
+  AND q.id = sqlc.arg('id')
+  AND q.deleted_at IS NULL
+  AND EXISTS (
+      SELECT 1
+      FROM projects p
+      WHERE p.id = q.project_id
+        AND p.workspace_id = q.workspace_id
+        AND p.deleted_at IS NULL
+  );
+
+-- GetQuestionByIdentifier retrieves a single active question within an active project by its compact key (e.g. "FLW-Q12").
+-- name: GetQuestionByIdentifier :one
+SELECT q.*
+FROM questions q
+WHERE q.workspace_id = sqlc.arg('workspace_id')
+  AND q.identifier = sqlc.arg('identifier')
+  AND q.deleted_at IS NULL
+  AND EXISTS (
+      SELECT 1
+      FROM projects p
+      WHERE p.id = q.project_id
+        AND p.workspace_id = q.workspace_id
+        AND p.deleted_at IS NULL
+  );
+
+-- ListQuestions returns active questions across active workspace projects with optional filters
+-- for project, objective, task, status, and case-insensitive substring search.
+-- name: ListQuestions :many
+SELECT q.*
+FROM questions q
+JOIN projects p
+    ON p.id = q.project_id
+   AND p.workspace_id = q.workspace_id
+   AND p.deleted_at IS NULL
+WHERE q.workspace_id = sqlc.arg('workspace_id')
+  AND q.deleted_at IS NULL
+  AND (q.project_id = sqlc.narg('project_id') OR sqlc.narg('project_id') IS NULL)
+  AND (q.objective_id = sqlc.narg('objective_id') OR sqlc.narg('objective_id') IS NULL)
+  AND (q.task_id = sqlc.narg('task_id') OR sqlc.narg('task_id') IS NULL)
+  AND (q.status = sqlc.narg('status') OR sqlc.narg('status') IS NULL)
+  AND (
+      CAST(sqlc.narg('search_query') AS TEXT) IS NULL
+      OR instr(lower(q.identifier), lower(CAST(sqlc.narg('search_query') AS TEXT))) > 0
+      OR instr(lower(q.title), lower(CAST(sqlc.narg('search_query') AS TEXT))) > 0
+      OR instr(lower(q.context), lower(CAST(sqlc.narg('search_query') AS TEXT))) > 0
+      OR instr(lower(q.answer), lower(CAST(sqlc.narg('search_query') AS TEXT))) > 0
+  )
+ORDER BY
+    CASE q.status
+        WHEN 'open' THEN 0
+        WHEN 'answered' THEN 1
+        ELSE 2
+    END ASC,
+    CASE WHEN q.priority_rank = 0 THEN 5 ELSE q.priority_rank END ASC,
+    q.sequence_number ASC,
+    q.id ASC;
+
+-- UpdateQuestion performs an atomic update on mutable metadata and nullable objective/task links of an active question.
+-- name: UpdateQuestion :one
+UPDATE questions
+SET
+    objective_id = sqlc.narg('objective_id'),
+    task_id = sqlc.narg('task_id'),
+    title = COALESCE(sqlc.narg('title'), title),
+    context = COALESCE(sqlc.narg('context'), context),
+    priority_rank = COALESCE(sqlc.narg('priority_rank'), priority_rank),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND id = sqlc.arg('id')
+  AND deleted_at IS NULL
+RETURNING *;
+
+-- AnswerQuestion transitions an active question to 'answered' and records the authoritative answer and resolver metadata.
+-- name: AnswerQuestion :one
+UPDATE questions
+SET
+    status = 'answered',
+    answer = sqlc.arg('answer'),
+    answered_by_actor_id = sqlc.narg('answered_by_actor_id'),
+    answered_at = COALESCE(sqlc.narg('answered_at'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND id = sqlc.arg('id')
+  AND deleted_at IS NULL
+RETURNING *;
+
+-- ReopenQuestion transitions an active question back to 'open', clears answer resolution metadata, and optionally updates context.
+-- name: ReopenQuestion :one
+UPDATE questions
+SET
+    status = 'open',
+    answer = '',
+    context = COALESCE(sqlc.narg('context'), context),
+    answered_by_actor_id = NULL,
+    answered_at = NULL,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND id = sqlc.arg('id')
+  AND deleted_at IS NULL
+RETURNING *;
+
+-- DismissQuestion transitions an active question to 'dismissed' and records the dismissal rationale and actor metadata.
+-- name: DismissQuestion :one
+UPDATE questions
+SET
+    status = 'dismissed',
+    answer = sqlc.arg('answer'),
+    answered_by_actor_id = sqlc.narg('answered_by_actor_id'),
+    answered_at = COALESCE(sqlc.narg('answered_at'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND id = sqlc.arg('id')
+  AND deleted_at IS NULL
+RETURNING *;
+
+-- SoftDeleteQuestion marks an active question within a workspace as soft-deleted.
+-- name: SoftDeleteQuestion :execrows
+UPDATE questions
+SET
+    deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND id = sqlc.arg('id')
+  AND deleted_at IS NULL;
+
+-- SoftDeleteQuestionsByProject soft-deletes all active questions belonging to a project.
+-- name: SoftDeleteQuestionsByProject :exec
+UPDATE questions
+SET
+    deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND project_id = sqlc.arg('project_id')
+  AND deleted_at IS NULL;
+
+-- CountOpenQuestionsByProject returns the number of active open questions inside a workspace project.
+-- name: CountOpenQuestionsByProject :one
+SELECT CAST(COUNT(*) AS INTEGER) AS open_count
+FROM questions
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND project_id = sqlc.arg('project_id')
+  AND status = 'open'
+  AND deleted_at IS NULL;

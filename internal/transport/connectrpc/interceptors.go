@@ -5,9 +5,11 @@ package connectrpc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
+	"buf.build/go/protovalidate"
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
@@ -187,8 +189,7 @@ func NewAuthContextInterceptor(resolver IdentityResolver) connect.UnaryIntercept
 }
 
 // ProtoValidator abstracts structural Protobuf request validation backed by
-// `github.com/bufbuild/protovalidate-go` (`*protovalidate.Validator` satisfies this
-// interface directly via structural typing) or custom test validators, complementing
+// `buf.build/go/protovalidate` or custom test validators, complementing
 // `connectrpc.com/validate` interceptors.
 type ProtoValidator interface {
 	// Validate evaluates `buf.validate` CEL/field constraints on msg, returning nil
@@ -204,19 +205,32 @@ func (fn ProtoValidatorFunc) Validate(msg proto.Message) error {
 	return fn(msg)
 }
 
+// NewProtoValidator constructs a `ProtoValidator` backed by `protovalidate.New()`
+// that enforces all `buf.validate` rules generated on Flowsk Protobuf contracts.
+func NewProtoValidator() (ProtoValidator, error) {
+	v, err := protovalidate.New()
+	if err != nil {
+		return nil, fmt.Errorf("connectrpc.NewProtoValidator: %w", err)
+	}
+	return ProtoValidatorFunc(func(msg proto.Message) error {
+		return v.Validate(msg)
+	}), nil
+}
+
 // NewValidationInterceptor constructs a Connect unary interceptor that enforces
 // Protobuf request schema constraints before any handler or domain service executes.
 //
 // Contract:
-//   - Accepts any `ProtoValidator` implementation (including `protovalidate.Validator`
-//     from `github.com/bufbuild/protovalidate-go`); callers may also pass
+//   - Accepts any `ProtoValidator` implementation (including `NewProtoValidator()` backed by
+//     `buf.build/go/protovalidate`); callers may also pass
 //     `connectrpc.com/validate.NewInterceptor()` directly in `connect.WithInterceptors(...)`.
 //   - Rejects non-Protobuf or nil request payloads with `connect.CodeInvalidArgument`.
-//   - Translates constraint violations into `connect.CodeInvalidArgument` without
-//     invoking downstream handlers.
+//   - Wraps constraint violations into `errs.Validation` and translates via `MapDomainError`
+//     to `connect.CodeInvalidArgument` without invoking downstream handlers.
 func NewValidationInterceptor(validator ProtoValidator) connect.UnaryInterceptorFunc {
 	return connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
 		return connect.UnaryFunc(func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			const op = "connectrpc.NewValidationInterceptor"
 			if err := ctx.Err(); err != nil {
 				return nil, MapDomainError(err)
 			}
@@ -226,16 +240,47 @@ func NewValidationInterceptor(validator ProtoValidator) connect.UnaryInterceptor
 
 			raw := req.Any()
 			if raw == nil {
-				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("request message must not be nil"))
+				return nil, MapDomainError(errs.Validation(op, "request message must not be nil"))
 			}
 			msg, ok := raw.(proto.Message)
 			if !ok {
-				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("request payload is not a protobuf message"))
+				return nil, MapDomainError(errs.Validation(op, "request payload is not a protobuf message"))
 			}
 			if err := validator.Validate(msg); err != nil {
-				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New(err.Error()))
+				return nil, MapDomainError(validationErrorToDomain(op, err))
 			}
 			return next(ctx, req)
 		})
 	})
+}
+
+func validationErrorToDomain(op string, err error) error {
+	var valErr *protovalidate.ValidationError
+	if errors.As(err, &valErr) && valErr != nil && len(valErr.Violations) > 0 {
+		violations := make([]errs.FieldViolation, 0, len(valErr.Violations))
+		for _, v := range valErr.Violations {
+			if v == nil {
+				continue
+			}
+			var field, desc string
+			if v.Proto != nil {
+				field = protovalidate.FieldPathString(v.Proto.GetField())
+				desc = strings.TrimSpace(v.Proto.GetMessage())
+			}
+			if desc == "" {
+				desc = strings.TrimSpace(v.String())
+			}
+			if desc == "" {
+				desc = "constraint violation"
+			}
+			violations = append(violations, errs.FieldViolation{
+				Field:       field,
+				Description: desc,
+			})
+		}
+		if len(violations) > 0 {
+			return errs.Validation(op, "request validation failed", violations...)
+		}
+	}
+	return errs.Validation(op, err.Error())
 }

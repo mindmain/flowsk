@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +20,11 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+	"github.com/google/uuid"
+	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
+	flowsk_task_pb "github.com/mindmain/flowsk/gen/go/flowsk/task/v1"
+	"github.com/mindmain/flowsk/internal/adapter/client"
 	"github.com/mindmain/flowsk/internal/app"
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/transport/mcp"
@@ -583,4 +589,303 @@ func TestDualModeParityObjectivesTasksAuditMigrateAndMCPBridge(t *testing.T) {
 func jsonNumberString(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// TestLiveServerProtoValidationQuestionLifecycleAndMCPBridge verifies that the
+// live ConnectRPC server enforces runtime protovalidate constraints alongside
+// auth precedence and provides full Local vs. Remote QuestionClient & Digest parity.
+func TestLiveServerProtoValidationQuestionLifecycleAndMCPBridge(t *testing.T) {
+	tmpDir := t.TempDir()
+	srvDB := filepath.Join(tmpDir, "srv-questions.db")
+	localHome := filepath.Join(tmpDir, "local-home")
+	remoteHome := filepath.Join(tmpDir, "remote-home")
+	token := "proto-validation-test-token"
+
+	addr := allocateLoopbackAddr(t)
+	srvURL := "http://" + addr
+
+	srvRT := app.NewRuntime()
+	t.Cleanup(func() { _ = srvRT.Close() })
+	srvCtx, stopSrv := context.WithCancel(context.Background())
+	defer stopSrv()
+
+	srvErrCh := make(chan error, 1)
+	go func() {
+		cmd := cli.NewRootCommand(srvRT.CLIDependencies())
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetArgs([]string{
+			"serve",
+			"--listen", addr,
+			"--db-driver", "sqlite",
+			"--db-dsn", srvDB,
+			"--volume-dir", filepath.Join(tmpDir, "srv-vol"),
+			"--auth-token", token,
+		})
+		srvErrCh <- cmd.ExecuteContext(srvCtx)
+	}()
+	waitHealthy(t, srvURL)
+
+	// 1. Auth must still take precedence over validation for unauthenticated `{}`.
+	unauthProv, err := client.NewValidatedProvider(client.Config{
+		BaseURL:   srvURL,
+		AuthToken: "wrong-token",
+	})
+	if err != nil {
+		t.Fatalf("NewValidatedProvider (unauth): %v", err)
+	}
+	_, unauthErr := unauthProv.QuestionClient().ListQuestions(context.Background(), connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{}))
+	var connectErr *connect.Error
+	if !errors.As(unauthErr, &connectErr) || connectErr.Code() != connect.CodeUnauthenticated {
+		t.Fatalf("expected CodeUnauthenticated for invalid token, got %v", unauthErr)
+	}
+
+	// 2. Authenticated invalid Protobuf payloads must fail with CodeInvalidArgument via protovalidate.
+	validProv, err := client.NewValidatedProvider(client.Config{
+		BaseURL:     srvURL,
+		AuthToken:   token,
+		WorkspaceID: "default",
+		ActorHandle: "validator-tester",
+		ActorKind:   "agent",
+	})
+	if err != nil {
+		t.Fatalf("NewValidatedProvider (auth): %v", err)
+	}
+	_, badWSErr := validProv.QuestionClient().CreateQuestion(context.Background(), connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: "not-a-uuid",
+		ActorId:     uuid.NewString(),
+		ProjectId:   uuid.NewString(),
+		Title:       "Invalid workspace payload",
+	}))
+	if !errors.As(badWSErr, &connectErr) || connectErr.Code() != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument for non-UUID workspace_id on QuestionService, got %v", badWSErr)
+	}
+
+	invalidPrio := int32(5)
+	_, badPrioErr := validProv.QuestionClient().CreateQuestion(context.Background(), connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId:  uuid.NewString(),
+		ActorId:      uuid.NewString(),
+		ProjectId:    uuid.NewString(),
+		Title:        "Out of range priority",
+		PriorityRank: &invalidPrio,
+	}))
+	if !errors.As(badPrioErr, &connectErr) || connectErr.Code() != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument for priority_rank=5, got %v", badPrioErr)
+	}
+
+	_, badTaskListErr := validProv.TaskClient().ListTasks(context.Background(), connect.NewRequest(&flowsk_task_pb.ListTasksRequest{
+		WorkspaceId: "not-a-uuid",
+		ActorId:     uuid.NewString(),
+	}))
+	if !errors.As(badTaskListErr, &connectErr) || connectErr.Code() != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument for non-UUID workspace_id on TaskService, got %v", badTaskListErr)
+	}
+
+	// 3. Full QuestionClient lifecycle & Digest parity across Local and Remote modes.
+	runQuestionSuite := func(t *testing.T, rt *app.Runtime, baseOpts cli.GlobalOptions, projKey string, extraFlags ...string) {
+		t.Helper()
+		execCLI := func(args ...string) string {
+			full := append([]string{"--format", "json"}, extraFlags...)
+			full = append(full, args...)
+			return runCLI(t, rt, full...)
+		}
+		_ = execCLI("project", "create", projKey, "--name", "Question Parity Project")
+		_ = execCLI("--project", projKey, "goal", "create", "Auth Spec", "--kind", "goal", "--slug", "auth-spec")
+		_ = execCLI("--project", projKey, "task", "create", "Clarify JWT rotation", "--objective", "auth-spec", "--priority", "1")
+
+		ctx := cli.WithGlobalOptions(context.Background(), baseOpts)
+		qClient := rt.CLIDependencies().QuestionClient()
+		taskClient := rt.CLIDependencies().TaskClient()
+
+		// CreateQuestion with Objective & Task links.
+		q1, qErr := qClient.CreateQuestion(ctx, cli.CreateQuestionInput{
+			Workspace: "default",
+			Project:   projKey,
+			Objective: "auth-spec",
+			Task:      projKey + "-1",
+			Title:     "Should tokens rotate on refresh?",
+			Context:   "Option A: rolling refresh tokens; Option B: fixed TTL.",
+			Priority:  1,
+			Actor:     "agent-qa",
+		})
+		if qErr != nil {
+			t.Fatalf("CreateQuestion q1: %v", qErr)
+		}
+		if q1.Key != projKey+"-Q1" || q1.Status != "open" || q1.Priority != 1 || q1.ObjectiveKey != "auth-spec" || q1.TaskKey != projKey+"-1" {
+			t.Fatalf("unexpected q1 after create: %+v", q1)
+		}
+
+		q2, qErr := qClient.CreateQuestion(ctx, cli.CreateQuestionInput{
+			Workspace: "default",
+			Project:   projKey,
+			Title:     "Keep zero-dependency local DB default?",
+			Priority:  3,
+			Actor:     "agent-qa",
+		})
+		if qErr != nil {
+			t.Fatalf("CreateQuestion q2: %v", qErr)
+		}
+
+		// ListQuestions filtering & pagination.
+		filtered, fErr := qClient.ListQuestions(ctx, cli.ListQuestionsInput{
+			Workspace: "default",
+			Project:   projKey,
+			Objective: "auth-spec",
+			Task:      projKey + "-1",
+			Status:    "open",
+			Query:     "rotate",
+			Limit:     10,
+		})
+		if fErr != nil || len(filtered.Items) != 1 || filtered.Items[0].Key != q1.Key {
+			t.Fatalf("ListQuestions filtered: err=%v res=%+v", fErr, filtered)
+		}
+
+		page1, p1Err := qClient.ListQuestions(ctx, cli.ListQuestionsInput{
+			Workspace: "default",
+			Project:   projKey,
+			Limit:     1,
+		})
+		if p1Err != nil || len(page1.Items) != 1 || page1.NextCursor == "" {
+			t.Fatalf("ListQuestions page 1: err=%v res=%+v", p1Err, page1)
+		}
+		page2, p2Err := qClient.ListQuestions(ctx, cli.ListQuestionsInput{
+			Workspace: "default",
+			Project:   projKey,
+			Limit:     1,
+			Cursor:    page1.NextCursor,
+		})
+		if p2Err != nil || len(page2.Items) != 1 || page2.Items[0].Key == page1.Items[0].Key {
+			t.Fatalf("ListQuestions page 2: err=%v res=%+v (page1=%+v)", p2Err, page2, page1)
+		}
+
+		// GetQuestion by Key and UUID.
+		byKey, gErr := qClient.GetQuestion(ctx, "default", q1.Key)
+		if gErr != nil || byKey.ID != q1.ID {
+			t.Fatalf("GetQuestion by key: err=%v got=%+v", gErr, byKey)
+		}
+		byID, gErr := qClient.GetQuestion(ctx, "default", q1.ID)
+		if gErr != nil || byID.Key != q1.Key {
+			t.Fatalf("GetQuestion by UUID: err=%v got=%+v", gErr, byID)
+		}
+
+		// UpdateQuestion: test Priority=0 ("none") preservation and detaching Task via "".
+		newTitle := "Should refresh tokens rotate strictly?"
+		newCtx := "Updated options after threat model review."
+		newPrio := 0
+		emptyTask := ""
+		updated, uErr := qClient.UpdateQuestion(ctx, cli.UpdateQuestionInput{
+			Workspace: "default",
+			Project:   projKey,
+			Question:  q1.Key,
+			Title:     &newTitle,
+			Context:   &newCtx,
+			Priority:  &newPrio,
+			Task:      &emptyTask,
+			Actor:     "agent-qa",
+		})
+		if uErr != nil {
+			t.Fatalf("UpdateQuestion: %v", uErr)
+		}
+		if updated.Title != newTitle || updated.Context != newCtx || updated.Priority != 0 || updated.TaskKey != "" {
+			t.Fatalf("unexpected updated question: %+v", updated)
+		}
+
+		// Digest must surface both open questions.
+		dig1, dErr := taskClient.Digest(ctx, cli.TaskDigestInput{
+			Workspace: "default",
+			Project:   projKey,
+			Limit:     10,
+		})
+		if dErr != nil || dig1.OpenQuestionsCount != 2 || len(dig1.OpenQuestions) != 2 {
+			t.Fatalf("expected 2 open questions in Digest, err=%v got count=%d items=%+v", dErr, dig1.OpenQuestionsCount, dig1.OpenQuestions)
+		}
+
+		// AnswerQuestion -> Digest open count drops to 1.
+		answered, aErr := qClient.AnswerQuestion(ctx, cli.AnswerQuestionInput{
+			Workspace: "default",
+			Project:   projKey,
+			Question:  q1.Key,
+			Answer:    "Yes, rotate on every use with reuse detection.",
+			Actor:     "human-lead",
+		})
+		if aErr != nil {
+			t.Fatalf("AnswerQuestion: %v", aErr)
+		}
+		if answered.Status != "answered" || answered.Answer == "" || answered.AnsweredBy != "human-lead" || answered.AnsweredAt == nil {
+			t.Fatalf("unexpected answered question: %+v", answered)
+		}
+
+		dig2, dErr := taskClient.Digest(ctx, cli.TaskDigestInput{
+			Workspace: "default",
+			Project:   projKey,
+			Limit:     10,
+		})
+		if dErr != nil || dig2.OpenQuestionsCount != 1 || len(dig2.OpenQuestions) != 1 || dig2.OpenQuestions[0].Key != q2.Key {
+			t.Fatalf("expected only q2 in Digest after answering q1, err=%v got=%+v", dErr, dig2)
+		}
+
+		// ReopenQuestion -> open again.
+		reopened, rErr := qClient.ReopenQuestion(ctx, cli.ReopenQuestionInput{
+			Workspace: "default",
+			Project:   projKey,
+			Question:  q1.Key,
+			Note:      "Check grace window requirements",
+			Actor:     "agent-qa",
+		})
+		if rErr != nil || reopened.Status != "open" {
+			t.Fatalf("ReopenQuestion: err=%v got=%+v", rErr, reopened)
+		}
+
+		// DismissQuestion -> dismissed.
+		dismissed, dmErr := qClient.DismissQuestion(ctx, cli.DismissQuestionInput{
+			Workspace: "default",
+			Project:   projKey,
+			Question:  q2.Key,
+			Reason:    "Covered by AD-12",
+			Actor:     "human-lead",
+		})
+		if dmErr != nil || dismissed.Status != "dismissed" || dismissed.Answer != "Covered by AD-12" {
+			t.Fatalf("DismissQuestion: err=%v got=%+v", dmErr, dismissed)
+		}
+
+		// DeleteQuestion -> soft-deleted, GetQuestion must fail.
+		delRes, delErr := qClient.DeleteQuestion(ctx, cli.DeleteQuestionInput{
+			Workspace: "default",
+			Project:   projKey,
+			Question:  q2.Key,
+			Actor:     "human-lead",
+		})
+		if delErr != nil || delRes.DeletedQuestionID != q2.ID || delRes.DeletedKey != q2.Key {
+			t.Fatalf("DeleteQuestion: err=%v got=%+v", delErr, delRes)
+		}
+		if _, afterDelErr := qClient.GetQuestion(ctx, "default", q2.Key); afterDelErr == nil {
+			t.Fatalf("expected GetQuestion for deleted %s to fail", q2.Key)
+		}
+	}
+
+	t.Run("local_mode", func(t *testing.T) {
+		t.Setenv("FLOWSK_HOME", localHome)
+		localRT := app.NewRuntime()
+		t.Cleanup(func() { _ = localRT.Close() })
+		runQuestionSuite(t, localRT, cli.GlobalOptions{
+			DBPath:    filepath.Join(localHome, "flowsk.db"),
+			Workspace: "default",
+		}, "QLOC")
+	})
+
+	t.Run("remote_mode", func(t *testing.T) {
+		t.Setenv("FLOWSK_HOME", remoteHome)
+		remoteRT := app.NewRuntime()
+		t.Cleanup(func() { _ = remoteRT.Close() })
+		runQuestionSuite(t, remoteRT, cli.GlobalOptions{
+			ServerURL: srvURL,
+			AuthToken: token,
+			Workspace: "default",
+		}, "QREM", "--server-url", srvURL, "--auth-token", token)
+	})
+
+	stopSrv()
+	if sErr := <-srvErrCh; sErr != nil {
+		t.Fatalf("flowsk serve shutdown error: %v", sErr)
+	}
 }

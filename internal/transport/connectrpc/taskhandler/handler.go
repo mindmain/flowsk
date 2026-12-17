@@ -1025,7 +1025,9 @@ func (h *Handler) ListTaskComments(
 	kindFilter := req.Msg.GetKindFilter()
 	filtered := make([]task.TaskComment, 0, len(comments))
 	for _, c := range comments {
-		if kindFilter != flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_UNSPECIFIED && c.Kind.ToProto() != kindFilter {
+		if kindFilter != flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_UNSPECIFIED &&
+			c.Kind.ToProto() != kindFilter &&
+			(kindFilter != flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_RESOLUTION || c.Kind != task.CommentKindDecision) {
 			continue
 		}
 		filtered = append(filtered, c)
@@ -1377,12 +1379,12 @@ func (h *Handler) InspectOrphanResources(
 		return nil, connectrpc.MapDomainError(err)
 	}
 	return connect.NewResponse(&flowsk_task_pb.InspectOrphanResourcesResponse{
-		OrphanTaskFilesCount:    rep.OrphanTaskFilesCount,
-		MissingTaskFilesCount:   rep.MissingTaskFilesCount,
-		OrphanProjectFilesCount: rep.OrphanProjectFilesCount,
+		OrphanTaskFilesCount:     rep.OrphanTaskFilesCount,
+		MissingTaskFilesCount:    rep.MissingTaskFilesCount,
+		OrphanProjectFilesCount:  rep.OrphanProjectFilesCount,
 		MissingProjectFilesCount: rep.MissingProjectFilesCount,
-		TotalIssues:             rep.TotalIssues,
-		IssueSummaries:          append([]string(nil), rep.IssueSummaries...),
+		TotalIssues:              rep.TotalIssues,
+		IssueSummaries:           append([]string(nil), rep.IssueSummaries...),
 	}), nil
 }
 
@@ -1567,7 +1569,8 @@ func parseCommentKind(op string, k flowsk_task_pb.TaskCommentKind) (task.Comment
 		return task.CommentKindBlocker, nil
 	case flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_HANDOFF:
 		return task.CommentKindHandoff, nil
-	case flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_RESOLUTION:
+	case flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_DECISION,
+		flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_RESOLUTION:
 		return task.CommentKindDecision, nil
 	default:
 		return "", errs.Validation(op, "invalid comment kind", errs.FieldViolation{

@@ -108,18 +108,22 @@ func (h *taskHandler) newCreateSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task create context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			title := strings.TrimSpace(args[0])
 			if title == "" {
 				return errors.New("task title must not be empty")
+			}
+			normKind, err := validateTaskKind(kind)
+			if err != nil {
+				return err
 			}
 			if priority < 0 || priority > 4 {
 				return fmt.Errorf("--priority must be between 0 and 4, got %d", priority)
 			}
 			if estimate < 0 {
 				return fmt.Errorf("--estimate must be >= 0, got %d", estimate)
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, "")
 			if err != nil {
@@ -129,7 +133,7 @@ func (h *taskHandler) newCreateSubcommand() *cobra.Command {
 				Workspace:   ws,
 				Project:     proj,
 				Title:       title,
-				Kind:        strings.ToLower(strings.TrimSpace(kind)),
+				Kind:        normKind,
 				ExternalID:  strings.TrimSpace(externalID),
 				Description: strings.TrimSpace(description),
 				Objective:   strings.TrimSpace(objective),
@@ -195,25 +199,18 @@ func (h *taskHandler) newListSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task list context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			if limit <= 0 {
 				return fmt.Errorf("--limit must be > 0, got %d", limit)
 			}
 			if cmd.Flags().Changed("priority") && (priority < 0 || priority > 4) {
 				return fmt.Errorf("--priority must be between 0 and 4, got %d", priority)
 			}
-			effState := strings.TrimSpace(state)
-			switch {
-			case onlyArchived && effState == "":
-				effState = "archived"
-			case onlyDone && effState == "":
-				effState = "done"
-			case onlyInProg && effState == "":
-				effState = "in_progress"
-			case onlyTodo && effState == "":
-				effState = "todo"
+			effState, err := resolveExclusiveStateFilter(state, onlyDone, onlyInProg, onlyTodo, onlyArchived)
+			if err != nil {
+				return err
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, "")
 			if err != nil {
@@ -279,12 +276,12 @@ func (h *taskHandler) newGetSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task get context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			tv, err := h.client.GetTask(ctx, GetTaskInput{
@@ -332,17 +329,11 @@ func (h *taskHandler) newUpdateSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task update context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
 			}
-			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			in := UpdateTaskInput{
-				Workspace:    ws,
-				Project:      proj,
 				Task:         ref,
 				AddLabels:    cleanStringSlice(addLabels),
 				RemoveLabels: cleanStringSlice(removeLabels),
@@ -351,6 +342,9 @@ func (h *taskHandler) newUpdateSubcommand() *cobra.Command {
 			changed := len(in.AddLabels) > 0 || len(in.RemoveLabels) > 0
 			if cmd.Flags().Changed("title") {
 				v := strings.TrimSpace(title)
+				if v == "" {
+					return errors.New("--title must not be empty")
+				}
 				in.Title = &v
 				changed = true
 			}
@@ -403,6 +397,12 @@ func (h *taskHandler) newUpdateSubcommand() *cobra.Command {
 			if !changed {
 				return errors.New("at least one task update flag must be specified")
 			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			in.Workspace = ws
+			in.Project = proj
 			tv, err := h.client.UpdateTask(ctx, in)
 			if err != nil {
 				return err
@@ -439,13 +439,13 @@ func (h *taskHandler) newMoveSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task move context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			targetState := strings.TrimSpace(args[1])
 			if ref == "" || targetState == "" {
 				return errors.New("both task identifier and target state are required")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			tv, err := h.client.MoveTask(ctx, MoveTaskInput{
@@ -481,12 +481,12 @@ func (h *taskHandler) newDoneSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task done context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			tv, err := h.client.MoveTask(ctx, MoveTaskInput{
@@ -523,19 +523,19 @@ func (h *taskHandler) newClaimSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task claim context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
-			actor := strings.TrimSpace(h.opts.Actor)
-			if actor == "" {
-				return errors.New("--actor (or FLOWSK_ACTOR) is required when claiming a task")
-			}
 			if leaseTTL <= 0 {
 				return fmt.Errorf("--lease-ttl must be > 0, got %s", leaseTTL)
 			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			actor := strings.TrimSpace(h.opts.Actor)
+			if actor == "" {
+				return errors.New("--actor (or FLOWSK_ACTOR) is required when claiming a task")
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			tv, err := h.client.ClaimTask(ctx, ClaimTaskInput{
@@ -573,12 +573,12 @@ func (h *taskHandler) newReleaseSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task release context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			tv, err := h.client.ReleaseTask(ctx, ReleaseTaskInput{
@@ -617,9 +617,6 @@ func (h *taskHandler) newBlockSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task block context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
@@ -628,6 +625,9 @@ func (h *taskHandler) newBlockSubcommand() *cobra.Command {
 			trimmedReason := strings.TrimSpace(reason)
 			if len(by) == 0 && trimmedReason == "" {
 				return errors.New("specify at least --by or --reason when blocking a task")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			tv, err := h.client.BlockTask(ctx, BlockTaskInput{
@@ -665,12 +665,12 @@ func (h *taskHandler) newUnblockSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task unblock context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			tv, err := h.client.UnblockTask(ctx, UnblockTaskInput{
@@ -710,9 +710,6 @@ func (h *taskHandler) newCommentSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task comment context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
@@ -721,9 +718,12 @@ func (h *taskHandler) newCommentSubcommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			body, err := readExclusiveTextInput(cmd.InOrStdin(), message, "", fromStdin, "comment")
+			body, err := readExclusiveFlagTextInput(cmd, "message", message, "", fromStdin, "comment")
 			if err != nil {
 				return err
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			cv, err := h.client.AddComment(ctx, AddCommentInput{
@@ -762,15 +762,15 @@ func (h *taskHandler) newCommentsSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task comments context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			if limit <= 0 {
 				return fmt.Errorf("--limit must be > 0, got %d", limit)
 			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			res, err := h.client.ListComments(ctx, ListCommentsInput{
@@ -809,17 +809,15 @@ func (h *taskHandler) newNextSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task next context canceled: %w", err)
 			}
+			if claim && leaseTTL <= 0 {
+				return fmt.Errorf("--lease-ttl must be > 0, got %s", leaseTTL)
+			}
 			if h.client == nil {
 				return ErrNotImplemented
 			}
 			actor := strings.TrimSpace(h.opts.Actor)
-			if claim {
-				if actor == "" {
-					return errors.New("--actor (or FLOWSK_ACTOR) is required when --claim is set")
-				}
-				if leaseTTL <= 0 {
-					return fmt.Errorf("--lease-ttl must be > 0, got %s", leaseTTL)
-				}
+			if claim && actor == "" {
+				return errors.New("--actor (or FLOWSK_ACTOR) is required when --claim is set")
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, "")
 			if err != nil {
@@ -865,11 +863,11 @@ func (h *taskHandler) newDigestSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task digest context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			if limit <= 0 {
 				return fmt.Errorf("--limit must be > 0, got %d", limit)
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, "")
 			if err != nil {
@@ -913,29 +911,34 @@ func (h *taskHandler) newDocSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task doc context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
 			}
+			setChanged := cmd.Flags().Changed("set")
+			if clearDoc && (setChanged || fromStdin) {
+				return errors.New("--clear cannot be combined with --set or --stdin")
+			}
+			var body string
+			if !clearDoc && (setChanged || fromStdin) {
+				var rErr error
+				body, rErr = readExclusiveFlagTextInput(cmd, "set", setMarkdown, "", fromStdin, "markdown")
+				if rErr != nil {
+					return rErr
+				}
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
 			ws, _ := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			if clearDoc {
-				if cmd.Flags().Changed("set") || fromStdin {
-					return errors.New("--clear cannot be combined with --set or --stdin")
-				}
 				res, dErr := h.client.DeleteTaskMarkdown(ctx, ws, ref, strings.TrimSpace(h.opts.Actor))
 				if dErr != nil {
 					return dErr
 				}
 				return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, res)
 			}
-			if cmd.Flags().Changed("set") || fromStdin {
-				body, rErr := readExclusiveTextInput(cmd.InOrStdin(), setMarkdown, "", fromStdin, "markdown")
-				if rErr != nil {
-					return rErr
-				}
+			if setChanged || fromStdin {
 				res, pErr := h.client.PutTaskMarkdown(ctx, ws, ref, strings.TrimSpace(h.opts.Actor), body)
 				if pErr != nil {
 					return pErr
@@ -969,12 +972,12 @@ func (h *taskHandler) newArchiveSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("task archive context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("task identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			tv, err := h.client.MoveTask(ctx, MoveTaskInput{
@@ -1028,6 +1031,44 @@ func cleanStringSlice(in []string) []string {
 		}
 	}
 	return out
+}
+
+func validateTaskKind(kind string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(kind))
+	switch norm {
+	case "", "epic", "feature", "bug", "chore", "research", "task", "issue":
+		return norm, nil
+	default:
+		return "", fmt.Errorf("invalid task --kind %q: must be epic, feature, bug, chore, or research", kind)
+	}
+}
+
+func resolveExclusiveStateFilter(explicit string, done, inProg, todo, archived bool) (string, error) {
+	eff := strings.TrimSpace(explicit)
+	count := 0
+	if eff != "" {
+		count++
+	}
+	if done {
+		count++
+		eff = "done"
+	}
+	if inProg {
+		count++
+		eff = "in_progress"
+	}
+	if todo {
+		count++
+		eff = "todo"
+	}
+	if archived {
+		count++
+		eff = "archived"
+	}
+	if count > 1 {
+		return "", errors.New("specify at most one of --state, --done, --in-progress, --todo, or --archived")
+	}
+	return eff, nil
 }
 
 func validateCommentKind(kind string) (string, error) {

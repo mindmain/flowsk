@@ -68,6 +68,8 @@ enum TaskCommentKind {
   TASK_COMMENT_KIND_HANDOFF = 3;
   // Verification summary and outcome notes recorded when completing or closing a task.
   TASK_COMMENT_KIND_RESOLUTION = 4;
+  // Architectural, product, or scope decision recorded on a task timeline (e.g., from resolving a Question).
+  TASK_COMMENT_KIND_DECISION = 5;
 }
 
 // Task represents an actionable work item (task, bug, feature, issue, or epic)
@@ -137,7 +139,7 @@ message Task {
   // True when an extended Markdown resource document (`<task_id>.md`) is stored for this task.
   bool has_markdown_doc = 25;
   // Canonical workflow status slug (`backlog`, `ready`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`, `archived`).
-  string status = 26;
+  string status = 26 [(buf.validate.field).string.max_len = 32];
   // Optional external tracker identifier (e.g. ClickUp, Linear, Jira, GitHub Issues), unique per (project_id, external_id).
   string external_id = 27 [(buf.validate.field).string.max_len = 255];
   // Freeform classification tags attached to this task (e.g. "security", "backend").
@@ -216,9 +218,9 @@ message CompactTaskSummary {
   // Canonical workflow state category.
   flowsk.project.v1.WorkflowStateCategory state_category = 5 [(buf.validate.field).enum.defined_only = true];
   // Human-readable workflow state column name.
-  string state_name = 6;
+  string state_name = 6 [(buf.validate.field).string.max_len = 64];
   // Single-line task title.
-  string title = 7;
+  string title = 7 [(buf.validate.field).string.max_len = 300];
   // True when at least one incomplete task holds a BLOCKS relation targeting this task.
   bool is_blocked = 8;
   // Actor UUID holding an unexpired claim lease, if currently claimed.
@@ -253,7 +255,7 @@ message ProjectDigest {
   // Target project UUID summarized by this digest.
   string project_id = 2 [(buf.validate.field).string.uuid = true];
   // Project key prefix (e.g., "FLW").
-  string project_key_prefix = 3;
+  string project_key_prefix = 3 [(buf.validate.field).string.max_len = 16];
   // Total number of tasks in the project across all categories.
   int32 total_tasks = 4 [(buf.validate.field).int32.gte = 0];
   // Aggregated task counts grouped by canonical workflow state category.
@@ -273,80 +275,124 @@ message ProjectDigest {
 // queues over Buf Connect.
 service TaskService {
   // CreateTask mints a new sequential identifier (e.g., "FLW-42") and creates a task.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (project/state/objective/parent), ALREADY_EXISTS (external_id collision).
   rpc CreateTask(CreateTaskRequest) returns (CreateTaskResponse);
 
   // GetTask retrieves full task details and its immediate dependency relations by UUID.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
 
   // GetTaskByIdentifier retrieves full task details using its compact key (e.g., "FLW-42").
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetTaskByIdentifier(GetTaskByIdentifierRequest) returns (GetTaskByIdentifierResponse);
 
   // GetTaskByExternalId retrieves full task details inside a project using its external tracker ID (e.g., "CU-869abc").
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetTaskByExternalId(GetTaskByExternalIdRequest) returns (GetTaskByExternalIdResponse);
 
   // ListTasks searches and filters tasks within a workspace or project with pagination.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
   rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
 
   // UpdateTask modifies mutable task metadata, hierarchy links, assignee, or labels.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (external_id collision), FAILED_PRECONDITION.
   rpc UpdateTask(UpdateTaskRequest) returns (UpdateTaskResponse);
 
   // TransitionTaskState moves a task to a target workflow state and optionally
   // records a resolution note in a single atomic transaction.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (blocked or invalid state transition).
   rpc TransitionTaskState(TransitionTaskStateRequest) returns (TransitionTaskStateResponse);
 
   // ClaimTask atomically acquires or renews a time-bounded execution lease on a task
   // for the calling actor, preventing duplicate concurrent work by multiple agents.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (active lease held by another actor or task blocked/closed).
   rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
 
   // ReleaseTaskClaim relinquishes an active lease on a task and optionally posts
   // a structured TASK_COMMENT_KIND_HANDOFF comment for the next actor.
+  // Authorization: requires authenticated actor_id belonging to workspace_id (must hold lease unless force=true).
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (lease held by another actor).
   rpc ReleaseTaskClaim(ReleaseTaskClaimRequest) returns (ReleaseTaskClaimResponse);
 
   // AddTaskRelation creates a directed dependency link (BLOCKS, DUPLICATES, RELATES_TO)
-  // between two tasks in the workspace, rejecting self-loops.
+  // between two tasks in the workspace, rejecting self-loops and cycles.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION (dependency cycle).
   rpc AddTaskRelation(AddTaskRelationRequest) returns (AddTaskRelationResponse);
 
   // RemoveTaskRelation deletes an existing task relation edge by UUID.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc RemoveTaskRelation(RemoveTaskRelationRequest) returns (RemoveTaskRelationResponse);
 
-  // AddTaskComment appends a typed comment, blocker report, handoff, or resolution to a task.
+  // AddTaskComment appends a typed comment, blocker report, handoff, resolution, or decision to a task.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc AddTaskComment(AddTaskCommentRequest) returns (AddTaskCommentResponse);
 
   // ListTaskComments lists timeline comments on a task ordered chronologically.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc ListTaskComments(ListTaskCommentsRequest) returns (ListTaskCommentsResponse);
 
   // GetAgentWorkQueue returns prioritized, unblocked, unclaimed tasks ready for
   // immediate autonomous execution alongside tasks already leased by the caller.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetAgentWorkQueue(GetAgentWorkQueueRequest) returns (GetAgentWorkQueueResponse);
 
   // GetProjectDigest computes a compact health and priority digest for a single project.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetProjectDigest(GetProjectDigestRequest) returns (GetProjectDigestResponse);
 
   // DeleteTask permanently deletes a task and its attached relations and comments.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
 
   // GetTaskMarkdown retrieves the optional extended Markdown document (`<task_id>.md`)
   // associated with a task in Flowsk's global storage directory.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetTaskMarkdown(GetTaskMarkdownRequest) returns (GetTaskMarkdownResponse);
 
   // PutTaskMarkdown creates or updates the extended Markdown document (`<task_id>.md`)
   // associated with a task and marks has_markdown_doc true.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc PutTaskMarkdown(PutTaskMarkdownRequest) returns (PutTaskMarkdownResponse);
 
   // DeleteTaskMarkdown deletes the extended Markdown document (`<task_id>.md`)
   // associated with a task and marks has_markdown_doc false.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc DeleteTaskMarkdown(DeleteTaskMarkdownRequest) returns (DeleteTaskMarkdownResponse);
 
   // PurgeArchivedTasks permanently deletes all tasks in the ARCHIVED state across
   // the workspace and removes their associated `.md` resource files.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
   rpc PurgeArchivedTasks(PurgeArchivedTasksRequest) returns (PurgeArchivedTasksResponse);
 
   // InspectOrphanResources scans the workspace for `.md` files without an active
   // DB record and DB records marked has_markdown_doc whose `.md` file is missing.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
   rpc InspectOrphanResources(InspectOrphanResourcesRequest) returns (InspectOrphanResourcesResponse);
 
   // PruneOrphanResources cleans up orphan `.md` files and clears broken DB
   // has_markdown_doc flags across the workspace (supporting dry_run previews).
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
   rpc PruneOrphanResources(PruneOrphanResourcesRequest) returns (PruneOrphanResourcesResponse);
 }
 

@@ -230,6 +230,8 @@ const (
 	TaskCommentKind_TASK_COMMENT_KIND_HANDOFF TaskCommentKind = 3
 	// Verification summary and outcome notes recorded when completing or closing a task.
 	TaskCommentKind_TASK_COMMENT_KIND_RESOLUTION TaskCommentKind = 4
+	// Architectural, product, or scope decision recorded on a task timeline (e.g., from resolving a Question).
+	TaskCommentKind_TASK_COMMENT_KIND_DECISION TaskCommentKind = 5
 )
 
 // Enum value maps for TaskCommentKind.
@@ -240,6 +242,7 @@ var (
 		2: "TASK_COMMENT_KIND_BLOCKER_REPORT",
 		3: "TASK_COMMENT_KIND_HANDOFF",
 		4: "TASK_COMMENT_KIND_RESOLUTION",
+		5: "TASK_COMMENT_KIND_DECISION",
 	}
 	TaskCommentKind_value = map[string]int32{
 		"TASK_COMMENT_KIND_UNSPECIFIED":    0,
@@ -247,6 +250,7 @@ var (
 		"TASK_COMMENT_KIND_BLOCKER_REPORT": 2,
 		"TASK_COMMENT_KIND_HANDOFF":        3,
 		"TASK_COMMENT_KIND_RESOLUTION":     4,
+		"TASK_COMMENT_KIND_DECISION":       5,
 	}
 )
 
@@ -4331,7 +4335,7 @@ var File_flowsk_task_v1_task_proto protoreflect.FileDescriptor
 
 const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\n" +
-	"\x19flowsk/task/v1/task.proto\x12\x0eflowsk.task.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fflowsk/project/v1/project.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xda\f\n" +
+	"\x19flowsk/task/v1/task.proto\x12\x0eflowsk.task.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fflowsk/project/v1/project.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe3\f\n" +
 	"\x04Task\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -4367,8 +4371,8 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"created_at\x18\x17 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
 	"updated_at\x18\x18 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12(\n" +
-	"\x10has_markdown_doc\x18\x19 \x01(\bR\x0ehasMarkdownDoc\x12\x16\n" +
-	"\x06status\x18\x1a \x01(\tR\x06status\x12)\n" +
+	"\x10has_markdown_doc\x18\x19 \x01(\bR\x0ehasMarkdownDoc\x12\x1f\n" +
+	"\x06status\x18\x1a \x01(\tB\a\xbaH\x04r\x02\x18 R\x06status\x12)\n" +
 	"\vexternal_id\x18\x1b \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\n" +
 	"externalId\x12\"\n" +
 	"\x04tags\x18\x1c \x03(\tB\x0e\xbaH\v\x92\x01\b\"\x06r\x04\x10\x01\x18@R\x04tags\x12@\n" +
@@ -4399,7 +4403,7 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\xfa\x05\n" +
+	"updated_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\x8d\x06\n" +
 	"\x12CompactTaskSummary\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12)\n" +
 	"\n" +
@@ -4407,10 +4411,10 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"identifier\x126\n" +
 	"\x04kind\x18\x03 \x01(\x0e2\x18.flowsk.task.v1.TaskKindB\b\xbaH\x05\x82\x01\x02\x10\x01R\x04kind\x12B\n" +
 	"\bpriority\x18\x04 \x01(\x0e2\x1c.flowsk.task.v1.TaskPriorityB\b\xbaH\x05\x82\x01\x02\x10\x01R\bpriority\x12Y\n" +
-	"\x0estate_category\x18\x05 \x01(\x0e2(.flowsk.project.v1.WorkflowStateCategoryB\b\xbaH\x05\x82\x01\x02\x10\x01R\rstateCategory\x12\x1d\n" +
+	"\x0estate_category\x18\x05 \x01(\x0e2(.flowsk.project.v1.WorkflowStateCategoryB\b\xbaH\x05\x82\x01\x02\x10\x01R\rstateCategory\x12&\n" +
 	"\n" +
-	"state_name\x18\x06 \x01(\tR\tstateName\x12\x14\n" +
-	"\x05title\x18\a \x01(\tR\x05title\x12\x1d\n" +
+	"state_name\x18\x06 \x01(\tB\a\xbaH\x04r\x02\x18@R\tstateName\x12\x1e\n" +
+	"\x05title\x18\a \x01(\tB\b\xbaH\x05r\x03\x18\xac\x02R\x05title\x12\x1d\n" +
 	"\n" +
 	"is_blocked\x18\b \x01(\bR\tisBlocked\x12<\n" +
 	"\x13claimed_by_actor_id\x18\t \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\x10claimedByActorId\x88\x01\x01\x12D\n" +
@@ -4425,12 +4429,12 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\r_objective_id\"\x83\x01\n" +
 	"\x12StateCategoryCount\x12N\n" +
 	"\bcategory\x18\x01 \x01(\x0e2(.flowsk.project.v1.WorkflowStateCategoryB\b\xbaH\x05\x82\x01\x02\x10\x01R\bcategory\x12\x1d\n" +
-	"\x05count\x18\x02 \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\x05count\"\xc6\x04\n" +
+	"\x05count\x18\x02 \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\x05count\"\xcf\x04\n" +
 	"\rProjectDigest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
 	"\n" +
-	"project_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tprojectId\x12,\n" +
-	"\x12project_key_prefix\x18\x03 \x01(\tR\x10projectKeyPrefix\x12(\n" +
+	"project_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tprojectId\x125\n" +
+	"\x12project_key_prefix\x18\x03 \x01(\tB\a\xbaH\x04r\x02\x18\x10R\x10projectKeyPrefix\x12(\n" +
 	"\vtotal_tasks\x18\x04 \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\n" +
 	"totalTasks\x12[\n" +
 	"\x18counts_by_state_category\x18\x05 \x03(\v2\".flowsk.task.v1.StateCategoryCountR\x15countsByStateCategory\x12K\n" +
@@ -4726,13 +4730,14 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\x1eTASK_RELATION_TYPE_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19TASK_RELATION_TYPE_BLOCKS\x10\x01\x12!\n" +
 	"\x1dTASK_RELATION_TYPE_DUPLICATES\x10\x02\x12!\n" +
-	"\x1dTASK_RELATION_TYPE_RELATES_TO\x10\x03*\xba\x01\n" +
+	"\x1dTASK_RELATION_TYPE_RELATES_TO\x10\x03*\xda\x01\n" +
 	"\x0fTaskCommentKind\x12!\n" +
 	"\x1dTASK_COMMENT_KIND_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19TASK_COMMENT_KIND_COMMENT\x10\x01\x12$\n" +
 	" TASK_COMMENT_KIND_BLOCKER_REPORT\x10\x02\x12\x1d\n" +
 	"\x19TASK_COMMENT_KIND_HANDOFF\x10\x03\x12 \n" +
-	"\x1cTASK_COMMENT_KIND_RESOLUTION\x10\x042\xab\x11\n" +
+	"\x1cTASK_COMMENT_KIND_RESOLUTION\x10\x04\x12\x1e\n" +
+	"\x1aTASK_COMMENT_KIND_DECISION\x10\x052\xab\x11\n" +
 	"\vTaskService\x12S\n" +
 	"\n" +
 	"CreateTask\x12!.flowsk.task.v1.CreateTaskRequest\x1a\".flowsk.task.v1.CreateTaskResponse\x12J\n" +

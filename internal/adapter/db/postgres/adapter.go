@@ -26,6 +26,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
@@ -93,6 +94,7 @@ type Adapter struct {
 	projectRepo   project.Repository
 	objectiveRepo objective.Repository
 	taskRepo      task.Repository
+	questionRepo  question.Repository
 	auditRepo     audit.Repository
 }
 
@@ -100,7 +102,7 @@ type Adapter struct {
 var _ db.DatabaseAdapter = (*Adapter)(nil)
 
 // NewAdapter validates cfg.DSN syntax offline and constructs a lazy-connecting
-// PostgreSQL `Adapter` wired with Goose migrations, `tx.Manager`, and all 5
+// PostgreSQL `Adapter` wired with Goose migrations, `tx.Manager`, and all 6
 // sqlc-backed domain repositories.
 func NewAdapter(cfg Config) (*Adapter, error) {
 	const op = "postgres.NewAdapter"
@@ -148,6 +150,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 	a.projectRepo = &ProjectRepository{adapter: a}
 	a.objectiveRepo = &ObjectiveRepository{adapter: a}
 	a.taskRepo = &TaskRepository{adapter: a}
+	a.questionRepo = &QuestionRepository{adapter: a}
 	a.auditRepo = &AuditRepository{adapter: a}
 	return a, nil
 }
@@ -240,6 +243,11 @@ func (a *Adapter) ObjectiveRepository() objective.Repository {
 // TaskRepository returns the PostgreSQL `task.Repository` implementation.
 func (a *Adapter) TaskRepository() task.Repository {
 	return a.taskRepo
+}
+
+// QuestionRepository returns the PostgreSQL `question.Repository` implementation.
+func (a *Adapter) QuestionRepository() question.Repository {
+	return a.questionRepo
 }
 
 // AuditRepository returns the PostgreSQL `audit.Repository` implementation.

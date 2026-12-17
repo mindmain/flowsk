@@ -98,6 +98,27 @@ type ProjectBinding struct {
 	UpdatedAt        string  `json:"updated_at"`
 }
 
+type Question struct {
+	ID                string  `json:"id"`
+	WorkspaceID       string  `json:"workspace_id"`
+	ProjectID         string  `json:"project_id"`
+	ObjectiveID       *string `json:"objective_id"`
+	TaskID            *string `json:"task_id"`
+	SequenceNumber    int64   `json:"sequence_number"`
+	Identifier        string  `json:"identifier"`
+	Title             string  `json:"title"`
+	Context           string  `json:"context"`
+	Status            string  `json:"status"`
+	PriorityRank      int64   `json:"priority_rank"`
+	Answer            string  `json:"answer"`
+	AskedByActorID    *string `json:"asked_by_actor_id"`
+	AnsweredByActorID *string `json:"answered_by_actor_id"`
+	AnsweredAt        *string `json:"answered_at"`
+	CreatedAt         string  `json:"created_at"`
+	UpdatedAt         string  `json:"updated_at"`
+	DeletedAt         *string `json:"deleted_at"`
+}
+
 type Task struct {
 	ID                 string  `json:"id"`
 	WorkspaceID        string  `json:"workspace_id"`

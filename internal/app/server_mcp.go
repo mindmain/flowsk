@@ -1,5 +1,5 @@
 // File server_mcp.go implements `cli.ServerRunner` (`flowsk serve`) and
-// `cli.MCPRunner` (`flowsk mcp serve`), mounting all 6 ConnectRPC bounded
+// `cli.MCPRunner` (`flowsk mcp serve`), mounting all 7 ConnectRPC bounded
 // contexts, volume layout locks, bearer/header identity resolution, and MCP
 // stdio/HTTP tools (`flowsk_search`, `flowsk_execute`, `flowsk_language_guide`, `flowsk_digest`).
 package app
@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
@@ -32,6 +33,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/language/v1/flowsk_language_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/objective/v1/flowsk_objective_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/project/v1/flowsk_project_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/formatter"
@@ -46,6 +48,7 @@ import (
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/languagehandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/objectivehandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/projecthandler"
+	"github.com/mindmain/flowsk/internal/transport/connectrpc/questionhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/taskhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/workspacehandler"
 	"github.com/mindmain/flowsk/internal/transport/mcp"
@@ -183,8 +186,14 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 		Project:   projecthandler.New(eng.adapter, eng),
 		Objective: objectivehandler.New(eng.adapter, eng),
 		Task:      taskhandler.New(eng.adapter, eng),
+		Question:  questionhandler.New(eng.adapter, eng),
 		Language:  languagehandler.New(eng.adapter, eng),
 		Audit:     audithandler.New(eng.adapter, eng),
+	}
+
+	validator, err := connectrpc.NewProtoValidator()
+	if err != nil {
+		return err
 	}
 
 	broker := connectrpc.NewEventBroker(connectrpc.DefaultSubscriberBuffer)
@@ -198,6 +207,7 @@ func (s *appServerRunner) RunServer(ctx context.Context, cfg cli.ServeConfig) er
 		handlers,
 		connect.WithInterceptors(
 			connectrpc.NewAuthContextInterceptor(resolver),
+			connectrpc.NewValidationInterceptor(validator),
 			connectrpc.NewEventBroadcastInterceptor(broker),
 		),
 	)
@@ -503,6 +513,7 @@ func (s *appServerRunner) runRemoteUIProxy(ctx context.Context, cfg cli.ServeCon
 		flowsk_project_pbconnect.ProjectServiceName,
 		flowsk_objective_pbconnect.ObjectiveServiceName,
 		flowsk_task_pbconnect.TaskServiceName,
+		flowsk_question_pbconnect.QuestionServiceName,
 		flowsk_language_pbconnect.LanguageServiceName,
 		flowsk_audit_pbconnect.AuditServiceName,
 	} {
@@ -724,6 +735,13 @@ func (b *mcpDepsBridge) Guide(ctx context.Context, in mcp.GuideInput) (mcp.Guide
 }
 
 func (b *mcpDepsBridge) Digest(ctx context.Context, in mcp.DigestInput) (mcp.DigestOutput, error) {
+	if strings.TrimSpace(in.ProjectID) == "" {
+		return b.digestWorkspace(ctx, in)
+	}
+	return b.digestSingleProject(ctx, in)
+}
+
+func (b *mcpDepsBridge) digestSingleProject(ctx context.Context, in mcp.DigestInput) (mcp.DigestOutput, error) {
 	dig, err := b.client.Digest(ctx, cli.TaskDigestInput{
 		Workspace:      in.WorkspaceID,
 		Project:        in.ProjectID,
@@ -735,12 +753,177 @@ func (b *mcpDepsBridge) Digest(ctx context.Context, in mcp.DigestInput) (mcp.Dig
 	if err != nil {
 		return mcp.DigestOutput{}, err
 	}
-	var buf bytes.Buffer
-	_ = cli.Render(&buf, cli.FormatCompact, in.MaxTokens, dig)
+	formatted := formatCompactDigestWithQuestions(dig, in.Limit)
+	bounded, truncated := enforceMCPDigestBudget(formatted, in.MaxTokens)
 	return mcp.DigestOutput{
-		FormattedDigest: buf.String(),
+		FormattedDigest: bounded,
 		ReadyTasks:      len(dig.ReadyQueue),
 		InProgressTasks: len(dig.ActiveLeases),
 		BlockedTasks:    len(dig.BlockedTasks),
+		OpenQuestions:   dig.OpenQuestionsCount,
+		Truncated:       truncated,
 	}, nil
+}
+
+func (b *mcpDepsBridge) digestWorkspace(ctx context.Context, in mcp.DigestInput) (mcp.DigestOutput, error) {
+	projs, err := b.client.ListProjects(ctx, cli.ListProjectsInput{
+		Workspace: in.WorkspaceID,
+		Limit:     20,
+	})
+	if err != nil {
+		return mcp.DigestOutput{}, err
+	}
+	if len(projs.Items) == 1 {
+		scoped := in
+		scoped.ProjectID = projs.Items[0].Key
+		return b.digestSingleProject(ctx, scoped)
+	}
+
+	qLimit := max(5, in.Limit)
+	qRes, qErr := b.client.ListQuestions(ctx, cli.ListQuestionsInput{
+		Workspace: in.WorkspaceID,
+		Objective: in.ObjectiveID,
+		Status:    "open",
+		Limit:     qLimit,
+	})
+	if qErr != nil {
+		return mcp.DigestOutput{}, qErr
+	}
+
+	var readyCount, inProgressCount, blockedCount int
+	var projSections []string
+	for i, p := range projs.Items {
+		if i >= 10 {
+			break
+		}
+		dig, dErr := b.client.Digest(ctx, cli.TaskDigestInput{
+			Workspace:      in.WorkspaceID,
+			Project:        p.Key,
+			Objective:      in.ObjectiveID,
+			IncludeBlocked: in.IncludeBlocked,
+			Limit:          in.Limit,
+		})
+		if dErr != nil {
+			continue
+		}
+		readyCount += len(dig.ReadyQueue)
+		inProgressCount += len(dig.ActiveLeases)
+		blockedCount += len(dig.BlockedTasks)
+		projSections = append(projSections, strings.TrimRight(formatCompactDigestWithQuestions(dig, in.Limit), "\n"))
+	}
+
+	var bld strings.Builder
+	fmt.Fprintf(&bld, "DIGEST WORKSPACE [projects=%d ready=%d in_progress=%d blocked=%d] open_questions=%d\n",
+		len(projs.Items), readyCount, inProgressCount, blockedCount, len(qRes.Items))
+	for i, q := range qRes.Items {
+		if qLimit > 0 && i >= qLimit {
+			break
+		}
+		bld.WriteString(formatDigestQuestionLine(q))
+		bld.WriteByte('\n')
+	}
+	for _, sec := range projSections {
+		if sec != "" {
+			bld.WriteString(sec)
+			bld.WriteByte('\n')
+		}
+	}
+
+	bounded, truncated := enforceMCPDigestBudget(bld.String(), in.MaxTokens)
+	return mcp.DigestOutput{
+		FormattedDigest: bounded,
+		ReadyTasks:      readyCount,
+		InProgressTasks: inProgressCount,
+		BlockedTasks:    blockedCount,
+		OpenQuestions:   len(qRes.Items),
+		Truncated:       truncated,
+	}, nil
+}
+
+func formatCompactDigestWithQuestions(dig cli.ProjectDigestView, limit int) string {
+	var buf bytes.Buffer
+	_ = cli.Render(&buf, cli.FormatCompact, 0, dig)
+	raw := strings.TrimRight(buf.String(), "\n")
+	if raw == "" {
+		return ""
+	}
+	lines := strings.Split(raw, "\n")
+	if len(lines) > 0 && strings.HasPrefix(lines[0], "DIGEST ") && !strings.Contains(lines[0], "open_questions=") {
+		lines[0] = fmt.Sprintf("%s open_questions=%d", lines[0], dig.OpenQuestionsCount)
+	}
+	if !strings.Contains(raw, "\nQUESTION ") && len(dig.OpenQuestions) > 0 {
+		qLimit := max(5, limit)
+		var qLines []string
+		for i, q := range dig.OpenQuestions {
+			if qLimit > 0 && i >= qLimit {
+				break
+			}
+			qLines = append(qLines, formatDigestQuestionLine(q))
+		}
+		if len(qLines) > 0 {
+			combined := make([]string, 0, len(lines)+len(qLines))
+			combined = append(combined, lines[0])
+			combined = append(combined, qLines...)
+			combined = append(combined, lines[1:]...)
+			lines = combined
+		}
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func formatDigestQuestionLine(q cli.QuestionView) string {
+	status := strings.ToLower(strings.TrimSpace(q.Status))
+	if status == "" {
+		status = "open"
+	}
+	title := strings.Join(strings.Fields(q.Title), " ")
+	return fmt.Sprintf("QUESTION %s [P%d|%s] %s", q.Key, q.Priority, status, title)
+}
+
+func enforceMCPDigestBudget(text string, maxTokens int) (string, bool) {
+	if maxTokens <= 0 {
+		return text, false
+	}
+	maxBytes := maxTokens * 4
+	if len(text) <= maxBytes {
+		return text, false
+	}
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	var kept []string
+	used := 0
+	for _, line := range lines {
+		need := len(line) + 1
+		if len(kept) > 0 && used+need > maxBytes {
+			break
+		}
+		if len(kept) == 0 && need > maxBytes && maxBytes > 16 {
+			kept = append(kept, truncateMCPDigestRunes(line, maxBytes-3)+"...")
+			break
+		}
+		kept = append(kept, line)
+		used += need
+	}
+	omitted := len(lines) - len(kept)
+	if omitted > 0 {
+		kept = append(kept, fmt.Sprintf("... (+%d more lines omitted; --max-tokens=%d)", omitted, maxTokens))
+	}
+	return strings.Join(kept, "\n") + "\n", true
+}
+
+func truncateMCPDigestRunes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		rLen := utf8.RuneLen(r)
+		if rLen < 0 || b.Len()+rLen > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }

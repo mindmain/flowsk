@@ -1,6 +1,6 @@
 // File json_markdown.go implements structured JSON (`FormatJSON`), streaming
 // newline-delimited JSON (`FormatJSONL`), and GitHub-Flavored Markdown
-// (`FormatMarkdown` / `FormatMarkdownShort`) across all 10 OutputFormatter methods.
+// (`FormatMarkdown` / `FormatMarkdownShort`) across all OutputFormatter methods.
 package formatter
 
 import (
@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/task"
@@ -169,6 +170,71 @@ func compactTaskToJSONMap(t task.CompactTaskSummary, opts TokenBudgetOptions) ma
 	return m
 }
 
+func questionViewToJSONMap(it QuestionView, opts TokenBudgetOptions) map[string]any {
+	q := it.Question
+	m := map[string]any{
+		"identifier":      questionDisplayKey(q),
+		"sequence_number": q.SequenceNumber,
+		"title":           q.Title,
+		"status":          fallbackQuestionStatus(q.Status),
+		"priority_rank":   q.PriorityRank,
+	}
+	if !opts.OmitUUIDs {
+		if q.ID != uuid.Nil {
+			m["id"] = q.ID.String()
+		}
+		if q.WorkspaceID != uuid.Nil {
+			m["workspace_id"] = q.WorkspaceID.String()
+		}
+		if q.ProjectID != uuid.Nil {
+			m["project_id"] = q.ProjectID.String()
+		}
+		if q.ObjectiveID != nil && *q.ObjectiveID != uuid.Nil {
+			m["objective_id"] = q.ObjectiveID.String()
+		}
+		if q.TaskID != nil && *q.TaskID != uuid.Nil {
+			m["task_id"] = q.TaskID.String()
+		}
+		if q.AskedByActorID != uuid.Nil {
+			m["asked_by_actor_id"] = q.AskedByActorID.String()
+		}
+		if q.AnsweredByActorID != nil && *q.AnsweredByActorID != uuid.Nil {
+			m["answered_by_actor_id"] = q.AnsweredByActorID.String()
+		}
+	}
+	if it.ProjectKey != "" {
+		m["project_key"] = it.ProjectKey
+	}
+	if it.ObjectiveSlug != "" {
+		m["objective_slug"] = it.ObjectiveSlug
+	}
+	if it.TaskKey != "" {
+		m["task_key"] = it.TaskKey
+	}
+	if it.AskedByHandle != "" {
+		m["asked_by_handle"] = it.AskedByHandle
+	}
+	if it.AnsweredByHandle != "" {
+		m["answered_by_handle"] = it.AnsweredByHandle
+	}
+	if q.Context != "" {
+		m["context"] = truncateRunes(q.Context, opts.TruncateBodyChars)
+	}
+	if q.Answer != "" {
+		m["answer"] = truncateRunes(q.Answer, opts.TruncateBodyChars)
+	}
+	if q.AnsweredAt != nil {
+		m["answered_at"] = q.AnsweredAt.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	if !q.CreatedAt.IsZero() {
+		m["created_at"] = q.CreatedAt.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	if !q.UpdatedAt.IsZero() {
+		m["updated_at"] = q.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	return m
+}
+
 func digestToJSONMap(d task.ProjectDigest, opts TokenBudgetOptions) map[string]any {
 	counts := make(map[string]int32, len(d.CountsByStatus))
 	for k, v := range d.CountsByStatus {
@@ -282,7 +348,28 @@ func formatSingleJSON(w io.Writer, obj map[string]any, opts TokenBudgetOptions) 
 }
 
 func formatSliceJSON(w io.Writer, records []map[string]any, opts TokenBudgetOptions) error {
-	raw, err := json.MarshalIndent(records, "", "  ")
+	return formatPagedSliceJSON(w, records, "", opts)
+}
+
+func formatPagedSliceJSON(w io.Writer, records []map[string]any, nextCursor string, opts TokenBudgetOptions) error {
+	buildEnv := func(items []map[string]any, omitted int, includeOmitted bool) any {
+		if nextCursor == "" && !includeOmitted {
+			return items
+		}
+		env := map[string]any{
+			"items": items,
+		}
+		if nextCursor != "" {
+			env["next_cursor"] = nextCursor
+		}
+		if includeOmitted {
+			env["omitted"] = omitted
+			env["summary"] = fmt.Sprintf("+%d more omitted", omitted)
+		}
+		return env
+	}
+
+	raw, err := json.MarshalIndent(buildEnv(records, 0, false), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -297,12 +384,7 @@ func formatSliceJSON(w io.Writer, records []map[string]any, opts TokenBudgetOpti
 	for i, rec := range records {
 		candidate := append(kept, rec)
 		omitted := len(records) - (i + 1)
-		env := map[string]any{
-			"items":   candidate,
-			"omitted": omitted,
-			"summary": fmt.Sprintf("+%d more omitted", omitted),
-		}
-		encoded, encErr := json.MarshalIndent(env, "", "  ")
+		encoded, encErr := json.MarshalIndent(buildEnv(candidate, omitted, true), "", "  ")
 		if encErr != nil {
 			return encErr
 		}
@@ -312,12 +394,7 @@ func formatSliceJSON(w io.Writer, records []map[string]any, opts TokenBudgetOpti
 		kept = candidate
 	}
 	omitted := len(records) - len(kept)
-	finalEnv := map[string]any{
-		"items":   kept,
-		"omitted": omitted,
-		"summary": fmt.Sprintf("+%d more omitted", omitted),
-	}
-	out, err := json.MarshalIndent(finalEnv, "", "  ")
+	out, err := json.MarshalIndent(buildEnv(kept, omitted, true), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -387,6 +464,26 @@ func formatTaskQueueJSON(w io.Writer, items []task.CompactTaskSummary, opts Toke
 		recs = append(recs, compactTaskToJSONMap(t, opts))
 	}
 	return formatSliceJSON(w, recs, opts)
+}
+
+func questionViewsToJSONMaps(items []QuestionView, opts TokenBudgetOptions) []map[string]any {
+	recs := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		recs = append(recs, questionViewToJSONMap(it, opts))
+	}
+	return recs
+}
+
+func formatQuestionsJSONL(w io.Writer, items []QuestionView, opts TokenBudgetOptions) error {
+	return formatJSONLRecords(w, questionViewsToJSONMaps(items, opts), opts)
+}
+
+func formatQuestionsJSON(w io.Writer, items []QuestionView, opts TokenBudgetOptions) error {
+	return formatSliceJSON(w, questionViewsToJSONMaps(items, opts), opts)
+}
+
+func formatQuestionListJSON(w io.Writer, result QuestionListResult, opts TokenBudgetOptions) error {
+	return formatPagedSliceJSON(w, questionViewsToJSONMaps(result.Items, opts), result.NextCursor, opts)
 }
 
 func formatProjectDigestJSONL(w io.Writer, d task.ProjectDigest, opts TokenBudgetOptions) error {
@@ -505,6 +602,56 @@ func formatTaskQueueMarkdown(w io.Writer, items []task.CompactTaskSummary, opts 
 		rows = append(rows, fmt.Sprintf("| `%s` | %s | `%s` | `%s` | %s | %s | %s | %s |", escapeMD(t.Key), ext, priorityBadge(t.Priority), t.Status, escapeMD(lease), md, escapeMD(t.Title), escapeMD(formatTagsInline(t.Tags))))
 	}
 	return writeBudgetedItems(w, header, rows, "_Queue is empty._\n", FormatMarkdown, opts.MaxTokens)
+}
+
+func formatQuestionMarkdown(w io.Writer, it QuestionView, opts TokenBudgetOptions) error {
+	q := it.Question
+	var sb strings.Builder
+	_, _ = fmt.Fprintf(&sb, "## %s: %s\n\n", escapeMD(questionDisplayKey(q)), escapeMD(q.Title))
+	_, _ = fmt.Fprintf(&sb, "- **Priority**: `%s`\n- **Status**: `%s`\n", priorityBadge(task.Priority(q.PriorityRank)), fallbackQuestionStatus(q.Status))
+	if proj := strings.TrimSpace(it.ProjectKey); proj != "" {
+		_, _ = fmt.Fprintf(&sb, "- **Project**: `%s`\n", escapeMD(proj))
+	}
+	if obj := resolveOptionalRef(it.ObjectiveSlug, q.ObjectiveID, opts); obj != "" {
+		_, _ = fmt.Fprintf(&sb, "- **Objective**: `%s`\n", escapeMD(obj))
+	}
+	if tsk := resolveOptionalRef(it.TaskKey, q.TaskID, opts); tsk != "" {
+		_, _ = fmt.Fprintf(&sb, "- **Task**: `%s`\n", escapeMD(tsk))
+	}
+	if askedBy := questionActorLabel(it.AskedByHandle, q.AskedByActorID, opts); askedBy != "-" {
+		_, _ = fmt.Fprintf(&sb, "- **Asked By**: `%s`\n", escapeMD(askedBy))
+	}
+	if answeredBy := questionActorLabel(it.AnsweredByHandle, derefUUID(q.AnsweredByActorID), opts); answeredBy != "-" {
+		_, _ = fmt.Fprintf(&sb, "- **Answered By**: `%s`\n", escapeMD(answeredBy))
+	}
+	if q.AnsweredAt != nil {
+		_, _ = fmt.Fprintf(&sb, "- **Answered At**: `%s`\n", q.AnsweredAt.UTC().Format("2006-01-02T15:04:05Z"))
+	}
+	if q.Context != "" {
+		_, _ = fmt.Fprintf(&sb, "\n### Context\n\n%s\n", truncateRunes(q.Context, opts.TruncateBodyChars))
+	}
+	if q.Answer != "" {
+		_, _ = fmt.Fprintf(&sb, "\n### Answer\n\n%s\n", truncateRunes(q.Answer, opts.TruncateBodyChars))
+	}
+	return writeBudgetedDocument(w, sb.String(), FormatMarkdown, opts.MaxTokens)
+}
+
+func formatQuestionsMarkdown(w io.Writer, items []QuestionView, opts TokenBudgetOptions) error {
+	header := "## Questions\n\n| Identifier | Priority | Status | Asked By | Link | Title |\n| --- | --- | --- | --- | --- | --- |\n"
+	rows := make([]string, 0, len(items))
+	for _, it := range items {
+		q := it.Question
+		rows = append(rows, fmt.Sprintf(
+			"| `%s` | `%s` | `%s` | %s | %s | %s |",
+			escapeMD(questionDisplayKey(q)),
+			priorityBadge(task.Priority(q.PriorityRank)),
+			fallbackQuestionStatus(q.Status),
+			escapeMD(questionActorLabel(it.AskedByHandle, q.AskedByActorID, opts)),
+			escapeMD(questionLinkLabel(it, opts)),
+			escapeMD(q.Title),
+		))
+	}
+	return writeBudgetedItems(w, header, rows, "_No questions._\n", FormatMarkdown, opts.MaxTokens)
 }
 
 func formatProjectDigestMarkdown(w io.Writer, d task.ProjectDigest, opts TokenBudgetOptions) error {

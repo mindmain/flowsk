@@ -1,5 +1,5 @@
 // File human.go implements crystal-clear interactive terminal rendering (`FormatHuman`)
-// across all 10 OutputFormatter methods, featuring aligned columns, box headers,
+// across all OutputFormatter methods, featuring aligned columns, box headers,
 // priority/status/blocker/lease badges, and Unicode completion progress bars.
 package formatter
 
@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/task"
@@ -308,6 +309,82 @@ func formatTaskQueueHuman(w io.Writer, items []task.CompactTaskSummary, opts Tok
 		))
 	}
 	return writeBudgetedItems(w, header, rows, "(no tasks in queue)\n", FormatHuman, opts.MaxTokens)
+}
+
+func formatQuestionHuman(w io.Writer, item QuestionView, opts TokenBudgetOptions) error {
+	width := effectiveTerminalWidth(opts)
+	q := item.Question
+	pBadge := priorityBadge(task.Priority(q.PriorityRank))
+	sBadge := questionStatusBadge(q.Status)
+	askedBy := questionActorLabel(item.AskedByHandle, q.AskedByActorID, opts)
+
+	var metaParts []string
+	if proj := strings.TrimSpace(item.ProjectKey); proj != "" {
+		metaParts = append(metaParts, "Project: "+proj)
+	}
+	metaParts = append(metaParts, "Asked by: "+askedBy)
+	if obj := resolveOptionalRef(item.ObjectiveSlug, q.ObjectiveID, opts); obj != "" {
+		metaParts = append(metaParts, "Objective: "+obj)
+	}
+	if tsk := resolveOptionalRef(item.TaskKey, q.TaskID, opts); tsk != "" {
+		metaParts = append(metaParts, "Task: "+tsk)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(boxBanner(
+		fmt.Sprintf("%s  %s  %s  %s", questionDisplayKey(q), pBadge, sBadge, cleanOneLine(q.Title)),
+		strings.Join(metaParts, "   "),
+		width,
+	))
+	if !opts.OmitUUIDs && q.ID != uuid.Nil {
+		_, _ = fmt.Fprintf(&sb, "  ID:          %s\n", q.ID)
+	}
+	if q.Context != "" {
+		_, _ = fmt.Fprintf(&sb, "  Context:     %s\n", truncateRunes(q.Context, opts.TruncateBodyChars))
+	}
+	if q.Answer != "" {
+		_, _ = fmt.Fprintf(&sb, "  Answer:      %s\n", truncateRunes(q.Answer, opts.TruncateBodyChars))
+	}
+	answeredBy := questionActorLabel(item.AnsweredByHandle, derefUUID(q.AnsweredByActorID), opts)
+	if answeredBy != "-" || q.AnsweredAt != nil {
+		var resolvedParts []string
+		if answeredBy != "-" {
+			resolvedParts = append(resolvedParts, answeredBy)
+		}
+		if q.AnsweredAt != nil {
+			resolvedParts = append(resolvedParts, q.AnsweredAt.UTC().Format("2006-01-02 15:04:05Z"))
+		}
+		_, _ = fmt.Fprintf(&sb, "  Resolved:    %s\n", strings.Join(resolvedParts, " at "))
+	}
+	return writeBudgetedDocument(w, sb.String(), FormatHuman, opts.MaxTokens)
+}
+
+func formatQuestionsHuman(w io.Writer, items []QuestionView, opts TokenBudgetOptions) error {
+	header := fmt.Sprintf(
+		"QUESTIONS (%d)\n%s  %s  %s  %s  %s  %s\n%s\n",
+		len(items),
+		padRight("KEY", 10),
+		padRight("PRIORITY", 9),
+		padRight("STATUS", 12),
+		padRight("ASKED BY", 14),
+		padRight("LINK", 16),
+		"TITLE",
+		strings.Repeat("─", 98),
+	)
+	rows := make([]string, 0, len(items))
+	for _, it := range items {
+		q := it.Question
+		rows = append(rows, fmt.Sprintf(
+			"%s  %s  %s  %s  %s  %s",
+			padRight(questionDisplayKey(q), 10),
+			padRight(priorityBadge(task.Priority(q.PriorityRank)), 9),
+			padRight(questionStatusBadge(q.Status), 12),
+			padRight(truncateRunes(questionActorLabel(it.AskedByHandle, q.AskedByActorID, opts), 14), 14),
+			padRight(truncateRunes(questionLinkLabel(it, opts), 16), 16),
+			cleanOneLine(q.Title),
+		))
+	}
+	return writeBudgetedItems(w, header, rows, "(no questions)\n", FormatHuman, opts.MaxTokens)
 }
 
 func formatProjectDigestHuman(w io.Writer, digest task.ProjectDigest, opts TokenBudgetOptions) error {

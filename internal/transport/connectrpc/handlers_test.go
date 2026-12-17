@@ -22,6 +22,8 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/objective/v1/flowsk_objective_pbconnect"
 	flowsk_project_pb "github.com/mindmain/flowsk/gen/go/flowsk/project/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/project/v1/flowsk_project_pbconnect"
+	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
+	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	flowsk_task_pb "github.com/mindmain/flowsk/gen/go/flowsk/task/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
@@ -32,6 +34,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
@@ -41,6 +44,7 @@ import (
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/languagehandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/objectivehandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/projecthandler"
+	"github.com/mindmain/flowsk/internal/transport/connectrpc/questionhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/taskhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/workspacehandler"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -51,18 +55,20 @@ type fakeServiceContainer struct {
 	projSvc project.Service
 	objSvc  objective.Service
 	taskSvc task.Service
+	qSvc    question.Service
 	exec    languagehandler.CodeExecutor
 	guide   language.GuideProvider
 	audSvc  audit.Service
 }
 
-func (f *fakeServiceContainer) WorkspaceService() workspace.Service          { return f.wsSvc }
-func (f *fakeServiceContainer) ProjectService() project.Service              { return f.projSvc }
-func (f *fakeServiceContainer) ObjectiveService() objective.Service          { return f.objSvc }
-func (f *fakeServiceContainer) TaskService() task.Service                    { return f.taskSvc }
-func (f *fakeServiceContainer) CodeExecutor() languagehandler.CodeExecutor   { return f.exec }
-func (f *fakeServiceContainer) GuideProvider() language.GuideProvider        { return f.guide }
-func (f *fakeServiceContainer) AuditService() audit.Service                  { return f.audSvc }
+func (f *fakeServiceContainer) WorkspaceService() workspace.Service        { return f.wsSvc }
+func (f *fakeServiceContainer) ProjectService() project.Service            { return f.projSvc }
+func (f *fakeServiceContainer) ObjectiveService() objective.Service        { return f.objSvc }
+func (f *fakeServiceContainer) TaskService() task.Service                  { return f.taskSvc }
+func (f *fakeServiceContainer) QuestionService() question.Service          { return f.qSvc }
+func (f *fakeServiceContainer) CodeExecutor() languagehandler.CodeExecutor { return f.exec }
+func (f *fakeServiceContainer) GuideProvider() language.GuideProvider      { return f.guide }
+func (f *fakeServiceContainer) AuditService() audit.Service                { return f.audSvc }
 
 // fakeWorkspaceService is a thread-safe in-memory double of workspace.Service.
 type fakeWorkspaceService struct {
@@ -1129,6 +1135,299 @@ func (s *fakeAuditService) QueryRecords(ctx context.Context, filter audit.QueryF
 	return matched, nil
 }
 
+// fakeQuestionService is a thread-safe in-memory double of question.Service.
+type fakeQuestionService struct {
+	mu        sync.RWMutex
+	seq       int64
+	questions map[uuid.UUID]question.Question
+}
+
+func newFakeQuestionService() *fakeQuestionService {
+	return &fakeQuestionService{
+		questions: make(map[uuid.UUID]question.Question),
+	}
+}
+
+func (s *fakeQuestionService) CreateQuestion(ctx context.Context, in question.CreateQuestionInput) (question.Question, error) {
+	id, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID)
+	if err != nil {
+		return question.Question{}, err
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		return question.Question{}, errs.Validation("fakeQuestionService.CreateQuestion", "title is required", errs.FieldViolation{
+			Field:       "title",
+			Description: "title must not be empty",
+		})
+	}
+	priority := int32(2)
+	if in.PriorityRank != nil {
+		priority = *in.PriorityRank
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	now := time.Now().UTC()
+	var objCopy, taskCopy *uuid.UUID
+	if in.ObjectiveID != nil {
+		v := *in.ObjectiveID
+		objCopy = &v
+	}
+	if in.TaskID != nil {
+		v := *in.TaskID
+		taskCopy = &v
+	}
+	q := question.Question{
+		ID:             uuid.New(),
+		WorkspaceID:    in.WorkspaceID,
+		ProjectID:      in.ProjectID,
+		ObjectiveID:    objCopy,
+		TaskID:         taskCopy,
+		SequenceNumber: s.seq,
+		Identifier:     fmt.Sprintf("FLW-Q%d", s.seq),
+		Title:          title,
+		Context:        strings.TrimSpace(in.Context),
+		Status:         question.StatusOpen,
+		PriorityRank:   priority,
+		AskedByActorID: id.ActorID,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	s.questions[q.ID] = q
+	return q.Clone(), nil
+}
+
+func (s *fakeQuestionService) GetQuestion(ctx context.Context, workspaceID, questionID uuid.UUID) (question.Question, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return question.Question{}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	q, ok := s.questions[questionID]
+	if !ok || q.WorkspaceID != workspaceID || q.DeletedAt != nil {
+		return question.Question{}, errs.New(errs.ErrNotFound, "fakeQuestionService.GetQuestion", "question not found")
+	}
+	return q.Clone(), nil
+}
+
+func (s *fakeQuestionService) GetQuestionByIdentifier(ctx context.Context, workspaceID uuid.UUID, identifier string) (question.Question, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return question.Question{}, err
+	}
+	norm := strings.ToUpper(strings.TrimSpace(identifier))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, q := range s.questions {
+		if q.WorkspaceID == workspaceID && q.DeletedAt == nil && q.Identifier == norm {
+			return q.Clone(), nil
+		}
+	}
+	return question.Question{}, errs.New(errs.ErrNotFound, "fakeQuestionService.GetQuestionByIdentifier", "question not found")
+}
+
+func (s *fakeQuestionService) ListQuestions(ctx context.Context, filter question.ListQuestionsFilter) ([]question.Question, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, filter.WorkspaceID); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	search := strings.ToLower(strings.TrimSpace(filter.SearchQuery))
+	var out []question.Question
+	for _, q := range s.questions {
+		if q.WorkspaceID != filter.WorkspaceID || q.DeletedAt != nil {
+			continue
+		}
+		if filter.ProjectID != uuid.Nil && q.ProjectID != filter.ProjectID {
+			continue
+		}
+		if filter.ObjectiveID != nil && (q.ObjectiveID == nil || *q.ObjectiveID != *filter.ObjectiveID) {
+			continue
+		}
+		if filter.TaskID != nil && (q.TaskID == nil || *q.TaskID != *filter.TaskID) {
+			continue
+		}
+		if filter.Status != nil && q.Status != *filter.Status {
+			continue
+		}
+		if search != "" {
+			hay := strings.ToLower(q.Identifier + " " + q.Title + " " + q.Context + " " + q.Answer)
+			if !strings.Contains(hay, search) {
+				continue
+			}
+		}
+		out = append(out, q.Clone())
+	}
+	sort.Slice(out, func(i, j int) bool {
+		openI := out[i].Status == question.StatusOpen
+		openJ := out[j].Status == question.StatusOpen
+		if openI != openJ {
+			return openI
+		}
+		if out[i].PriorityRank != out[j].PriorityRank {
+			return out[i].PriorityRank < out[j].PriorityRank
+		}
+		return out[i].SequenceNumber < out[j].SequenceNumber
+	})
+	if int(filter.Offset) >= len(out) {
+		return nil, nil
+	}
+	out = out[filter.Offset:]
+	if filter.Limit > 0 && len(out) > int(filter.Limit) {
+		out = out[:filter.Limit]
+	}
+	return out, nil
+}
+
+func (s *fakeQuestionService) UpdateQuestion(ctx context.Context, in question.UpdateQuestionInput) (question.Question, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
+		return question.Question{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.questions[in.QuestionID]
+	if !ok || q.WorkspaceID != in.WorkspaceID || q.DeletedAt != nil {
+		return question.Question{}, errs.New(errs.ErrNotFound, "fakeQuestionService.UpdateQuestion", "question not found")
+	}
+	if q.Status == question.StatusDismissed {
+		return question.Question{}, errs.New(errs.ErrPreconditionFailed, "fakeQuestionService.UpdateQuestion", "dismissed question must be reopened before updating")
+	}
+	if in.Title != nil {
+		q.Title = strings.TrimSpace(*in.Title)
+	}
+	if in.Context != nil {
+		q.Context = strings.TrimSpace(*in.Context)
+	}
+	if in.PriorityRank != nil {
+		q.PriorityRank = *in.PriorityRank
+	}
+	if in.ClearObjective {
+		q.ObjectiveID = nil
+	} else if in.ObjectiveID != nil {
+		v := *in.ObjectiveID
+		q.ObjectiveID = &v
+	}
+	if in.ClearTask {
+		q.TaskID = nil
+	} else if in.TaskID != nil {
+		v := *in.TaskID
+		q.TaskID = &v
+	}
+	q.UpdatedAt = time.Now().UTC()
+	s.questions[q.ID] = q
+	return q.Clone(), nil
+}
+
+func (s *fakeQuestionService) AnswerQuestion(ctx context.Context, in question.AnswerQuestionInput) (question.Question, error) {
+	id, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID)
+	if err != nil {
+		return question.Question{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.questions[in.QuestionID]
+	if !ok || q.WorkspaceID != in.WorkspaceID || q.DeletedAt != nil {
+		return question.Question{}, errs.New(errs.ErrNotFound, "fakeQuestionService.AnswerQuestion", "question not found")
+	}
+	if q.Status == question.StatusDismissed {
+		return question.Question{}, errs.New(errs.ErrPreconditionFailed, "fakeQuestionService.AnswerQuestion", "dismissed question must be reopened before answering")
+	}
+	now := time.Now().UTC()
+	actorID := id.ActorID
+	q.Status = question.StatusAnswered
+	q.Answer = strings.TrimSpace(in.Answer)
+	q.AnsweredByActorID = &actorID
+	q.AnsweredAt = &now
+	q.UpdatedAt = now
+	s.questions[q.ID] = q
+	return q.Clone(), nil
+}
+
+func (s *fakeQuestionService) ReopenQuestion(ctx context.Context, in question.ReopenQuestionInput) (question.Question, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
+		return question.Question{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.questions[in.QuestionID]
+	if !ok || q.WorkspaceID != in.WorkspaceID || q.DeletedAt != nil {
+		return question.Question{}, errs.New(errs.ErrNotFound, "fakeQuestionService.ReopenQuestion", "question not found")
+	}
+	if q.Status == question.StatusOpen {
+		return question.Question{}, errs.New(errs.ErrPreconditionFailed, "fakeQuestionService.ReopenQuestion", "question is already open")
+	}
+	if note := strings.TrimSpace(in.Note); note != "" {
+		combined := "Reopened note: " + note
+		if strings.TrimSpace(q.Context) != "" {
+			combined = strings.TrimSpace(q.Context) + "\n\n" + combined
+		}
+		q.Context = combined
+	}
+	q.Status = question.StatusOpen
+	q.Answer = ""
+	q.AnsweredByActorID = nil
+	q.AnsweredAt = nil
+	q.UpdatedAt = time.Now().UTC()
+	s.questions[q.ID] = q
+	return q.Clone(), nil
+}
+
+func (s *fakeQuestionService) DismissQuestion(ctx context.Context, in question.DismissQuestionInput) (question.Question, error) {
+	id, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID)
+	if err != nil {
+		return question.Question{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.questions[in.QuestionID]
+	if !ok || q.WorkspaceID != in.WorkspaceID || q.DeletedAt != nil {
+		return question.Question{}, errs.New(errs.ErrNotFound, "fakeQuestionService.DismissQuestion", "question not found")
+	}
+	if q.Status == question.StatusDismissed {
+		return question.Question{}, errs.New(errs.ErrPreconditionFailed, "fakeQuestionService.DismissQuestion", "question is already dismissed")
+	}
+	now := time.Now().UTC()
+	actorID := id.ActorID
+	q.Status = question.StatusDismissed
+	q.Answer = strings.TrimSpace(in.Reason)
+	q.AnsweredByActorID = &actorID
+	q.AnsweredAt = &now
+	q.UpdatedAt = now
+	s.questions[q.ID] = q
+	return q.Clone(), nil
+}
+
+func (s *fakeQuestionService) DeleteQuestion(ctx context.Context, workspaceID, questionID uuid.UUID) error {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.questions[questionID]
+	if !ok || q.WorkspaceID != workspaceID || q.DeletedAt != nil {
+		return errs.New(errs.ErrNotFound, "fakeQuestionService.DeleteQuestion", "question not found")
+	}
+	now := time.Now().UTC()
+	q.DeletedAt = &now
+	s.questions[questionID] = q
+	return nil
+}
+
+func (s *fakeQuestionService) CountOpenByProject(ctx context.Context, workspaceID, projectID uuid.UUID) (int64, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return 0, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var count int64
+	for _, q := range s.questions {
+		if q.WorkspaceID == workspaceID && q.ProjectID == projectID && q.DeletedAt == nil && q.Status == question.StatusOpen {
+			count++
+		}
+	}
+	return count, nil
+}
+
 func attachAuth[T any](req *connect.Request[T], wsID, actorID uuid.UUID, handle string) *connect.Request[T] {
 	req.Header().Set(connectrpc.HeaderWorkspaceID, wsID.String())
 	req.Header().Set(connectrpc.HeaderActorID, actorID.String())
@@ -1168,6 +1467,7 @@ func TestAllConnectRPCHandlersEndToEnd(t *testing.T) {
 		projSvc: newFakeProjectService(),
 		objSvc:  newFakeObjectiveService(),
 		taskSvc: newFakeTaskService(),
+		qSvc:    newFakeQuestionService(),
 		exec:    &fakeCodeExecutor{},
 		guide:   language.NewGuideProvider(),
 		audSvc:  fakeAudit,
@@ -1178,13 +1478,17 @@ func TestAllConnectRPCHandlersEndToEnd(t *testing.T) {
 		Project:   projecthandler.New(nil, svcs),
 		Objective: objectivehandler.New(nil, svcs),
 		Task:      taskhandler.New(nil, svcs),
+		Question:  questionhandler.New(nil, svcs),
 		Language:  languagehandler.New(nil, svcs),
 		Audit:     audithandler.New(nil, svcs),
+	}
+	if err := handlers.Validate(); err != nil {
+		t.Fatalf("handlers.Validate(): %v", err)
 	}
 
 	resolver := &connectrpc.HeaderIdentityResolver{
 		PublicProcedures: map[string]bool{
-			flowsk_language_pbconnect.LanguageServiceGetLanguageGuideProcedure: true,
+			flowsk_language_pbconnect.LanguageServiceGetLanguageGuideProcedure:  true,
 			flowsk_workspace_pbconnect.WorkspaceServiceCreateWorkspaceProcedure: true,
 		},
 	}
@@ -1207,6 +1511,7 @@ func TestAllConnectRPCHandlersEndToEnd(t *testing.T) {
 	projClient := flowsk_project_pbconnect.NewProjectServiceClient(httpClient, baseURL)
 	objClient := flowsk_objective_pbconnect.NewObjectiveServiceClient(httpClient, baseURL)
 	taskClient := flowsk_task_pbconnect.NewTaskServiceClient(httpClient, baseURL)
+	qClient := flowsk_question_pbconnect.NewQuestionServiceClient(httpClient, baseURL)
 	langClient := flowsk_language_pbconnect.NewLanguageServiceClient(httpClient, baseURL)
 	audClient := flowsk_audit_pbconnect.NewAuditServiceClient(httpClient, baseURL)
 
@@ -1617,6 +1922,27 @@ func TestAllConnectRPCHandlersEndToEnd(t *testing.T) {
 		t.Fatalf("ListTaskComments: err=%v count=%d", err, len(listCommentsResp.Msg.GetComments()))
 	}
 
+	decisionCommentResp, err := taskClient.AddTaskComment(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.AddTaskCommentRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		TaskId:      task1ID.String(),
+		Kind:        flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_DECISION,
+		Body:        "Selected ConnectRPC unary handlers for question lifecycle.",
+	}), wsID, actorID, "agent-alpha"))
+	if err != nil || decisionCommentResp.Msg.GetComment().GetKind() != flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_DECISION {
+		t.Fatalf("AddTaskComment(DECISION): err=%v resp=%+v", err, decisionCommentResp)
+	}
+
+	listDecisionsResp, err := taskClient.ListTaskComments(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.ListTaskCommentsRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		TaskId:      task1ID.String(),
+		KindFilter:  flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_DECISION,
+	}), wsID, actorID, "agent-alpha"))
+	if err != nil || len(listDecisionsResp.Msg.GetComments()) != 1 || listDecisionsResp.Msg.GetComments()[0].GetKind() != flowsk_task_pb.TaskCommentKind_TASK_COMMENT_KIND_DECISION {
+		t.Fatalf("ListTaskComments(DECISION): err=%v resp=%+v", err, listDecisionsResp)
+	}
+
 	transResp, err := taskClient.TransitionTaskState(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.TransitionTaskStateRequest{
 		WorkspaceId:     wsID.String(),
 		ActorId:         actorID.String(),
@@ -1708,6 +2034,93 @@ func TestAllConnectRPCHandlersEndToEnd(t *testing.T) {
 		t.Fatalf("GetAuditEvent: err=%v resp=%+v", err, getAudResp)
 	}
 
+	// 7. QuestionService: Create, Get, List, Update, Answer, Reopen, Dismiss, Delete.
+	qRank1 := int32(1)
+	task1IDStr := task1ID.String()
+	createQResp, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		ProjectId:    projectID.String(),
+		ObjectiveId:  &objIDStr,
+		TaskId:       &task1IDStr,
+		Title:        "Should QuestionService expose SSE notifications?",
+		Context:      "Need live Web UI refresh on answers.",
+		PriorityRank: &qRank1,
+	}), wsID, actorID, "agent-alpha"))
+	if err != nil || createQResp.Msg.GetQuestion().GetIdentifier() != "FLW-Q1" {
+		t.Fatalf("CreateQuestion: err=%v resp=%+v", err, createQResp)
+	}
+	qID := createQResp.Msg.GetQuestion().GetId()
+
+	getQResp, err := qClient.GetQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.GetQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  qID,
+	}), wsID, actorID, "agent-alpha"))
+	if err != nil || getQResp.Msg.GetQuestion().GetStatus() != flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN {
+		t.Fatalf("GetQuestion: err=%v resp=%+v", err, getQResp)
+	}
+
+	listQResp, err := qClient.ListQuestions(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		ProjectId:    &projFilterStr,
+		StatusFilter: flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN,
+	}), wsID, actorID, "agent-alpha"))
+	if err != nil || len(listQResp.Msg.GetQuestions()) != 1 {
+		t.Fatalf("ListQuestions: err=%v count=%d", err, len(listQResp.Msg.GetQuestions()))
+	}
+
+	updQTitle := "Should QuestionService emit SSE mutation events?"
+	updQResp, err := qClient.UpdateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.UpdateQuestionRequest{
+		WorkspaceId:    wsID.String(),
+		ActorId:        actorID.String(),
+		QuestionId:     qID,
+		Title:          &updQTitle,
+		ClearObjective: true,
+	}), wsID, actorID, "agent-alpha"))
+	if err != nil || updQResp.Msg.GetQuestion().GetTitle() != updQTitle || updQResp.Msg.GetQuestion().ObjectiveId != nil {
+		t.Fatalf("UpdateQuestion: err=%v resp=%+v", err, updQResp)
+	}
+
+	ansQResp, err := qClient.AnswerQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.AnswerQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  qID,
+		Answer:      "Yes, emit SSE events for every mutating QuestionService RPC.",
+	}), wsID, actorID, "agent-alpha"))
+	if err != nil || ansQResp.Msg.GetQuestion().GetStatus() != flowsk_question_pb.QuestionStatus_QUESTION_STATUS_ANSWERED {
+		t.Fatalf("AnswerQuestion: err=%v resp=%+v", err, ansQResp)
+	}
+
+	reopenQResp, err := qClient.ReopenQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ReopenQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  qID,
+		Note:        "Confirm payload fields",
+	}), wsID, actorID, "agent-alpha"))
+	if err != nil || reopenQResp.Msg.GetQuestion().GetStatus() != flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN {
+		t.Fatalf("ReopenQuestion: err=%v resp=%+v", err, reopenQResp)
+	}
+
+	dismissQResp, err := qClient.DismissQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.DismissQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  qID,
+		Reason:      "Superseded by ADR-12",
+	}), wsID, actorID, "agent-alpha"))
+	if err != nil || dismissQResp.Msg.GetQuestion().GetStatus() != flowsk_question_pb.QuestionStatus_QUESTION_STATUS_DISMISSED {
+		t.Fatalf("DismissQuestion: err=%v resp=%+v", err, dismissQResp)
+	}
+
+	if _, err := qClient.DeleteQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.DeleteQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  qID,
+	}), wsID, actorID, "agent-alpha")); err != nil {
+		t.Fatalf("DeleteQuestion: %v", err)
+	}
+
 	// Archive & Delete cleanup paths.
 	archProjResp, err := projClient.ArchiveProject(ctx, attachAuth(connect.NewRequest(&flowsk_project_pb.ArchiveProjectRequest{
 		WorkspaceId: wsID.String(),
@@ -1763,6 +2176,7 @@ func TestHandlersHardening_TagsPaginationFiltersAndBindingsOwnership(t *testing.
 		projSvc: newFakeProjectService(),
 		objSvc:  newFakeObjectiveService(),
 		taskSvc: fakeTasks,
+		qSvc:    newFakeQuestionService(),
 		exec:    &fakeCodeExecutor{},
 		guide:   language.NewGuideProvider(),
 		audSvc:  fakeAudit,
@@ -1774,6 +2188,7 @@ func TestHandlersHardening_TagsPaginationFiltersAndBindingsOwnership(t *testing.
 			Project:   projecthandler.New(nil, svcs),
 			Objective: objectivehandler.New(nil, svcs),
 			Task:      taskhandler.New(nil, svcs),
+			Question:  questionhandler.New(nil, svcs),
 			Language:  languagehandler.New(nil, svcs),
 			Audit:     audithandler.New(nil, svcs),
 		},
@@ -2019,5 +2434,319 @@ func TestHandlersHardening_TagsPaginationFiltersAndBindingsOwnership(t *testing.
 	}), wsID, actorID, "agent"))
 	if err != nil || len(audPage2.Msg.GetEvents()) != 1 || audPage2.Msg.GetNextPageToken() != "" {
 		t.Fatalf("ListAuditEvents page 2: err=%v count=%d token=%q", err, len(audPage2.Msg.GetEvents()), audPage2.Msg.GetNextPageToken())
+	}
+}
+
+// TestQuestionServiceHandler_AllRPCsPreconditionsAndOwnership verifies all 8
+// QuestionService RPCs, pagination, filtering, validation, preconditions, and
+// cross-workspace tenant denial.
+func TestQuestionServiceHandler_AllRPCsPreconditionsAndOwnership(t *testing.T) {
+	t.Parallel()
+
+	wsID := uuid.New()
+	foreignWSID := uuid.New()
+	actorID := uuid.New()
+	projectID := uuid.New()
+	objectiveID := uuid.New()
+	taskID := uuid.New()
+
+	svcs := &fakeServiceContainer{
+		qSvc: newFakeQuestionService(),
+	}
+	mux := connectrpc.NewMux(
+		connectrpc.HandlerSet{
+			Question: questionhandler.New(nil, svcs),
+		},
+		connect.WithInterceptors(connectrpc.NewAuthContextInterceptor(nil)),
+	)
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	qClient := flowsk_question_pbconnect.NewQuestionServiceClient(srv.Client(), srv.URL)
+	ctx := context.Background()
+
+	// 1. Create 3 questions (two in projectID, one linked to objectiveID & taskID).
+	objIDStr := objectiveID.String()
+	taskIDStr := taskID.String()
+	rank1 := int32(1)
+	rank3 := int32(3)
+
+	q1Resp, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		ProjectId:    projectID.String(),
+		ObjectiveId:  &objIDStr,
+		TaskId:       &taskIDStr,
+		Title:        "First question",
+		Context:      "Auth boundary check",
+		PriorityRank: &rank1,
+	}), wsID, actorID, "q-agent"))
+	if err != nil {
+		t.Fatalf("CreateQuestion 1: %v", err)
+	}
+	q1 := q1Resp.Msg.GetQuestion()
+	if q1.GetPriorityRank() != 1 || q1.GetStatus() != flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN {
+		t.Fatalf("unexpected q1: %+v", q1)
+	}
+
+	q2Resp, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Second question",
+	}), wsID, actorID, "q-agent"))
+	if err != nil {
+		t.Fatalf("CreateQuestion 2: %v", err)
+	}
+	if q2Resp.Msg.GetQuestion().GetPriorityRank() != 2 {
+		t.Fatalf("expected default priority_rank=2, got %d", q2Resp.Msg.GetQuestion().GetPriorityRank())
+	}
+
+	q3Resp, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		ProjectId:    projectID.String(),
+		Title:        "Third question",
+		Context:      "Pagination target",
+		PriorityRank: &rank3,
+	}), wsID, actorID, "q-agent"))
+	if err != nil {
+		t.Fatalf("CreateQuestion 3: %v", err)
+	}
+
+	// 2. Cross-workspace denial across all RPCs.
+	for name, call := range map[string]func() error{
+		"CreateQuestion": func() error {
+			_, e := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+				WorkspaceId: foreignWSID.String(),
+				ActorId:     actorID.String(),
+				ProjectId:   projectID.String(),
+				Title:       "Foreign",
+			}), wsID, actorID, "q-agent"))
+			return e
+		},
+		"GetQuestion": func() error {
+			_, e := qClient.GetQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.GetQuestionRequest{
+				WorkspaceId: foreignWSID.String(),
+				ActorId:     actorID.String(),
+				QuestionId:  q1.GetId(),
+			}), wsID, actorID, "q-agent"))
+			return e
+		},
+		"ListQuestions": func() error {
+			_, e := qClient.ListQuestions(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+				WorkspaceId: foreignWSID.String(),
+				ActorId:     actorID.String(),
+			}), wsID, actorID, "q-agent"))
+			return e
+		},
+		"UpdateQuestion": func() error {
+			newT := "Nope"
+			_, e := qClient.UpdateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.UpdateQuestionRequest{
+				WorkspaceId: foreignWSID.String(),
+				ActorId:     actorID.String(),
+				QuestionId:  q1.GetId(),
+				Title:       &newT,
+			}), wsID, actorID, "q-agent"))
+			return e
+		},
+		"AnswerQuestion": func() error {
+			_, e := qClient.AnswerQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.AnswerQuestionRequest{
+				WorkspaceId: foreignWSID.String(),
+				ActorId:     actorID.String(),
+				QuestionId:  q1.GetId(),
+				Answer:      "No",
+			}), wsID, actorID, "q-agent"))
+			return e
+		},
+		"ReopenQuestion": func() error {
+			_, e := qClient.ReopenQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ReopenQuestionRequest{
+				WorkspaceId: foreignWSID.String(),
+				ActorId:     actorID.String(),
+				QuestionId:  q1.GetId(),
+			}), wsID, actorID, "q-agent"))
+			return e
+		},
+		"DismissQuestion": func() error {
+			_, e := qClient.DismissQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.DismissQuestionRequest{
+				WorkspaceId: foreignWSID.String(),
+				ActorId:     actorID.String(),
+				QuestionId:  q1.GetId(),
+			}), wsID, actorID, "q-agent"))
+			return e
+		},
+		"DeleteQuestion": func() error {
+			_, e := qClient.DeleteQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.DeleteQuestionRequest{
+				WorkspaceId: foreignWSID.String(),
+				ActorId:     actorID.String(),
+				QuestionId:  q1.GetId(),
+			}), wsID, actorID, "q-agent"))
+			return e
+		},
+	} {
+		if err := call(); connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Fatalf("foreign %s code = %v, want %v (err=%v)", name, connect.CodeOf(err), connect.CodePermissionDenied, err)
+		}
+	}
+
+	// 3. ListQuestions pagination and filtering.
+	page1, err := qClient.ListQuestions(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		PageSize:    2,
+	}), wsID, actorID, "q-agent"))
+	if err != nil || len(page1.Msg.GetQuestions()) != 2 || page1.Msg.GetNextPageToken() != "2" {
+		t.Fatalf("ListQuestions page 1: err=%v count=%d token=%q", err, len(page1.Msg.GetQuestions()), page1.Msg.GetNextPageToken())
+	}
+	page2, err := qClient.ListQuestions(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		PageSize:    2,
+		PageToken:   page1.Msg.GetNextPageToken(),
+	}), wsID, actorID, "q-agent"))
+	if err != nil || len(page2.Msg.GetQuestions()) != 1 || page2.Msg.GetNextPageToken() != "" {
+		t.Fatalf("ListQuestions page 2: err=%v count=%d token=%q", err, len(page2.Msg.GetQuestions()), page2.Msg.GetNextPageToken())
+	}
+
+	filteredResp, err := qClient.ListQuestions(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ObjectiveId: &objIDStr,
+		TaskId:      &taskIDStr,
+		SearchQuery: "auth boundary",
+	}), wsID, actorID, "q-agent"))
+	if err != nil || len(filteredResp.Msg.GetQuestions()) != 1 || filteredResp.Msg.GetQuestions()[0].GetId() != q1.GetId() {
+		t.Fatalf("ListQuestions filtered: err=%v resp=%+v", err, filteredResp)
+	}
+
+	// 4. Inline validation errors.
+	_, err = qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "   ",
+	}), wsID, actorID, "q-agent"))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("empty title CreateQuestion code = %v, want InvalidArgument", connect.CodeOf(err))
+	}
+
+	_, err = qClient.UpdateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.UpdateQuestionRequest{
+		WorkspaceId:    wsID.String(),
+		ActorId:        actorID.String(),
+		QuestionId:     q1.GetId(),
+		ObjectiveId:    &objIDStr,
+		ClearObjective: true,
+	}), wsID, actorID, "q-agent"))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("conflicting objective update code = %v, want InvalidArgument", connect.CodeOf(err))
+	}
+
+	_, err = qClient.AnswerQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.AnswerQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q1.GetId(),
+		Answer:      "   ",
+	}), wsID, actorID, "q-agent"))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("empty answer code = %v, want InvalidArgument", connect.CodeOf(err))
+	}
+
+	// 5. Lifecycle precondition checks.
+	// Reopen an already OPEN question -> FailedPrecondition.
+	_, err = qClient.ReopenQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ReopenQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q1.GetId(),
+	}), wsID, actorID, "q-agent"))
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("ReopenQuestion on OPEN code = %v, want FailedPrecondition", connect.CodeOf(err))
+	}
+
+	// Dismiss q1 -> subsequent Dismiss, Answer, Update fail with FailedPrecondition.
+	if _, err := qClient.DismissQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.DismissQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q1.GetId(),
+		Reason:      "Out of scope",
+	}), wsID, actorID, "q-agent")); err != nil {
+		t.Fatalf("DismissQuestion: %v", err)
+	}
+
+	_, err = qClient.DismissQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.DismissQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q1.GetId(),
+	}), wsID, actorID, "q-agent"))
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("DismissQuestion on DISMISSED code = %v, want FailedPrecondition", connect.CodeOf(err))
+	}
+
+	_, err = qClient.AnswerQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.AnswerQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q1.GetId(),
+		Answer:      "Too late",
+	}), wsID, actorID, "q-agent"))
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("AnswerQuestion on DISMISSED code = %v, want FailedPrecondition", connect.CodeOf(err))
+	}
+
+	newTitle := "Cannot update dismissed"
+	_, err = qClient.UpdateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.UpdateQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q1.GetId(),
+		Title:       &newTitle,
+	}), wsID, actorID, "q-agent"))
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("UpdateQuestion on DISMISSED code = %v, want FailedPrecondition", connect.CodeOf(err))
+	}
+
+	// Reopen q1, answer it, filter ListQuestions by ANSWERED, then delete q3 and verify NotFound.
+	if _, err := qClient.ReopenQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ReopenQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q1.GetId(),
+		Note:        "Back in scope",
+	}), wsID, actorID, "q-agent")); err != nil {
+		t.Fatalf("ReopenQuestion after dismiss: %v", err)
+	}
+
+	ansResp, err := qClient.AnswerQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.AnswerQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q1.GetId(),
+		Answer:      "Enforce strict workspace ownership.",
+	}), wsID, actorID, "q-agent"))
+	if err != nil || ansResp.Msg.GetQuestion().GetAnsweredByActorId() != actorID.String() {
+		t.Fatalf("AnswerQuestion after reopen: err=%v resp=%+v", err, ansResp)
+	}
+
+	answeredList, err := qClient.ListQuestions(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		StatusFilter: flowsk_question_pb.QuestionStatus_QUESTION_STATUS_ANSWERED,
+	}), wsID, actorID, "q-agent"))
+	if err != nil || len(answeredList.Msg.GetQuestions()) != 1 || answeredList.Msg.GetQuestions()[0].GetId() != q1.GetId() {
+		t.Fatalf("ListQuestions(ANSWERED): err=%v resp=%+v", err, answeredList)
+	}
+
+	delResp, err := qClient.DeleteQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.DeleteQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q3Resp.Msg.GetQuestion().GetId(),
+	}), wsID, actorID, "q-agent"))
+	if err != nil || delResp.Msg.GetDeletedQuestionId() != q3Resp.Msg.GetQuestion().GetId() {
+		t.Fatalf("DeleteQuestion: err=%v resp=%+v", err, delResp)
+	}
+
+	_, err = qClient.GetQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.GetQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q3Resp.Msg.GetQuestion().GetId(),
+	}), wsID, actorID, "q-agent"))
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("GetQuestion after delete code = %v, want NotFound", connect.CodeOf(err))
 	}
 }

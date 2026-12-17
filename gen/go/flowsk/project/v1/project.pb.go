@@ -2315,7 +2315,7 @@ type ProjectBinding struct {
 	ChildProjectId string `protobuf:"bytes,4,opt,name=child_project_id,json=childProjectId,proto3" json:"child_project_id,omitempty"`
 	// Optional relative subpath inside the parent repository (e.g., "apps/web"); never an absolute host path.
 	ScopeSubpath string `protobuf:"bytes,5,opt,name=scope_subpath,json=scopeSubpath,proto3" json:"scope_subpath,omitempty"`
-	// Optional actor UUID that created the binding.
+	// Optional actor UUID that created the binding (empty string or valid UUID).
 	CreatedByActorId string `protobuf:"bytes,6,opt,name=created_by_actor_id,json=createdByActorId,proto3" json:"created_by_actor_id,omitempty"`
 	// UTC timestamp when the binding was created.
 	CreatedAt *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
@@ -3317,14 +3317,14 @@ const file_flowsk_project_v1_project_proto_rawDesc = "" +
 	"project_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tprojectId\x12#\n" +
 	"\blabel_id\x18\x04 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\alabelId\"I\n" +
 	"\x13DeleteLabelResponse\x122\n" +
-	"\x10deleted_label_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x0edeletedLabelId\"\x95\x03\n" +
+	"\x10deleted_label_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x0edeletedLabelId\"\xef\x03\n" +
 	"\x0eProjectBinding\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x124\n" +
 	"\x11parent_project_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x0fparentProjectId\x122\n" +
 	"\x10child_project_id\x18\x04 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x0echildProjectId\x12-\n" +
-	"\rscope_subpath\x18\x05 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x02R\fscopeSubpath\x12-\n" +
-	"\x13created_by_actor_id\x18\x06 \x01(\tR\x10createdByActorId\x129\n" +
+	"\rscope_subpath\x18\x05 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x02R\fscopeSubpath\x12\x86\x01\n" +
+	"\x13created_by_actor_id\x18\x06 \x01(\tBW\xbaHTrR2P^$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$R\x10createdByActorId\x129\n" +
 	"\n" +
 	"created_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +

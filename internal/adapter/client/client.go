@@ -21,6 +21,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/language/v1/flowsk_language_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/objective/v1/flowsk_objective_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/project/v1/flowsk_project_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
@@ -246,6 +247,11 @@ type TaskClientProvider interface {
 	TaskClient() flowsk_task_pbconnect.TaskServiceClient
 }
 
+// QuestionClientProvider exposes the generated QuestionService Connect client.
+type QuestionClientProvider interface {
+	QuestionClient() flowsk_question_pbconnect.QuestionServiceClient
+}
+
 // LanguageClientProvider exposes the generated LanguageService Connect client
 // used for executing sandboxed Cloudflare Code Mode ES6 JavaScript scripts and
 // fetching the on-demand TypeScript SDK specification.
@@ -258,27 +264,46 @@ type AuditClientProvider interface {
 	AuditClient() flowsk_audit_pbconnect.AuditServiceClient
 }
 
+// ClientProvider aggregates all single-service Buf Connect client provider
+// interfaces exposed by *Provider. Higher-level packages should depend on
+// narrow single-service provider interfaces (such as QuestionClientProvider or
+// TaskClientProvider) rather than ClientProvider or *Provider directly.
+type ClientProvider interface {
+	WorkspaceClientProvider
+	ProjectClientProvider
+	ObjectiveClientProvider
+	TaskClientProvider
+	QuestionClientProvider
+	LanguageClientProvider
+	AuditClientProvider
+}
+
 // Provider aggregates all typed Buf Connect service clients over a shared
 // HTTP transport pool. Higher-level packages should accept narrow provider
-// interfaces (such as TaskClientProvider) rather than *Provider directly.
+// interfaces (such as TaskClientProvider or QuestionClientProvider) rather than
+// *Provider directly.
 type Provider struct {
 	baseURL         string
 	workspaceClient flowsk_workspace_pbconnect.WorkspaceServiceClient
 	projectClient   flowsk_project_pbconnect.ProjectServiceClient
 	objectiveClient flowsk_objective_pbconnect.ObjectiveServiceClient
 	taskClient      flowsk_task_pbconnect.TaskServiceClient
+	questionClient  flowsk_question_pbconnect.QuestionServiceClient
 	languageClient  flowsk_language_pbconnect.LanguageServiceClient
 	auditClient     flowsk_audit_pbconnect.AuditServiceClient
 }
 
-// Compile-time checks ensuring *Provider satisfies all segregated client provider interfaces.
+// Compile-time checks ensuring *Provider satisfies all segregated and composite
+// client provider interfaces.
 var (
 	_ WorkspaceClientProvider = (*Provider)(nil)
 	_ ProjectClientProvider   = (*Provider)(nil)
 	_ ObjectiveClientProvider = (*Provider)(nil)
 	_ TaskClientProvider      = (*Provider)(nil)
+	_ QuestionClientProvider  = (*Provider)(nil)
 	_ LanguageClientProvider  = (*Provider)(nil)
 	_ AuditClientProvider     = (*Provider)(nil)
+	_ ClientProvider          = (*Provider)(nil)
 )
 
 // NewValidatedProvider validates cfg (including HTTP/HTTPS BaseURL constraints)
@@ -322,6 +347,7 @@ func NewProvider(cfg Config) *Provider {
 		projectClient:   flowsk_project_pbconnect.NewProjectServiceClient(httpClient, baseURL, opts...),
 		objectiveClient: flowsk_objective_pbconnect.NewObjectiveServiceClient(httpClient, baseURL, opts...),
 		taskClient:      flowsk_task_pbconnect.NewTaskServiceClient(httpClient, baseURL, opts...),
+		questionClient:  flowsk_question_pbconnect.NewQuestionServiceClient(httpClient, baseURL, opts...),
 		languageClient:  flowsk_language_pbconnect.NewLanguageServiceClient(httpClient, baseURL, opts...),
 		auditClient:     flowsk_audit_pbconnect.NewAuditServiceClient(httpClient, baseURL, opts...),
 	}
@@ -350,6 +376,11 @@ func (p *Provider) ObjectiveClient() flowsk_objective_pbconnect.ObjectiveService
 // TaskClient returns the pre-initialized TaskService Connect client.
 func (p *Provider) TaskClient() flowsk_task_pbconnect.TaskServiceClient {
 	return p.taskClient
+}
+
+// QuestionClient returns the pre-initialized QuestionService Connect client.
+func (p *Provider) QuestionClient() flowsk_question_pbconnect.QuestionServiceClient {
+	return p.questionClient
 }
 
 // LanguageClient returns the pre-initialized LanguageService Connect client.

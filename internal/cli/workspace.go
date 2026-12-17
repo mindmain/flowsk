@@ -75,9 +75,6 @@ func (h *workspaceHandler) newCreateSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("workspace create context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			slug := strings.TrimSpace(args[0])
 			if slug == "" {
 				return errors.New("workspace slug must not be empty")
@@ -85,6 +82,9 @@ func (h *workspaceHandler) newCreateSubcommand() *cobra.Command {
 			dispName := strings.TrimSpace(name)
 			if dispName == "" {
 				dispName = slug
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, err := h.client.CreateWorkspace(ctx, CreateWorkspaceInput{
 				Slug:        slug,
@@ -119,11 +119,11 @@ func (h *workspaceHandler) newListSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("workspace list context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			if limit <= 0 {
 				return fmt.Errorf("--limit must be > 0, got %d", limit)
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			res, err := h.client.ListWorkspaces(ctx, ListWorkspacesInput{
 				Limit:  limit,
@@ -152,12 +152,16 @@ func (h *workspaceHandler) newGetSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("workspace get context canceled: %w", err)
 			}
+			ref := defaultWorkspace(h.opts.Workspace)
+			if len(args) == 1 {
+				trimmed := strings.TrimSpace(args[0])
+				if trimmed == "" {
+					return errors.New("workspace identifier must not be empty")
+				}
+				ref = trimmed
+			}
 			if h.client == nil {
 				return ErrNotImplemented
-			}
-			ref := defaultWorkspace(h.opts.Workspace)
-			if len(args) == 1 && strings.TrimSpace(args[0]) != "" {
-				ref = strings.TrimSpace(args[0])
 			}
 			ws, err := h.client.GetWorkspace(ctx, ref)
 			if err != nil {
@@ -222,9 +226,6 @@ func (h *workspaceHandler) newActorSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("workspace actor register context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			handle := strings.TrimSpace(args[0])
 			if handle == "" {
 				return errors.New("actor handle must not be empty")
@@ -232,6 +233,9 @@ func (h *workspaceHandler) newActorSubcommand() *cobra.Command {
 			normKind, err := validateActorKind(kind)
 			if err != nil {
 				return err
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			act, err := h.client.RegisterActor(ctx, RegisterActorInput{
 				Workspace:   defaultWorkspace(h.opts.Workspace),
@@ -266,9 +270,6 @@ func (h *workspaceHandler) newActorSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("workspace actor list context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			if limit <= 0 {
 				return fmt.Errorf("--limit must be > 0, got %d", limit)
 			}
@@ -279,6 +280,9 @@ func (h *workspaceHandler) newActorSubcommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			res, err := h.client.ListActors(ctx, ListActorsInput{
 				Workspace: defaultWorkspace(h.opts.Workspace),

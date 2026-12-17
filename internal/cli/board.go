@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -69,6 +70,8 @@ func newBoardCommand(opts *GlobalOptions, deps boardCommandDeps) *cobra.Command 
 		searchQuery      string
 		objectiveFilter  string
 		maxTasksPerCol   int
+		watch            bool
+		watchInterval    time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -90,6 +93,10 @@ func newBoardCommand(opts *GlobalOptions, deps boardCommandDeps) *cobra.Command 
   # Full board for the project (or sub-project) bound to the current folder
   flowsk board
 
+  # Live-refreshing terminal dashboard
+  flowsk board --watch
+  flowsk status --watch --interval 1s
+
   # Include completed tasks in workflow columns
   flowsk status --include-completed`,
 		Args: cobra.NoArgs,
@@ -98,138 +105,40 @@ func newBoardCommand(opts *GlobalOptions, deps boardCommandDeps) *cobra.Command 
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("board context canceled: %w", err)
 			}
-			if h.projects == nil || h.objectives == nil || h.tasks == nil {
-				return ErrNotImplemented
-			}
 			if maxTasksPerCol <= 0 {
 				return fmt.Errorf("--limit-per-state must be > 0, got %d", maxTasksPerCol)
 			}
-
-			ws, projRef := resolveOptionalProject(ctx, h.opts, h.localPaths)
-			if allProjects || projRef == "" {
-				overview, err := h.buildWorkspaceOverview(ctx, ws)
-				if err != nil {
-					return err
-				}
-				return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, overview)
+			if watch && watchInterval < minWatchInterval {
+				return fmt.Errorf("--interval must be >= %s when --watch is enabled, got %s", minWatchInterval, watchInterval)
+			}
+			effState, stateErr := resolveExclusiveStateFilter("", onlyDone, onlyInProgress, onlyTodo, false)
+			if stateErr != nil {
+				return stateErr
+			}
+			if h.projects == nil || h.objectives == nil || h.tasks == nil {
+				return ErrNotImplemented
 			}
 
-			projView, err := h.projects.GetProject(ctx, ws, projRef)
-			if err != nil {
-				return err
+			cfg := boardFetchConfig{
+				allProjects:      allProjects,
+				includeCompleted: includeCompleted,
+				onlyDone:         onlyDone,
+				effState:         effState,
+				onlyBlocked:      onlyBlocked,
+				searchQuery:      searchQuery,
+				objectiveFilter:  objectiveFilter,
+				maxTasksPerCol:   maxTasksPerCol,
 			}
-			states, err := h.projects.ListStates(ctx, ws, projRef)
-			if err != nil {
-				return err
-			}
-			objRes, err := h.objectives.ListObjectives(ctx, ListObjectivesInput{
-				Workspace: ws,
-				Project:   projView.Key,
-				Limit:     200,
-			})
-			if err != nil {
-				return err
-			}
-
-			// Fetch unfiltered project tasks first for accurate project-wide state counts.
-			allTasksRes, err := h.tasks.ListTasks(ctx, ListTasksInput{
-				Workspace:       ws,
-				Project:         projView.Key,
-				IncludeArchived: true,
-				Priority:        -1,
-				Limit:           500,
-			})
-			if err != nil {
-				return err
-			}
-			fullCounts := computeProjectStateCounts(allTasksRes.Items)
-
-			effState := ""
-			effShowCompleted := includeCompleted
-			switch {
-			case onlyDone:
-				effState = "done"
-				effShowCompleted = true
-			case onlyInProgress:
-				effState = "in_progress"
-			case onlyTodo:
-				effState = "todo"
-			}
-			if strings.Contains(strings.ToLower(searchQuery), "state:done") || strings.Contains(strings.ToLower(searchQuery), "is:done") {
-				effShowCompleted = true
-			}
-
-			var visibleTasks []TaskSummaryView
-			for _, it := range allTasksRes.Items {
-				if strings.EqualFold(it.Category, "archived") || strings.EqualFold(it.State, "archived") {
-					continue
-				}
-				visibleTasks = append(visibleTasks, it)
-			}
-			if effState != "" || onlyBlocked || strings.TrimSpace(searchQuery) != "" || strings.TrimSpace(objectiveFilter) != "" {
-				filteredRes, fErr := h.tasks.ListTasks(ctx, ListTasksInput{
-					Workspace: ws,
-					Project:   projView.Key,
-					Objective: strings.TrimSpace(objectiveFilter),
-					State:     effState,
-					Blocked:   onlyBlocked,
-					Query:     strings.TrimSpace(searchQuery),
-					Priority:  -1,
-					Limit:     500,
+			if watch {
+				return h.runBoardWatch(ctx, cmd.OutOrStdout(), cfg, boardWatchOptions{
+					interval: watchInterval,
 				})
-				if fErr != nil {
-					return fErr
-				}
-				visibleTasks = filteredRes.Items
 			}
-
-			board := assembleBoardView(projView, states, objRes.Items, visibleTasks, effShowCompleted, strings.TrimSpace(objectiveFilter), maxTasksPerCol)
-			board.StateCounts = fullCounts
-			if orphanRep, oErr := h.tasks.InspectOrphans(ctx, ws); oErr == nil {
-				board.OrphanIssuesCount = orphanRep.TotalIssues
+			payload, err := h.fetchBoardPayload(ctx, cfg)
+			if err != nil {
+				return err
 			}
-
-			// Enrich with client-local Git worktrees & child/parent sub-project bindings.
-			var allLocal []LocalProjectBinding
-			if h.localPaths != nil {
-				allLocal, _ = h.localPaths.ListByProject(ctx, ws, "")
-			}
-			allBindings, _ := h.projects.ListProjectBindings(ctx, ListProjectBindingsInput{Workspace: ws})
-			var parentKeys []string
-			scopeSubpath := ""
-			for _, b := range allBindings {
-				if strings.EqualFold(b.ChildKey, projView.Key) || b.ChildProjectID == projView.ID {
-					if b.ParentKey != "" {
-						parentKeys = append(parentKeys, b.ParentKey)
-					}
-					if scopeSubpath == "" && b.ScopeSubpath != "" {
-						scopeSubpath = b.ScopeSubpath
-					}
-				}
-			}
-			board.ParentKeys = parentKeys
-			board.ScopeSubpath = scopeSubpath
-			board.Worktrees = collectProjectWorktrees(ctx, projView.Key, scopeSubpath, parentKeys, allLocal)
-
-			// Populate separate child sub-project status summaries if any exist.
-			var childSummaries []ProjectStatusSummaryView
-			for _, b := range allBindings {
-				if !strings.EqualFold(b.ParentKey, projView.Key) && b.ParentProjectID != projView.ID {
-					continue
-				}
-				childRef := firstNonEmptyCLI(b.ChildKey, b.ChildProjectID)
-				childProj, cErr := h.projects.GetProject(ctx, ws, childRef)
-				if cErr != nil || childProj.Status == "archived" {
-					continue
-				}
-				sum, sErr := h.buildSingleProjectSummary(ctx, ws, childProj, b.ScopeSubpath, 1, []string{projView.Key}, allLocal)
-				if sErr == nil {
-					childSummaries = append(childSummaries, sum)
-				}
-			}
-			board.Subprojects = childSummaries
-
-			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, board)
+			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, payload)
 		},
 	}
 
@@ -242,8 +151,139 @@ func newBoardCommand(opts *GlobalOptions, deps boardCommandDeps) *cobra.Command 
 	cmd.Flags().StringVarP(&searchQuery, "search", "q", "", "Filter board tasks using GitHub-style query (e.g. 'state:done #storage sqlite')")
 	cmd.Flags().StringVar(&objectiveFilter, "objective", "", "Optional goal/objective UUID or slug to focus the board")
 	cmd.Flags().IntVar(&maxTasksPerCol, "limit-per-state", 15, "Maximum tasks displayed per workflow column before summarizing")
+	cmd.Flags().BoolVarP(&watch, "watch", "w", false, "Live-refreshing terminal dashboard")
+	cmd.Flags().DurationVar(&watchInterval, "interval", defaultWatchInterval, "Refresh interval in --watch mode (minimum 250ms)")
 
 	return cmd
+}
+
+type boardFetchConfig struct {
+	allProjects      bool
+	includeCompleted bool
+	onlyDone         bool
+	effState         string
+	onlyBlocked      bool
+	searchQuery      string
+	objectiveFilter  string
+	maxTasksPerCol   int
+}
+
+func (h *boardHandler) fetchBoardPayload(ctx context.Context, cfg boardFetchConfig) (any, error) {
+	ws, projRef := resolveOptionalProject(ctx, h.opts, h.localPaths)
+	if cfg.allProjects || projRef == "" {
+		return h.buildWorkspaceOverview(ctx, ws)
+	}
+
+	projView, err := h.projects.GetProject(ctx, ws, projRef)
+	if err != nil {
+		return nil, err
+	}
+	states, err := h.projects.ListStates(ctx, ws, projRef)
+	if err != nil {
+		return nil, err
+	}
+	objRes, err := h.objectives.ListObjectives(ctx, ListObjectivesInput{
+		Workspace: ws,
+		Project:   projView.Key,
+		Limit:     200,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Fetch unfiltered project tasks first for accurate project-wide state counts.
+	allTasksRes, err := h.tasks.ListTasks(ctx, ListTasksInput{
+		Workspace:       ws,
+		Project:         projView.Key,
+		IncludeArchived: true,
+		Priority:        -1,
+		Limit:           500,
+	})
+	if err != nil {
+		return nil, err
+	}
+	fullCounts := computeProjectStateCounts(allTasksRes.Items)
+
+	effShowCompleted := cfg.includeCompleted || cfg.onlyDone
+	if strings.Contains(strings.ToLower(cfg.searchQuery), "state:done") || strings.Contains(strings.ToLower(cfg.searchQuery), "is:done") {
+		effShowCompleted = true
+	}
+
+	var visibleTasks []TaskSummaryView
+	for _, it := range allTasksRes.Items {
+		if strings.EqualFold(it.Category, "archived") || strings.EqualFold(it.State, "archived") {
+			continue
+		}
+		visibleTasks = append(visibleTasks, it)
+	}
+	if cfg.effState != "" || cfg.onlyBlocked || strings.TrimSpace(cfg.searchQuery) != "" || strings.TrimSpace(cfg.objectiveFilter) != "" {
+		filteredRes, fErr := h.tasks.ListTasks(ctx, ListTasksInput{
+			Workspace: ws,
+			Project:   projView.Key,
+			Objective: strings.TrimSpace(cfg.objectiveFilter),
+			State:     cfg.effState,
+			Blocked:   cfg.onlyBlocked,
+			Query:     strings.TrimSpace(cfg.searchQuery),
+			Priority:  -1,
+			Limit:     500,
+		})
+		if fErr != nil {
+			return nil, fErr
+		}
+		visibleTasks = filteredRes.Items
+	}
+
+	maxPerCol := cfg.maxTasksPerCol
+	if maxPerCol <= 0 {
+		maxPerCol = 15
+	}
+	board := assembleBoardView(projView, states, objRes.Items, visibleTasks, effShowCompleted, strings.TrimSpace(cfg.objectiveFilter), maxPerCol)
+	board.StateCounts = fullCounts
+	if orphanRep, oErr := h.tasks.InspectOrphans(ctx, ws); oErr == nil {
+		board.OrphanIssuesCount = orphanRep.TotalIssues
+	}
+
+	// Enrich with client-local Git worktrees & child/parent sub-project bindings.
+	var allLocal []LocalProjectBinding
+	if h.localPaths != nil {
+		allLocal, _ = h.localPaths.ListByProject(ctx, ws, "")
+	}
+	allBindings, _ := h.projects.ListProjectBindings(ctx, ListProjectBindingsInput{Workspace: ws})
+	var parentKeys []string
+	scopeSubpath := ""
+	for _, b := range allBindings {
+		if strings.EqualFold(b.ChildKey, projView.Key) || b.ChildProjectID == projView.ID {
+			if b.ParentKey != "" {
+				parentKeys = append(parentKeys, b.ParentKey)
+			}
+			if scopeSubpath == "" && b.ScopeSubpath != "" {
+				scopeSubpath = b.ScopeSubpath
+			}
+		}
+	}
+	board.ParentKeys = parentKeys
+	board.ScopeSubpath = scopeSubpath
+	board.Worktrees = collectProjectWorktrees(ctx, projView.Key, scopeSubpath, parentKeys, allLocal)
+
+	// Populate separate child sub-project status summaries if any exist.
+	var childSummaries []ProjectStatusSummaryView
+	for _, b := range allBindings {
+		if !strings.EqualFold(b.ParentKey, projView.Key) && b.ParentProjectID != projView.ID {
+			continue
+		}
+		childRef := firstNonEmptyCLI(b.ChildKey, b.ChildProjectID)
+		childProj, cErr := h.projects.GetProject(ctx, ws, childRef)
+		if cErr != nil || childProj.Status == "archived" {
+			continue
+		}
+		sum, sErr := h.buildSingleProjectSummary(ctx, ws, childProj, b.ScopeSubpath, 1, []string{projView.Key}, allLocal)
+		if sErr == nil {
+			childSummaries = append(childSummaries, sum)
+		}
+	}
+	board.Subprojects = childSummaries
+
+	return board, nil
 }
 
 func (h *boardHandler) buildWorkspaceOverview(ctx context.Context, ws string) (WorkspaceOverviewView, error) {

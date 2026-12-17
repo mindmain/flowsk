@@ -1,0 +1,315 @@
+// Package flowsk.question.v1 defines workspace- and project-scoped open
+// architectural, product, and execution questions raised by humans or agents
+// and resolved through explicit answers or dismissals over Buf Connect.
+syntax = "proto3";
+
+package flowsk.question.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/mindmain/flowsk/gen/go/flowsk/question/v1;flowsk_question_pb";
+
+// QuestionStatus tracks the resolution lifecycle of a Question inside a project.
+enum QuestionStatus {
+  // Default unspecified status; rejected when persisted on a Question entity.
+  QUESTION_STATUS_UNSPECIFIED = 0;
+  // Question is open and awaiting an answer or decision from a collaborator.
+  QUESTION_STATUS_OPEN = 1;
+  // Question has received an authoritative answer and recorded a resolver actor.
+  QUESTION_STATUS_ANSWERED = 2;
+  // Question was closed as no longer relevant, duplicate, or superseded.
+  QUESTION_STATUS_DISMISSED = 3;
+}
+
+// Question models an open ambiguity, specification gap, or decision prompt
+// scoped to a Project and optionally linked to an Objective or Task.
+message Question {
+  // Unique question identifier (UUID).
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace identifier (UUID) for strict multi-tenant isolation.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Owning project identifier (UUID).
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional parent objective (milestone, cycle, or goal) UUID associated with this question.
+  optional string objective_id = 4 [(buf.validate.field).string.uuid = true];
+  // Optional task UUID associated with this question.
+  optional string task_id = 5 [(buf.validate.field).string.uuid = true];
+  // Immutable project-prefixed compact key (e.g., "FLW-Q12").
+  string identifier = 6 [(buf.validate.field).string = {
+    min_len: 5
+    max_len: 26
+    pattern: "^[A-Z][A-Z0-9]{1,9}-Q[1-9][0-9]*$"
+  }];
+  // Per-project 1-based monotonic sequence number corresponding to the numeric suffix of identifier.
+  int64 sequence_number = 7 [(buf.validate.field).int64.gte = 1];
+  // Concise single-line question headline.
+  string title = 8 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 300
+  }];
+  // Detailed Markdown background, options considered, and impact context.
+  string context = 9 [(buf.validate.field).string.max_len = 16000];
+  // Current lifecycle state of the question (OPEN, ANSWERED, or DISMISSED).
+  QuestionStatus status = 10 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Relative urgency rank within the project (0 = none, 1 = urgent .. 4 = low).
+  int32 priority_rank = 11 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 4
+  }];
+  // Markdown answer or dismissal rationale recorded once resolved.
+  string answer = 12 [(buf.validate.field).string.max_len = 16000];
+  // Actor UUID that originally raised the question.
+  string asked_by_actor_id = 13 [(buf.validate.field).string.uuid = true];
+  // Optional actor UUID that answered or dismissed the question.
+  optional string answered_by_actor_id = 14 [(buf.validate.field).string.uuid = true];
+  // UTC timestamp when the question was answered or dismissed (unset while OPEN).
+  google.protobuf.Timestamp answered_at = 15;
+  // UTC timestamp when the question was created.
+  google.protobuf.Timestamp created_at = 16;
+  // UTC timestamp when the question was last modified.
+  google.protobuf.Timestamp updated_at = 17;
+}
+
+// QuestionService manages open questions, answers, dismissals, and reopenings
+// across projects, objectives, and tasks over Buf Connect.
+service QuestionService {
+  // CreateQuestion mints a sequential project question key (e.g., "FLW-Q1") and opens a new Question.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (project/objective/task), ALREADY_EXISTS.
+  rpc CreateQuestion(CreateQuestionRequest) returns (CreateQuestionResponse);
+
+  // GetQuestion retrieves a single active Question by UUID within the workspace.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc GetQuestion(GetQuestionRequest) returns (GetQuestionResponse);
+
+  // ListQuestions searches and filters Questions within a workspace with optional
+  // scoping by project, objective, task, status, and text query.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (project/objective/task filter).
+  rpc ListQuestions(ListQuestionsRequest) returns (ListQuestionsResponse);
+
+  // UpdateQuestion modifies mutable question metadata (title, context, priority_rank,
+  // or linked objective/task references).
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
+  rpc UpdateQuestion(UpdateQuestionRequest) returns (UpdateQuestionResponse);
+
+  // AnswerQuestion records an authoritative answer on a Question and transitions its
+  // status to QUESTION_STATUS_ANSWERED.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already dismissed).
+  rpc AnswerQuestion(AnswerQuestionRequest) returns (AnswerQuestionResponse);
+
+  // ReopenQuestion transitions an ANSWERED or DISMISSED Question back to QUESTION_STATUS_OPEN
+  // with an optional explanatory note.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already open).
+  rpc ReopenQuestion(ReopenQuestionRequest) returns (ReopenQuestionResponse);
+
+  // DismissQuestion closes a Question as QUESTION_STATUS_DISMISSED with an optional rationale.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already dismissed).
+  rpc DismissQuestion(DismissQuestionRequest) returns (DismissQuestionResponse);
+
+  // DeleteQuestion soft-deletes a Question within the workspace.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
+  rpc DeleteQuestion(DeleteQuestionRequest) returns (DeleteQuestionResponse);
+}
+
+// CreateQuestionRequest carries fields required to open a new Question in a Project.
+message CreateQuestionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated actor UUID raising the question.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target project UUID under which the question and its sequence number are allocated.
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional objective UUID linking this question to a milestone, cycle, or goal.
+  optional string objective_id = 4 [(buf.validate.field).string.uuid = true];
+  // Optional task UUID linking this question to a concrete work item.
+  optional string task_id = 5 [(buf.validate.field).string.uuid = true];
+  // Concise single-line question title.
+  string title = 6 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 300
+  }];
+  // Optional Markdown background context and candidate options.
+  string context = 7 [(buf.validate.field).string.max_len = 16000];
+  // Optional urgency rank (0 = none, 1 = urgent .. 4 = low; defaults to 2 when omitted).
+  optional int32 priority_rank = 8 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 4
+  }];
+}
+
+// CreateQuestionResponse wraps the newly opened Question.
+message CreateQuestionResponse {
+  // Created question entity with its allocated identifier (e.g., "FLW-Q1").
+  Question question = 1;
+}
+
+// GetQuestionRequest looks up a Question by UUID within a workspace.
+message GetQuestionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated caller actor UUID.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target question UUID.
+  string question_id = 3 [(buf.validate.field).string.uuid = true];
+}
+
+// GetQuestionResponse returns the requested Question.
+message GetQuestionResponse {
+  // Matched question entity.
+  Question question = 1;
+}
+
+// ListQuestionsRequest specifies filters and pagination for listing Questions.
+message ListQuestionsRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated caller actor UUID.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Optional project UUID filter.
+  optional string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional objective UUID filter.
+  optional string objective_id = 4 [(buf.validate.field).string.uuid = true];
+  // Optional task UUID filter.
+  optional string task_id = 5 [(buf.validate.field).string.uuid = true];
+  // Optional status filter (QUESTION_STATUS_UNSPECIFIED returns all statuses).
+  QuestionStatus status_filter = 6 [(buf.validate.field).enum.defined_only = true];
+  // Optional case-insensitive text search across identifier, title, context, and answer.
+  string search_query = 7 [(buf.validate.field).string.max_len = 256];
+  // Maximum number of questions to return (0 uses server default, max 200).
+  int32 page_size = 8 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 200
+  }];
+  // Opaque pagination cursor from a previous ListQuestionsResponse.
+  string page_token = 9 [(buf.validate.field).string.max_len = 512];
+}
+
+// ListQuestionsResponse contains a paginated list of matching Questions.
+message ListQuestionsResponse {
+  // Questions matching the filter predicates.
+  repeated Question questions = 1;
+  // Opaque pagination cursor for the next page, or empty when exhausted.
+  string next_page_token = 2;
+}
+
+// UpdateQuestionRequest applies partial modifications to an existing Question.
+message UpdateQuestionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated actor UUID performing the update.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target question UUID to update.
+  string question_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional updated question title.
+  optional string title = 4 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 300
+  }];
+  // Optional updated Markdown background context.
+  optional string context = 5 [(buf.validate.field).string.max_len = 16000];
+  // Optional updated urgency rank (0 = none, 1 = urgent .. 4 = low).
+  optional int32 priority_rank = 6 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 4
+  }];
+  // Optional updated objective UUID.
+  optional string objective_id = 7 [(buf.validate.field).string.uuid = true];
+  // When true, detaches the question from its current objective.
+  bool clear_objective = 8;
+  // Optional updated task UUID.
+  optional string task_id = 9 [(buf.validate.field).string.uuid = true];
+  // When true, detaches the question from its current task.
+  bool clear_task = 10;
+}
+
+// UpdateQuestionResponse wraps the updated Question entity.
+message UpdateQuestionResponse {
+  // Question entity after applying updates.
+  Question question = 1;
+}
+
+// AnswerQuestionRequest records an authoritative answer on a Question.
+message AnswerQuestionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated actor UUID submitting the answer.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target question UUID to answer.
+  string question_id = 3 [(buf.validate.field).string.uuid = true];
+  // Non-empty Markdown answer or decision text.
+  string answer = 4 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 16000
+  }];
+}
+
+// AnswerQuestionResponse wraps the answered Question entity.
+message AnswerQuestionResponse {
+  // Question updated with status QUESTION_STATUS_ANSWERED, answer text, answered_by_actor_id, and answered_at.
+  Question question = 1;
+}
+
+// ReopenQuestionRequest transitions a resolved or dismissed Question back to OPEN.
+message ReopenQuestionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated actor UUID reopening the question.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target question UUID to reopen.
+  string question_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional explanatory note explaining why the question is being reopened.
+  string note = 4 [(buf.validate.field).string.max_len = 4000];
+}
+
+// ReopenQuestionResponse wraps the reopened Question entity.
+message ReopenQuestionResponse {
+  // Question updated with status QUESTION_STATUS_OPEN.
+  Question question = 1;
+}
+
+// DismissQuestionRequest closes a Question as dismissed without an implementation answer.
+message DismissQuestionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated actor UUID dismissing the question.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target question UUID to dismiss.
+  string question_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional dismissal rationale or duplicate reference.
+  string reason = 4 [(buf.validate.field).string.max_len = 4000];
+}
+
+// DismissQuestionResponse wraps the dismissed Question entity.
+message DismissQuestionResponse {
+  // Question updated with status QUESTION_STATUS_DISMISSED.
+  Question question = 1;
+}
+
+// DeleteQuestionRequest soft-deletes a Question within a workspace.
+message DeleteQuestionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated actor UUID authorizing deletion.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target question UUID to delete.
+  string question_id = 3 [(buf.validate.field).string.uuid = true];
+}
+
+// DeleteQuestionResponse confirms soft-deletion of the Question.
+message DeleteQuestionResponse {
+  // UUID of the deleted question.
+  string deleted_question_id = 1 [(buf.validate.field).string.uuid = true];
+  // UTC timestamp when the deletion occurred.
+  google.protobuf.Timestamp deleted_at = 2;
+}

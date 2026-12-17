@@ -21,6 +21,7 @@ import (
 	"github.com/mindmain/flowsk/internal/adapter/db/postgres"
 	"github.com/mindmain/flowsk/internal/adapter/db/sqlite"
 	"github.com/mindmain/flowsk/internal/adapter/localpath"
+	"github.com/mindmain/flowsk/internal/adapter/volume"
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
@@ -131,13 +132,13 @@ func (r *Runtime) optionsFromCtx(ctx context.Context) cli.GlobalOptions {
 	}
 }
 
-func (r *Runtime) openOrGetLocalEngine(ctx context.Context, dbPath string) (*localEngine, error) {
+func normalizeSQLiteEngineKey(dbPath string) (string, error) {
 	resolvedPath := strings.TrimSpace(dbPath)
 	if resolvedPath == "" {
 		var err error
 		resolvedPath, err = cli.DefaultLocalDBFile()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 	}
 	if resolvedPath != ":memory:" && !strings.HasPrefix(resolvedPath, "file::memory:") {
@@ -145,6 +146,14 @@ func (r *Runtime) openOrGetLocalEngine(ctx context.Context, dbPath string) (*loc
 		if err == nil {
 			resolvedPath = filepath.Clean(abs)
 		}
+	}
+	return resolvedPath, nil
+}
+
+func (r *Runtime) openOrGetLocalEngine(ctx context.Context, dbPath string) (*localEngine, error) {
+	resolvedPath, err := normalizeSQLiteEngineKey(dbPath)
+	if err != nil {
+		return nil, err
 	}
 
 	r.mu.Lock()
@@ -154,7 +163,9 @@ func (r *Runtime) openOrGetLocalEngine(ctx context.Context, dbPath string) (*loc
 		return existing, nil
 	}
 
-	eng, err := newSQLiteEngine(ctx, resolvedPath, true)
+	eng, err := newSQLiteEngineWithEvict(ctx, resolvedPath, true, func() error {
+		return r.closeEngineForDB(context.Background(), resolvedPath)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -162,21 +173,45 @@ func (r *Runtime) openOrGetLocalEngine(ctx context.Context, dbPath string) (*loc
 	return eng, nil
 }
 
+// closeEngineForDB closes and evicts any cached embedded SQLite engine pointing
+// at dbPath so snapshot restores replace the database cleanly without stale handles.
+func (r *Runtime) closeEngineForDB(_ context.Context, dbPath string) error {
+	resolvedPath, err := normalizeSQLiteEngineKey(dbPath)
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	eng, ok := r.engines[resolvedPath]
+	if !ok {
+		return nil
+	}
+	delete(r.engines, resolvedPath)
+	if eng != nil && eng.adapter != nil {
+		return eng.adapter.Close()
+	}
+	return nil
+}
+
 type runtimeDeps struct {
 	rt *Runtime
 }
 
-func (d *runtimeDeps) ServerRunner() cli.ServerRunner         { return &appServerRunner{rt: d.rt} }
-func (d *runtimeDeps) MCPRunner() cli.MCPRunner               { return &appMCPRunner{rt: d.rt} }
-func (d *runtimeDeps) WorkspaceClient() cli.WorkspaceClient   { return &dualModeClient{rt: d.rt} }
-func (d *runtimeDeps) ProjectClient() cli.ProjectClient       { return &dualModeClient{rt: d.rt} }
+func (d *runtimeDeps) ServerRunner() cli.ServerRunner           { return &appServerRunner{rt: d.rt} }
+func (d *runtimeDeps) MCPRunner() cli.MCPRunner                 { return &appMCPRunner{rt: d.rt} }
+func (d *runtimeDeps) WorkspaceClient() cli.WorkspaceClient     { return &dualModeClient{rt: d.rt} }
+func (d *runtimeDeps) ProjectClient() cli.ProjectClient         { return &dualModeClient{rt: d.rt} }
 func (d *runtimeDeps) LocalPathRegistry() cli.LocalPathRegistry { return &localPathBridge{rt: d.rt} }
-func (d *runtimeDeps) ObjectiveClient() cli.ObjectiveClient   { return &dualModeClient{rt: d.rt} }
-func (d *runtimeDeps) TaskClient() cli.TaskClient             { return &dualModeClient{rt: d.rt} }
-func (d *runtimeDeps) LanguageClient() cli.LanguageClient     { return &dualModeClient{rt: d.rt} }
-func (d *runtimeDeps) AuditClient() cli.AuditClient           { return &dualModeClient{rt: d.rt} }
-func (d *runtimeDeps) DatabaseAdmin() cli.DatabaseAdmin       { return &dbAdminBridge{} }
-func (d *runtimeDeps) OutputFormatter() cli.OutputFormatter   { return nil }
+func (d *runtimeDeps) ObjectiveClient() cli.ObjectiveClient     { return &dualModeClient{rt: d.rt} }
+func (d *runtimeDeps) TaskClient() cli.TaskClient               { return &dualModeClient{rt: d.rt} }
+func (d *runtimeDeps) QuestionClient() cli.QuestionClient       { return &dualModeClient{rt: d.rt} }
+func (d *runtimeDeps) LanguageClient() cli.LanguageClient       { return &dualModeClient{rt: d.rt} }
+func (d *runtimeDeps) AuditClient() cli.AuditClient             { return &dualModeClient{rt: d.rt} }
+func (d *runtimeDeps) DatabaseAdmin() cli.DatabaseAdmin         { return &dbAdminBridge{} }
+func (d *runtimeDeps) SnapshotAdmin() cli.SnapshotAdmin         { return &snapshotAdminBridge{rt: d.rt} }
+func (d *runtimeDeps) OutputFormatter() cli.OutputFormatter     { return nil }
 
 // localPathBridge adapts `internal/adapter/localpath.FileRegistry` to `cli.LocalPathRegistry`.
 type localPathBridge struct {
@@ -458,6 +493,147 @@ func (dbAdminBridge) PingDB(ctx context.Context, driver, dsn string) error {
 	}
 	defer func() { _ = adapter.Close() }()
 	return adapter.Ping(ctx)
+}
+
+// snapshotAdminBridge implements `cli.SnapshotAdmin` using `volume.SharedVolumeAdapter`
+// and Runtime engine eviction before atomic SQLite database replacement.
+type snapshotAdminBridge struct {
+	rt *Runtime
+}
+
+func (b *snapshotAdminBridge) openVolume(op, driver, dsn, volumeDir string) (*volume.Adapter, string, error) {
+	normDriver := strings.ToLower(strings.TrimSpace(driver))
+	if normDriver != "" && normDriver != "sqlite" {
+		return nil, "", errs.Validation(op, "snapshots require --db-driver sqlite")
+	}
+	dbPath := strings.TrimSpace(dsn)
+	if dbPath == "" {
+		var err error
+		dbPath, err = cli.DefaultLocalDBFile()
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	volDir := strings.TrimSpace(volumeDir)
+	if volDir == "" {
+		var err error
+		volDir, err = cli.DefaultDataDir()
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	vol, err := volume.NewSharedVolumeAdapterWithDB(volDir, dbPath)
+	if err != nil {
+		return nil, "", err
+	}
+	return vol, dbPath, nil
+}
+
+func (b *snapshotAdminBridge) CreateSnapshot(ctx context.Context, in cli.CreateSnapshotInput) (cli.SnapshotView, error) {
+	vol, _, err := b.openVolume("app.SnapshotAdmin.CreateSnapshot", in.Driver, in.DSN, in.VolumeDir)
+	if err != nil {
+		return cli.SnapshotView{}, err
+	}
+	if _, err := vol.EnsureLayout(ctx); err != nil {
+		return cli.SnapshotView{}, err
+	}
+	meta, err := vol.Snapshots().CreateSnapshot(ctx, in.Label)
+	if err != nil {
+		return cli.SnapshotView{}, err
+	}
+	return toSnapshotView(meta), nil
+}
+
+func (b *snapshotAdminBridge) ListSnapshots(ctx context.Context, in cli.ListSnapshotsInput) (cli.SnapshotListResult, error) {
+	vol, _, err := b.openVolume("app.SnapshotAdmin.ListSnapshots", in.Driver, in.DSN, in.VolumeDir)
+	if err != nil {
+		return cli.SnapshotListResult{}, err
+	}
+	items, err := vol.Snapshots().ListSnapshots(ctx)
+	if err != nil {
+		return cli.SnapshotListResult{}, err
+	}
+	views := make([]cli.SnapshotView, 0, len(items))
+	for _, item := range items {
+		views = append(views, toSnapshotView(item))
+	}
+	return cli.SnapshotListResult{Items: views}, nil
+}
+
+func (b *snapshotAdminBridge) VerifySnapshot(ctx context.Context, in cli.VerifySnapshotInput) (cli.SnapshotVerifyView, error) {
+	vol, _, err := b.openVolume("app.SnapshotAdmin.VerifySnapshot", in.Driver, in.DSN, in.VolumeDir)
+	if err != nil {
+		return cli.SnapshotVerifyView{}, err
+	}
+	ver, err := vol.Snapshots().VerifySnapshot(ctx, in.SnapshotID)
+	if err != nil {
+		return cli.SnapshotVerifyView{}, err
+	}
+	return cli.SnapshotVerifyView{
+		ID:             ver.ID,
+		Filename:       filepath.Base(ver.FilePath),
+		FilePath:       ver.FilePath,
+		SizeBytes:      ver.SizeBytes,
+		ExpectedSHA256: ver.ExpectedSHA256,
+		ActualSHA256:   ver.ActualSHA256,
+		ChecksumMatch:  ver.ChecksumMatch,
+		IntegrityOK:    ver.IntegrityOK,
+		Valid:          ver.Valid,
+		CheckedAt:      ver.CheckedAt,
+	}, nil
+}
+
+func (b *snapshotAdminBridge) RestoreSnapshot(ctx context.Context, in cli.RestoreSnapshotInput) (cli.SnapshotRestoreView, error) {
+	vol, dbPath, err := b.openVolume("app.SnapshotAdmin.RestoreSnapshot", in.Driver, in.DSN, in.VolumeDir)
+	if err != nil {
+		return cli.SnapshotRestoreView{}, err
+	}
+	if _, err := vol.EnsureLayout(ctx); err != nil {
+		return cli.SnapshotRestoreView{}, err
+	}
+	if b.rt != nil {
+		if err := b.rt.closeEngineForDB(ctx, dbPath); err != nil {
+			return cli.SnapshotRestoreView{}, err
+		}
+	}
+	res, err := vol.Snapshots().RestoreSnapshot(ctx, in.SnapshotID)
+	if err != nil {
+		return cli.SnapshotRestoreView{}, err
+	}
+	return cli.SnapshotRestoreView{
+		RestoredID:         res.RestoredID,
+		TargetPath:         res.TargetPath,
+		PreRestoreBackupID: res.PreRestoreBackupID,
+		SizeBytes:          res.SizeBytes,
+		ChecksumSHA256:     res.ChecksumSHA256,
+		RestoredAt:         res.RestoredAt,
+	}, nil
+}
+
+func (b *snapshotAdminBridge) PruneSnapshots(ctx context.Context, in cli.PruneSnapshotsInput) (cli.SnapshotPruneView, error) {
+	vol, _, err := b.openVolume("app.SnapshotAdmin.PruneSnapshots", in.Driver, in.DSN, in.VolumeDir)
+	if err != nil {
+		return cli.SnapshotPruneView{}, err
+	}
+	removed, err := vol.Snapshots().PruneSnapshots(ctx, in.KeepLatest)
+	if err != nil {
+		return cli.SnapshotPruneView{}, err
+	}
+	return cli.SnapshotPruneView{
+		Kept:    in.KeepLatest,
+		Removed: removed,
+	}, nil
+}
+
+func toSnapshotView(m volume.SnapshotMetadata) cli.SnapshotView {
+	return cli.SnapshotView{
+		ID:             m.ID,
+		Filename:       filepath.Base(m.FilePath),
+		FilePath:       m.FilePath,
+		SizeBytes:      m.SizeBytes,
+		ChecksumSHA256: m.ChecksumSHA256,
+		CreatedAt:      m.CreatedAt,
+	}
 }
 
 func countApplied(items []db.MigrationVersionStatus) int {

@@ -15,6 +15,7 @@ type projectCommandDeps interface {
 	ProjectDependency
 	ObjectiveDependency
 	TaskDependency
+	QuestionDependency
 	LocalPathDependency
 	FormatterDependency
 }
@@ -24,6 +25,7 @@ type projectHandler struct {
 	client     ProjectClient
 	objectives ObjectiveClient
 	tasks      TaskClient
+	questions  QuestionClient
 	localPaths LocalPathRegistry
 	formatter  OutputFormatter
 }
@@ -36,6 +38,7 @@ func newProjectCommand(opts *GlobalOptions, deps projectCommandDeps) *cobra.Comm
 		client     ProjectClient
 		objectives ObjectiveClient
 		tasks      TaskClient
+		questions  QuestionClient
 		localPaths LocalPathRegistry
 		formatter  OutputFormatter
 	)
@@ -43,6 +46,7 @@ func newProjectCommand(opts *GlobalOptions, deps projectCommandDeps) *cobra.Comm
 		client = deps.ProjectClient()
 		objectives = deps.ObjectiveClient()
 		tasks = deps.TaskClient()
+		questions = deps.QuestionClient()
 		localPaths = deps.LocalPathRegistry()
 		formatter = deps.OutputFormatter()
 	}
@@ -51,6 +55,7 @@ func newProjectCommand(opts *GlobalOptions, deps projectCommandDeps) *cobra.Comm
 		client:     client,
 		objectives: objectives,
 		tasks:      tasks,
+		questions:  questions,
 		localPaths: localPaths,
 		formatter:  formatter,
 	}
@@ -110,9 +115,6 @@ func (h *projectHandler) newCreateSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project create context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			key := strings.TrimSpace(args[0])
 			if key == "" || strings.Contains(key, string(filepath.Separator)) || strings.Contains(key, "/") {
 				return fmt.Errorf("invalid project key %q: must be a logical identifier, never a filesystem path", args[0])
@@ -120,6 +122,9 @@ func (h *projectHandler) newCreateSubcommand() *cobra.Command {
 			dispName := strings.TrimSpace(name)
 			if dispName == "" {
 				dispName = key
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			pv, err := h.client.CreateProject(ctx, CreateProjectInput{
 				Workspace:       defaultWorkspace(h.opts.Workspace),
@@ -158,11 +163,11 @@ func (h *projectHandler) newListSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project list context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			if limit <= 0 {
 				return fmt.Errorf("--limit must be > 0, got %d", limit)
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			res, err := h.client.ListProjects(ctx, ListProjectsInput{
 				Workspace:       defaultWorkspace(h.opts.Workspace),
@@ -194,12 +199,15 @@ func (h *projectHandler) newGetSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project get context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			explicit := ""
 			if len(args) == 1 {
-				explicit = args[0]
+				explicit = strings.TrimSpace(args[0])
+				if explicit == "" {
+					return errors.New("project identifier must not be empty")
+				}
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, explicit)
 			if err != nil {
@@ -229,21 +237,15 @@ func (h *projectHandler) newUpdateSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project update context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			explicit := ""
 			if len(args) == 1 {
-				explicit = args[0]
-			}
-			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, explicit)
-			if err != nil {
-				return err
+				explicit = strings.TrimSpace(args[0])
+				if explicit == "" {
+					return errors.New("project identifier must not be empty")
+				}
 			}
 			in := UpdateProjectInput{
-				Workspace: ws,
-				Project:   proj,
-				Actor:     strings.TrimSpace(h.opts.Actor),
+				Actor: strings.TrimSpace(h.opts.Actor),
 			}
 			changed := false
 			if cmd.Flags().Changed("name") {
@@ -259,6 +261,15 @@ func (h *projectHandler) newUpdateSubcommand() *cobra.Command {
 			if !changed {
 				return errors.New("at least one of --name or --description must be provided")
 			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, explicit)
+			if err != nil {
+				return err
+			}
+			in.Workspace = ws
+			in.Project = proj
 			pv, err := h.client.UpdateProject(ctx, in)
 			if err != nil {
 				return err
@@ -284,12 +295,15 @@ func (h *projectHandler) newArchiveSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project archive context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			explicit := ""
 			if len(args) == 1 {
-				explicit = args[0]
+				explicit = strings.TrimSpace(args[0])
+				if explicit == "" {
+					return errors.New("project identifier must not be empty")
+				}
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, explicit)
 			if err != nil {
@@ -322,12 +336,16 @@ func (h *projectHandler) newDeleteSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project delete context canceled: %w", err)
 			}
+			ref := strings.TrimSpace(args[0])
+			if ref == "" {
+				return errors.New("project identifier must not be empty")
+			}
 			if h.client == nil {
 				return ErrNotImplemented
 			}
 			res, err := h.client.DeleteProject(ctx, DeleteProjectInput{
 				Workspace: defaultWorkspace(h.opts.Workspace),
-				Project:   strings.TrimSpace(args[0]),
+				Project:   ref,
 				Actor:     strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
@@ -351,13 +369,18 @@ func (h *projectHandler) newBindSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project bind context canceled: %w", err)
 			}
+			parentRef := strings.TrimSpace(args[0])
+			childRef := strings.TrimSpace(args[1])
+			if parentRef == "" || childRef == "" {
+				return errors.New("both parent and child project identifiers are required")
+			}
 			if h.client == nil {
 				return ErrNotImplemented
 			}
 			res, err := h.client.BindSubproject(ctx, BindSubprojectInput{
 				Workspace:     defaultWorkspace(h.opts.Workspace),
-				ParentProject: strings.TrimSpace(args[0]),
-				ChildProject:  strings.TrimSpace(args[1]),
+				ParentProject: parentRef,
+				ChildProject:  childRef,
 				ScopeSubpath:  strings.TrimSpace(subpath),
 				Actor:         strings.TrimSpace(h.opts.Actor),
 			})
@@ -382,13 +405,18 @@ func (h *projectHandler) newUnbindSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project unbind context canceled: %w", err)
 			}
+			parentRef := strings.TrimSpace(args[0])
+			childRef := strings.TrimSpace(args[1])
+			if parentRef == "" || childRef == "" {
+				return errors.New("both parent and child project identifiers are required")
+			}
 			if h.client == nil {
 				return ErrNotImplemented
 			}
 			res, err := h.client.UnbindSubproject(ctx, UnbindSubprojectInput{
 				Workspace:     defaultWorkspace(h.opts.Workspace),
-				ParentProject: strings.TrimSpace(args[0]),
-				ChildProject:  strings.TrimSpace(args[1]),
+				ParentProject: parentRef,
+				ChildProject:  childRef,
 				Actor:         strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
@@ -454,12 +482,12 @@ Strict Local-Only Isolation Rules:
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project link context canceled: %w", err)
 			}
-			if h.localPaths == nil {
-				return ErrNotImplemented
-			}
 			proj := strings.TrimSpace(h.opts.Project)
 			if proj == "" {
 				return errors.New("--project is required to link a local directory")
+			}
+			if h.localPaths == nil {
+				return ErrNotImplemented
 			}
 			rawDir := ""
 			if len(args) == 1 {
@@ -490,14 +518,14 @@ func (h *projectHandler) newUnlinkSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project unlink context canceled: %w", err)
 			}
+			if allForProject && strings.TrimSpace(h.opts.Project) == "" {
+				return errors.New("--project is required when --all is set")
+			}
 			if h.localPaths == nil {
 				return ErrNotImplemented
 			}
 			if allForProject {
 				proj := strings.TrimSpace(h.opts.Project)
-				if proj == "" {
-					return errors.New("--project is required when --all is set")
-				}
 				ws := defaultWorkspace(h.opts.Workspace)
 				bindings, err := h.localPaths.ListByProject(ctx, ws, proj)
 				if err != nil {
@@ -624,9 +652,6 @@ func (h *projectHandler) newStateSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project state create context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			stateName := strings.TrimSpace(args[0])
 			if stateName == "" {
 				return errors.New("state name must not be empty")
@@ -634,6 +659,9 @@ func (h *projectHandler) newStateSubcommand() *cobra.Command {
 			normCat, err := validateStateCategory(category)
 			if err != nil {
 				return err
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, "")
 			if err != nil {
@@ -707,12 +735,12 @@ func (h *projectHandler) newLabelSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project label create context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			labelName := strings.TrimSpace(args[0])
 			if labelName == "" {
 				return errors.New("label name must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, "")
 			if err != nil {
@@ -746,6 +774,7 @@ func (h *projectHandler) newDocSubcommand() *cobra.Command {
 		clearDoc    bool
 		asBundle    bool
 		excludeDone bool
+		noQuestions bool
 	)
 
 	cmd := &cobra.Command{
@@ -757,46 +786,55 @@ func (h *projectHandler) newDocSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project doc context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			explicit := ""
 			if len(args) == 1 {
-				explicit = args[0]
+				explicit = strings.TrimSpace(args[0])
+				if explicit == "" {
+					return errors.New("project identifier must not be empty")
+				}
+			}
+			setChanged := cmd.Flags().Changed("set")
+			if asBundle && (clearDoc || setChanged || fromStdin) {
+				return errors.New("--bundle cannot be combined with --set, --stdin, or --clear")
+			}
+			if clearDoc && (setChanged || fromStdin) {
+				return errors.New("--clear cannot be combined with --set or --stdin")
+			}
+			var body string
+			if !asBundle && !clearDoc && (setChanged || fromStdin) {
+				var rErr error
+				body, rErr = readExclusiveFlagTextInput(cmd, "set", setMarkdown, "", fromStdin, "markdown")
+				if rErr != nil {
+					return rErr
+				}
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, explicit)
 			if err != nil {
 				return err
 			}
 			if asBundle {
-				if clearDoc || cmd.Flags().Changed("set") || fromStdin {
-					return errors.New("--bundle cannot be combined with --set, --stdin, or --clear")
-				}
 				bundle, bErr := composeCLIProjectBundle(ctx, ws, proj, cliBundleOptions{
 					IncludeDone:       !excludeDone,
 					IncludeProjectDoc: true,
 					IncludeComments:   true,
-				}, h.client, h.objectives, h.tasks)
+					IncludeQuestions:  !noQuestions,
+				}, h.client, h.objectives, h.tasks, h.questions)
 				if bErr != nil {
 					return bErr
 				}
 				return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, bundle)
 			}
 			if clearDoc {
-				if cmd.Flags().Changed("set") || fromStdin {
-					return errors.New("--clear cannot be combined with --set or --stdin")
-				}
 				res, dErr := h.client.DeleteProjectMarkdown(ctx, ws, proj, strings.TrimSpace(h.opts.Actor))
 				if dErr != nil {
 					return dErr
 				}
 				return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, res)
 			}
-			if cmd.Flags().Changed("set") || fromStdin {
-				body, rErr := readExclusiveTextInput(cmd.InOrStdin(), setMarkdown, "", fromStdin, "markdown")
-				if rErr != nil {
-					return rErr
-				}
+			if setChanged || fromStdin {
 				res, pErr := h.client.PutProjectMarkdown(ctx, ws, proj, strings.TrimSpace(h.opts.Actor), body)
 				if pErr != nil {
 					return pErr
@@ -816,6 +854,7 @@ func (h *projectHandler) newDocSubcommand() *cobra.Command {
 	cmd.Flags().BoolVar(&clearDoc, "clear", false, "Delete the project's .md document")
 	cmd.Flags().BoolVar(&asBundle, "bundle", false, "Compose full project Markdown blueprint including all goals and task .md specs")
 	cmd.Flags().BoolVar(&excludeDone, "exclude-done", false, "When --bundle is set, omit completed goals and tasks")
+	cmd.Flags().BoolVar(&noQuestions, "no-questions", false, "When --bundle is set, omit open and answered questions")
 	return cmd
 }
 
@@ -823,12 +862,13 @@ func (h *projectHandler) newBundleSubcommand() *cobra.Command {
 	var (
 		excludeDone bool
 		noComments  bool
+		noQuestions bool
 	)
 
 	cmd := &cobra.Command{
 		Use:     "bundle [project-id-or-key]",
 		Aliases: []string{"dossier"},
-		Short:   "Compose the complete Project Markdown blueprint (project charter, all goals, DAG tables, and all task .md specs)",
+		Short:   "Compose the complete Project Markdown blueprint (project charter, all goals, questions, DAG tables, and all task .md specs)",
 		Example: `  flowsk project bundle
   flowsk project bundle CORE --exclude-done
   flowsk project bundle --format json`,
@@ -838,12 +878,15 @@ func (h *projectHandler) newBundleSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("project bundle context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			explicit := ""
 			if len(args) == 1 {
-				explicit = args[0]
+				explicit = strings.TrimSpace(args[0])
+				if explicit == "" {
+					return errors.New("project identifier must not be empty")
+				}
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, explicit)
 			if err != nil {
@@ -853,7 +896,8 @@ func (h *projectHandler) newBundleSubcommand() *cobra.Command {
 				IncludeDone:       !excludeDone,
 				IncludeProjectDoc: true,
 				IncludeComments:   !noComments,
-			}, h.client, h.objectives, h.tasks)
+				IncludeQuestions:  !noQuestions,
+			}, h.client, h.objectives, h.tasks, h.questions)
 			if err != nil {
 				return err
 			}
@@ -863,6 +907,7 @@ func (h *projectHandler) newBundleSubcommand() *cobra.Command {
 
 	cmd.Flags().BoolVar(&excludeDone, "exclude-done", false, "Omit completed/dropped goals and terminal tasks from the blueprint")
 	cmd.Flags().BoolVar(&noComments, "no-comments", false, "Omit task timeline comments from the composed blueprint")
+	cmd.Flags().BoolVar(&noQuestions, "no-questions", false, "Omit open and answered questions from the composed blueprint")
 	return cmd
 }
 

@@ -59,19 +59,31 @@ const (
 // ObjectiveServiceClient is a client for the flowsk.objective.v1.ObjectiveService service.
 type ObjectiveServiceClient interface {
 	// CreateObjective defines a new milestone, cycle, or goal within a project.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (project/owner), ALREADY_EXISTS (slug collision).
 	CreateObjective(context.Context, *connect.Request[v1.CreateObjectiveRequest]) (*connect.Response[v1.CreateObjectiveResponse], error)
 	// GetObjective retrieves an objective and its live task completion counts by UUID.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetObjective(context.Context, *connect.Request[v1.GetObjectiveRequest]) (*connect.Response[v1.GetObjectiveResponse], error)
 	// ListObjectives enumerates objectives in a workspace with optional filtering
 	// by project, kind, and status.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (project_id filter).
 	ListObjectives(context.Context, *connect.Request[v1.ListObjectivesRequest]) (*connect.Response[v1.ListObjectivesResponse], error)
 	// UpdateObjective updates mutable metadata, dates, owner, or health status of an objective.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (slug collision).
 	UpdateObjective(context.Context, *connect.Request[v1.UpdateObjectiveRequest]) (*connect.Response[v1.UpdateObjectiveResponse], error)
 	// CloseObjective transitions an objective into a terminal status (ACHIEVED or DROPPED)
 	// and records its closing timestamp and resolution summary.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already closed or invalid transition).
 	CloseObjective(context.Context, *connect.Request[v1.CloseObjectiveRequest]) (*connect.Response[v1.CloseObjectiveResponse], error)
 	// DeleteObjective removes an objective and unlinks any tasks referencing it
 	// without deleting the tasks themselves.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	DeleteObjective(context.Context, *connect.Request[v1.DeleteObjectiveRequest]) (*connect.Response[v1.DeleteObjectiveResponse], error)
 }
 
@@ -168,19 +180,31 @@ func (c *objectiveServiceClient) DeleteObjective(ctx context.Context, req *conne
 // ObjectiveServiceHandler is an implementation of the flowsk.objective.v1.ObjectiveService service.
 type ObjectiveServiceHandler interface {
 	// CreateObjective defines a new milestone, cycle, or goal within a project.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (project/owner), ALREADY_EXISTS (slug collision).
 	CreateObjective(context.Context, *connect.Request[v1.CreateObjectiveRequest]) (*connect.Response[v1.CreateObjectiveResponse], error)
 	// GetObjective retrieves an objective and its live task completion counts by UUID.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetObjective(context.Context, *connect.Request[v1.GetObjectiveRequest]) (*connect.Response[v1.GetObjectiveResponse], error)
 	// ListObjectives enumerates objectives in a workspace with optional filtering
 	// by project, kind, and status.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND (project_id filter).
 	ListObjectives(context.Context, *connect.Request[v1.ListObjectivesRequest]) (*connect.Response[v1.ListObjectivesResponse], error)
 	// UpdateObjective updates mutable metadata, dates, owner, or health status of an objective.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (slug collision).
 	UpdateObjective(context.Context, *connect.Request[v1.UpdateObjectiveRequest]) (*connect.Response[v1.UpdateObjectiveResponse], error)
 	// CloseObjective transitions an objective into a terminal status (ACHIEVED or DROPPED)
 	// and records its closing timestamp and resolution summary.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already closed or invalid transition).
 	CloseObjective(context.Context, *connect.Request[v1.CloseObjectiveRequest]) (*connect.Response[v1.CloseObjectiveResponse], error)
 	// DeleteObjective removes an objective and unlinks any tasks referencing it
 	// without deleting the tasks themselves.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	DeleteObjective(context.Context, *connect.Request[v1.DeleteObjectiveRequest]) (*connect.Response[v1.DeleteObjectiveResponse], error)
 }
 

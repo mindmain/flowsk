@@ -18,6 +18,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/language/v1/flowsk_language_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/objective/v1/flowsk_objective_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/project/v1/flowsk_project_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/domain/errs"
@@ -106,13 +107,14 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// HandlerSet aggregates the six bounded-context ConnectRPC service handlers mounted
+// HandlerSet aggregates the seven bounded-context ConnectRPC service handlers mounted
 // onto the Flowsk HTTP multiplexer.
 type HandlerSet struct {
 	Workspace flowsk_workspace_pbconnect.WorkspaceServiceHandler
 	Project   flowsk_project_pbconnect.ProjectServiceHandler
 	Objective flowsk_objective_pbconnect.ObjectiveServiceHandler
 	Task      flowsk_task_pbconnect.TaskServiceHandler
+	Question  flowsk_question_pbconnect.QuestionServiceHandler
 	Language  flowsk_language_pbconnect.LanguageServiceHandler
 	Audit     flowsk_audit_pbconnect.AuditServiceHandler
 }
@@ -144,6 +146,12 @@ func (h HandlerSet) Validate() error {
 		violations = append(violations, errs.FieldViolation{
 			Field:       "task",
 			Description: "TaskServiceHandler must not be nil",
+		})
+	}
+	if h.Question == nil {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "question",
+			Description: "QuestionServiceHandler must not be nil",
 		})
 	}
 	if h.Language == nil {
@@ -180,7 +188,7 @@ type Server interface {
 	Shutdown(ctx context.Context) error
 }
 
-// NewMux constructs a standard `*http.ServeMux` and mounts all six generated Flowsk
+// NewMux constructs a standard `*http.ServeMux` and mounts all seven generated Flowsk
 // `flowsk_<domain>_pbconnect.New<Domain>ServiceHandler(...)` service prefixes along
 // with `/healthz`.
 //
@@ -204,6 +212,10 @@ func NewMux(handlers HandlerSet, opts ...connect.HandlerOption) *http.ServeMux {
 	}
 	if handlers.Task != nil {
 		path, handler := flowsk_task_pbconnect.NewTaskServiceHandler(handlers.Task, opts...)
+		mux.Handle(path, handler)
+	}
+	if handlers.Question != nil {
+		path, handler := flowsk_question_pbconnect.NewQuestionServiceHandler(handlers.Question, opts...)
 		mux.Handle(path, handler)
 	}
 	if handlers.Language != nil {
@@ -244,7 +256,7 @@ type HTTPServer struct {
 // Compile-time check ensuring *HTTPServer satisfies Server.
 var _ Server = (*HTTPServer)(nil)
 
-// NewServer validates handlers, mounts all six ConnectRPC routes via `NewMux`, and
+// NewServer validates handlers, mounts all seven ConnectRPC routes via `NewMux`, and
 // configures a hardened `*http.Server` ready to serve HTTP/1.1 and optional H2C traffic.
 func NewServer(cfg Config, handlers HandlerSet, opts ...connect.HandlerOption) (*HTTPServer, error) {
 	if err := handlers.Validate(); err != nil {

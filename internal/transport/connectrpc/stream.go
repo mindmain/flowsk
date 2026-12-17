@@ -17,11 +17,14 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
+	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	flowsk_task_pb "github.com/mindmain/flowsk/gen/go/flowsk/task/v1"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/tx"
 )
 
 const (
@@ -41,9 +44,11 @@ const (
 	// standalone local CLI or `stdio` MCP agent processes sharing `~/.flowsk/flowsk.db`.
 	DefaultAuditPollInterval = 750 * time.Millisecond
 
-	auditRelayBatchLimit        = 200
-	maxSeenAuditIDsPerWorkspace = 512
-	streamWriteFrameTimeout     = 30 * time.Second
+	auditRelayBatchLimit            = 200
+	maxSeenAuditIDsPerWorkspace     = 512
+	maxDirectBroadcastsPerWorkspace = 256
+	directBroadcastDedupWindow      = 15 * time.Second
+	streamWriteFrameTimeout         = 30 * time.Second
 )
 
 // StreamEvent represents a single tenant-scoped real-time mutation notification
@@ -110,19 +115,25 @@ type StreamAuthResolver func(ctx context.Context, r *http.Request) (authctx.Iden
 // can query `audit.Service` with strict workspace ownership checks.
 type WorkspaceIdentityProvider func(ctx context.Context, workspaceID uuid.UUID) (authctx.Identity, bool)
 
+type directBroadcastEntry struct {
+	key       string
+	expiresAt time.Time
+}
+
 // EventBroker is a concurrency-safe, multi-tenant Go channel fan-out broker for
 // real-time workspace mutation streaming.
 type EventBroker struct {
 	bufSize int
 	wakeCh  chan uuid.UUID
 
-	mu           sync.RWMutex
-	subs         map[uuid.UUID]map[chan StreamEvent]struct{}
-	initialized  map[uuid.UUID]bool
-	subscribedAt map[uuid.UUID]time.Time
-	lastSince    map[uuid.UUID]time.Time
-	seenSet      map[uuid.UUID]map[uuid.UUID]struct{}
-	seenRing     map[uuid.UUID][]uuid.UUID
+	mu               sync.RWMutex
+	subs             map[uuid.UUID]map[chan StreamEvent]struct{}
+	initialized      map[uuid.UUID]bool
+	subscribedAt     map[uuid.UUID]time.Time
+	lastSince        map[uuid.UUID]time.Time
+	seenSet          map[uuid.UUID]map[uuid.UUID]struct{}
+	seenRing         map[uuid.UUID][]uuid.UUID
+	recentBroadcasts map[uuid.UUID][]directBroadcastEntry
 }
 
 // NewEventBroker constructs a tenant-isolated Go channel `EventBroker`.
@@ -131,14 +142,15 @@ func NewEventBroker(subscriberBuffer int) *EventBroker {
 		subscriberBuffer = DefaultSubscriberBuffer
 	}
 	return &EventBroker{
-		bufSize:      subscriberBuffer,
-		wakeCh:       make(chan uuid.UUID, 64),
-		subs:         make(map[uuid.UUID]map[chan StreamEvent]struct{}),
-		initialized:  make(map[uuid.UUID]bool),
-		subscribedAt: make(map[uuid.UUID]time.Time),
-		lastSince:    make(map[uuid.UUID]time.Time),
-		seenSet:      make(map[uuid.UUID]map[uuid.UUID]struct{}),
-		seenRing:     make(map[uuid.UUID][]uuid.UUID),
+		bufSize:          subscriberBuffer,
+		wakeCh:           make(chan uuid.UUID, 64),
+		subs:             make(map[uuid.UUID]map[chan StreamEvent]struct{}),
+		initialized:      make(map[uuid.UUID]bool),
+		subscribedAt:     make(map[uuid.UUID]time.Time),
+		lastSince:        make(map[uuid.UUID]time.Time),
+		seenSet:          make(map[uuid.UUID]map[uuid.UUID]struct{}),
+		seenRing:         make(map[uuid.UUID][]uuid.UUID),
+		recentBroadcasts: make(map[uuid.UUID][]directBroadcastEntry),
 	}
 }
 
@@ -185,6 +197,7 @@ func (b *EventBroker) Subscribe(workspaceID uuid.UUID) (<-chan StreamEvent, func
 					delete(b.lastSince, workspaceID)
 					delete(b.seenSet, workspaceID)
 					delete(b.seenRing, workspaceID)
+					delete(b.recentBroadcasts, workspaceID)
 				}
 			}
 			b.mu.Unlock()
@@ -370,6 +383,9 @@ func (b *EventBroker) syncWorkspaceAudit(
 					latest = r.OccurredAt.UTC()
 				}
 				if !r.OccurredAt.Before(baseline) {
+					if b.consumeDirectBroadcastLocked(workspaceID, string(r.Action), r.ResourceType, r.ResourceID) {
+						continue
+					}
 					fresh = append(fresh, r)
 				}
 			}
@@ -414,6 +430,9 @@ func (b *EventBroker) syncWorkspaceAudit(
 		if rec.OccurredAt.After(latest) {
 			latest = rec.OccurredAt.UTC()
 		}
+		if b.consumeDirectBroadcastLocked(workspaceID, string(rec.Action), rec.ResourceType, rec.ResourceID) {
+			continue
+		}
 		fresh = append(fresh, rec)
 	}
 	if latest.After(b.lastSince[workspaceID]) {
@@ -457,9 +476,71 @@ func (b *EventBroker) markSeenLocked(workspaceID, recordID uuid.UUID) {
 	b.seenRing[workspaceID] = ring
 }
 
+func directBroadcastKey(action, resourceType, resourceID string) string {
+	return action + "|" + resourceType + "|" + resourceID
+}
+
+func (b *EventBroker) recordDirectBroadcast(workspaceID uuid.UUID, action, resourceType, resourceID string) {
+	if b == nil || workspaceID == uuid.Nil {
+		return
+	}
+	now := time.Now().UTC()
+	key := directBroadcastKey(action, resourceType, resourceID)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.subs[workspaceID]) == 0 {
+		return
+	}
+	existing := b.recentBroadcasts[workspaceID]
+	pruned := make([]directBroadcastEntry, 0, len(existing)+1)
+	for _, entry := range existing {
+		if entry.expiresAt.After(now) {
+			pruned = append(pruned, entry)
+		}
+	}
+	pruned = append(pruned, directBroadcastEntry{
+		key:       key,
+		expiresAt: now.Add(directBroadcastDedupWindow),
+	})
+	if len(pruned) > maxDirectBroadcastsPerWorkspace {
+		pruned = pruned[len(pruned)-maxDirectBroadcastsPerWorkspace:]
+	}
+	b.recentBroadcasts[workspaceID] = pruned
+}
+
+func (b *EventBroker) consumeDirectBroadcastLocked(workspaceID uuid.UUID, action, resourceType, resourceID string) bool {
+	entries := b.recentBroadcasts[workspaceID]
+	if len(entries) == 0 {
+		return false
+	}
+	now := time.Now().UTC()
+	key := directBroadcastKey(action, resourceType, resourceID)
+	matched := false
+	kept := make([]directBroadcastEntry, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.expiresAt.After(now) {
+			continue
+		}
+		if !matched && entry.key == key {
+			matched = true
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if len(kept) == 0 {
+		delete(b.recentBroadcasts, workspaceID)
+	} else {
+		b.recentBroadcasts[workspaceID] = kept
+	}
+	return matched
+}
+
 // NewEventBroadcastInterceptor returns a Connect unary interceptor that signals
 // `broker.NotifyWorkspace` immediately whenever a mutating ConnectRPC call succeeds,
-// delivering sub-millisecond real-time updates to connected Web UI clients.
+// and publishes immediate `StreamEvent` notifications for task signal reads and
+// QuestionService mutations, delivering sub-millisecond real-time updates to
+// connected Web UI clients.
 func NewEventBroadcastInterceptor(broker *EventBroker) connect.UnaryInterceptorFunc {
 	return connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
 		return connect.UnaryFunc(func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
@@ -467,37 +548,167 @@ func NewEventBroadcastInterceptor(broker *EventBroker) connect.UnaryInterceptorF
 			if err != nil || broker == nil {
 				return resp, err
 			}
-			isSignalRead := isTaskSignalReadProcedure(req.Spec().Procedure) && authctx.ShouldEmitTaskSignal(ctx)
-			if isReadOnlyProcedure(req.Spec().Procedure) && !isSignalRead {
+			proc := req.Spec().Procedure
+			isSignalRead := isTaskSignalReadProcedure(proc) && authctx.ShouldEmitTaskSignal(ctx)
+			if isReadOnlyProcedure(proc) && !isSignalRead {
 				return resp, nil
 			}
-			if ident, idErr := authctx.FromContext(ctx); idErr == nil && ident.WorkspaceID != uuid.Nil {
-				if isSignalRead && resp != nil {
-					if resID, ok := extractSignaledTaskIDFromResponse(req.Any(), resp.Any()); ok {
-						broker.Publish(ident.WorkspaceID, StreamEvent{
-							ID:           uuid.NewString(),
-							WorkspaceID:  ident.WorkspaceID.String(),
-							ActorID:      ident.ActorID.String(),
-							ActorHandle:  ident.Handle,
-							ActorKind:    string(ident.Kind),
-							Action:       "Signal",
-							ResourceType: "task",
-							ResourceID:   resID,
-							OccurredAt:   time.Now().UTC().Format(time.RFC3339Nano),
-						})
-					}
-				}
-				broker.NotifyWorkspace(ident.WorkspaceID)
-				return resp, nil
-			}
+
+			var respAny any
 			if resp != nil {
-				if wsID := extractWorkspaceIDFromResponse(resp.Any()); wsID != uuid.Nil {
+				respAny = resp.Any()
+			}
+
+			ident, idErr := authctx.FromContext(ctx)
+			hasIdent := idErr == nil && ident.WorkspaceID != uuid.Nil
+			wsID := uuid.Nil
+			if hasIdent {
+				wsID = ident.WorkspaceID
+			}
+
+			if isSignalRead && resp != nil && hasIdent {
+				if resID, ok := extractSignaledTaskIDFromResponse(req.Any(), respAny); ok {
+					broker.Publish(wsID, StreamEvent{
+						ID:           uuid.NewString(),
+						WorkspaceID:  wsID.String(),
+						ActorID:      ident.ActorID.String(),
+						ActorHandle:  ident.Handle,
+						ActorKind:    string(ident.Kind),
+						Action:       "Signal",
+						ResourceType: "task",
+						ResourceID:   resID,
+						OccurredAt:   time.Now().UTC().Format(time.RFC3339Nano),
+					})
+				}
+				broker.NotifyWorkspace(wsID)
+				return resp, nil
+			}
+
+			if action, resourceType, ok := classifyMutationProcedure(proc); ok {
+				metaWS, metaActor, resID := extractQuestionMutationMeta(req.Any(), respAny)
+				if wsID == uuid.Nil {
+					wsID = metaWS
+				}
+				if wsID != uuid.Nil {
+					actorID := metaActor
+					if hasIdent && ident.ActorID != uuid.Nil {
+						actorID = ident.ActorID
+					}
+					actorIDStr := ""
+					if actorID != uuid.Nil {
+						actorIDStr = actorID.String()
+					}
+					evt := StreamEvent{
+						ID:           uuid.NewString(),
+						WorkspaceID:  wsID.String(),
+						ActorID:      actorIDStr,
+						ActorHandle:  ident.Handle,
+						ActorKind:    string(ident.Kind),
+						Action:       action,
+						ResourceType: resourceType,
+						ResourceID:   resID,
+						OccurredAt:   time.Now().UTC().Format(time.RFC3339Nano),
+					}
+					broker.recordDirectBroadcast(wsID, evt.Action, evt.ResourceType, evt.ResourceID)
+					broker.Publish(wsID, evt)
 					broker.NotifyWorkspace(wsID)
+				}
+				return resp, nil
+			}
+
+			if wsID != uuid.Nil {
+				broker.NotifyWorkspace(wsID)
+				return resp, nil
+			}
+			if respAny != nil {
+				if extractedWS := extractWorkspaceIDFromResponse(respAny); extractedWS != uuid.Nil {
+					broker.NotifyWorkspace(extractedWS)
 				}
 			}
 			return resp, nil
 		})
 	})
+}
+
+func classifyMutationProcedure(proc string) (action, resourceType string, ok bool) {
+	switch proc {
+	case flowsk_question_pbconnect.QuestionServiceCreateQuestionProcedure:
+		return string(tx.AuditActionCreate), "question", true
+	case flowsk_question_pbconnect.QuestionServiceUpdateQuestionProcedure:
+		return string(tx.AuditActionUpdate), "question", true
+	case flowsk_question_pbconnect.QuestionServiceAnswerQuestionProcedure,
+		flowsk_question_pbconnect.QuestionServiceReopenQuestionProcedure,
+		flowsk_question_pbconnect.QuestionServiceDismissQuestionProcedure:
+		return string(tx.AuditActionTransition), "question", true
+	case flowsk_question_pbconnect.QuestionServiceDeleteQuestionProcedure:
+		return string(tx.AuditActionDelete), "question", true
+	default:
+		return "", "", false
+	}
+}
+
+func extractQuestionMutationMeta(rawReq, rawResp any) (workspaceID, actorID uuid.UUID, resourceID string) {
+	extractFromQuestion := func(q *flowsk_question_pb.Question) {
+		if q == nil {
+			return
+		}
+		if id, err := uuid.Parse(strings.TrimSpace(q.GetWorkspaceId())); err == nil && id != uuid.Nil {
+			workspaceID = id
+		}
+		if res := strings.TrimSpace(q.GetId()); res != "" {
+			resourceID = res
+		}
+	}
+
+	switch resp := rawResp.(type) {
+	case *flowsk_question_pb.CreateQuestionResponse:
+		extractFromQuestion(resp.GetQuestion())
+	case *flowsk_question_pb.UpdateQuestionResponse:
+		extractFromQuestion(resp.GetQuestion())
+	case *flowsk_question_pb.AnswerQuestionResponse:
+		extractFromQuestion(resp.GetQuestion())
+	case *flowsk_question_pb.ReopenQuestionResponse:
+		extractFromQuestion(resp.GetQuestion())
+	case *flowsk_question_pb.DismissQuestionResponse:
+		extractFromQuestion(resp.GetQuestion())
+	case *flowsk_question_pb.DeleteQuestionResponse:
+		if res := strings.TrimSpace(resp.GetDeletedQuestionId()); res != "" {
+			resourceID = res
+		}
+	}
+
+	fillReq := func(rawWS, rawActor, rawQuestionID string) {
+		if workspaceID == uuid.Nil {
+			if id, err := uuid.Parse(strings.TrimSpace(rawWS)); err == nil && id != uuid.Nil {
+				workspaceID = id
+			}
+		}
+		if actorID == uuid.Nil {
+			if id, err := uuid.Parse(strings.TrimSpace(rawActor)); err == nil && id != uuid.Nil {
+				actorID = id
+			}
+		}
+		if resourceID == "" {
+			resourceID = strings.TrimSpace(rawQuestionID)
+		}
+	}
+
+	switch req := rawReq.(type) {
+	case *flowsk_question_pb.CreateQuestionRequest:
+		fillReq(req.GetWorkspaceId(), req.GetActorId(), "")
+	case *flowsk_question_pb.UpdateQuestionRequest:
+		fillReq(req.GetWorkspaceId(), req.GetActorId(), req.GetQuestionId())
+	case *flowsk_question_pb.AnswerQuestionRequest:
+		fillReq(req.GetWorkspaceId(), req.GetActorId(), req.GetQuestionId())
+	case *flowsk_question_pb.ReopenQuestionRequest:
+		fillReq(req.GetWorkspaceId(), req.GetActorId(), req.GetQuestionId())
+	case *flowsk_question_pb.DismissQuestionRequest:
+		fillReq(req.GetWorkspaceId(), req.GetActorId(), req.GetQuestionId())
+	case *flowsk_question_pb.DeleteQuestionRequest:
+		fillReq(req.GetWorkspaceId(), req.GetActorId(), req.GetQuestionId())
+	}
+
+	return workspaceID, actorID, resourceID
 }
 
 func extractWorkspaceIDFromResponse(raw any) uuid.UUID {
@@ -511,6 +722,36 @@ func extractWorkspaceIDFromResponse(raw any) uuid.UUID {
 	case *flowsk_workspace_pb.RegisterActorResponse:
 		if actor := msg.GetActor(); actor != nil {
 			if id, err := uuid.Parse(strings.TrimSpace(actor.GetWorkspaceId())); err == nil {
+				return id
+			}
+		}
+	case *flowsk_question_pb.CreateQuestionResponse:
+		if q := msg.GetQuestion(); q != nil {
+			if id, err := uuid.Parse(strings.TrimSpace(q.GetWorkspaceId())); err == nil {
+				return id
+			}
+		}
+	case *flowsk_question_pb.UpdateQuestionResponse:
+		if q := msg.GetQuestion(); q != nil {
+			if id, err := uuid.Parse(strings.TrimSpace(q.GetWorkspaceId())); err == nil {
+				return id
+			}
+		}
+	case *flowsk_question_pb.AnswerQuestionResponse:
+		if q := msg.GetQuestion(); q != nil {
+			if id, err := uuid.Parse(strings.TrimSpace(q.GetWorkspaceId())); err == nil {
+				return id
+			}
+		}
+	case *flowsk_question_pb.ReopenQuestionResponse:
+		if q := msg.GetQuestion(); q != nil {
+			if id, err := uuid.Parse(strings.TrimSpace(q.GetWorkspaceId())); err == nil {
+				return id
+			}
+		}
+	case *flowsk_question_pb.DismissQuestionResponse:
+		if q := msg.GetQuestion(); q != nil {
+			if id, err := uuid.Parse(strings.TrimSpace(q.GetWorkspaceId())); err == nil {
 				return id
 			}
 		}

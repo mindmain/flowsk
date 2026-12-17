@@ -5,6 +5,7 @@ package connectrpc_test
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,8 @@ import (
 	"github.com/google/uuid"
 	flowsk_language_pb "github.com/mindmain/flowsk/gen/go/flowsk/language/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/language/v1/flowsk_language_pbconnect"
+	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
+	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/db/sqlite"
@@ -28,6 +31,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/languagehandler"
+	"github.com/mindmain/flowsk/internal/transport/connectrpc/questionhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/workspacehandler"
 )
 
@@ -415,6 +419,7 @@ func TestEventBroker_BurstOver50_UnsubscribeCleanup_AndBroadcastInterceptor(t *t
 	mux := connectrpc.NewMux(
 		connectrpc.HandlerSet{
 			Workspace: workspacehandler.New(adapter, nil),
+			Question:  questionhandler.New(adapter, nil),
 			Language:  languagehandler.New(adapter, nil),
 		},
 		connect.WithInterceptors(
@@ -469,5 +474,201 @@ func TestShouldSuppressSignalHeaders(t *testing.T) {
 	internalHeaders.Set(connectrpc.HeaderSuppressSignal, "1")
 	if !connectrpc.ShouldSuppressSignalHeaders(internalHeaders) {
 		t.Fatal("X-Flowsk-Suppress-Signal: 1 must suppress task signal")
+	}
+}
+
+func TestEventBroker_QuestionMutationsBroadcastSSE(t *testing.T) {
+	t.Parallel()
+
+	wsA := uuid.New()
+	wsB := uuid.New()
+	actorA := uuid.New()
+	projectID := uuid.New()
+
+	broker := connectrpc.NewEventBroker(32)
+	svcs := &fakeServiceContainer{
+		qSvc: newFakeQuestionService(),
+	}
+	mux := connectrpc.NewMux(
+		connectrpc.HandlerSet{
+			Question: questionhandler.New(nil, svcs),
+		},
+		connect.WithInterceptors(
+			connectrpc.NewAuthContextInterceptor(nil),
+			connectrpc.NewEventBroadcastInterceptor(broker),
+		),
+	)
+
+	authFn := func(_ context.Context, r *http.Request) (authctx.Identity, uuid.UUID, error) {
+		reqWS, err := uuid.Parse(r.URL.Query().Get("workspaceId"))
+		if err != nil {
+			return authctx.Identity{}, uuid.Nil, errs.Validation("test", "invalid workspaceId")
+		}
+		return authctx.Identity{
+			WorkspaceID: wsA,
+			ActorID:     actorA,
+			Kind:        authctx.ActorKindAgent,
+			Handle:      "question-agent",
+		}, reqWS, nil
+	}
+	mux.Handle(connectrpc.EventsPath, connectrpc.NewSSEHandler(broker, authFn, 5*time.Second))
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	foreignCh, unsubForeign := broker.Subscribe(wsB)
+	defer unsubForeign()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+connectrpc.EventsPath+"?workspaceId="+wsA.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseResp, err := srv.Client().Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET SSE stream: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for SSE stream, got %d", sseResp.StatusCode)
+	}
+
+	reader := bufio.NewReader(sseResp.Body)
+	for {
+		line, rErr := reader.ReadString('\n')
+		if rErr != nil {
+			t.Fatalf("read SSE ready frame: %v", rErr)
+		}
+		if strings.HasPrefix(line, "event: ready") {
+			break
+		}
+	}
+
+	readNextMutation := func() connectrpc.StreamEvent {
+		t.Helper()
+		for {
+			line, rErr := reader.ReadString('\n')
+			if rErr != nil {
+				t.Fatalf("read SSE frame: %v", rErr)
+			}
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			var evt connectrpc.StreamEvent
+			if err := json.Unmarshal([]byte(payload), &evt); err != nil {
+				continue
+			}
+			if evt.ResourceType != "" {
+				return evt
+			}
+		}
+	}
+
+	qClient := flowsk_question_pbconnect.NewQuestionServiceClient(srv.Client(), srv.URL)
+
+	// 1. CreateQuestion emits SSE event with ResourceType="question", Action="Create".
+	createResp, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: wsA.String(),
+		ActorId:     actorA.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Should CreateQuestion emit SSE?",
+	}), wsA, actorA, "question-agent"))
+	if err != nil {
+		t.Fatalf("CreateQuestion: %v", err)
+	}
+	qID := createResp.Msg.GetQuestion().GetId()
+
+	createEvt := readNextMutation()
+	if createEvt.ResourceType != "question" || createEvt.Action != "Create" ||
+		createEvt.WorkspaceID != wsA.String() || createEvt.ResourceID != qID {
+		t.Fatalf("unexpected CreateQuestion SSE event: %+v (want resourceType=question action=Create ws=%s id=%s)", createEvt, wsA, qID)
+	}
+
+	// 2. Read-only GetQuestion must NOT emit a mutation event before AnswerQuestion.
+	if _, err := qClient.GetQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.GetQuestionRequest{
+		WorkspaceId: wsA.String(),
+		ActorId:     actorA.String(),
+		QuestionId:  qID,
+	}), wsA, actorA, "question-agent")); err != nil {
+		t.Fatalf("GetQuestion: %v", err)
+	}
+
+	// 3. AnswerQuestion emits SSE event with ResourceType="question", Action="Transition".
+	if _, err := qClient.AnswerQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.AnswerQuestionRequest{
+		WorkspaceId: wsA.String(),
+		ActorId:     actorA.String(),
+		QuestionId:  qID,
+		Answer:      "Yes, broadcast immediately over SSE.",
+	}), wsA, actorA, "question-agent")); err != nil {
+		t.Fatalf("AnswerQuestion: %v", err)
+	}
+
+	answerEvt := readNextMutation()
+	if answerEvt.ResourceType != "question" || answerEvt.Action != "Transition" ||
+		answerEvt.WorkspaceID != wsA.String() || answerEvt.ResourceID != qID {
+		t.Fatalf("unexpected AnswerQuestion SSE event: %+v (want resourceType=question action=Transition ws=%s id=%s)", answerEvt, wsA, qID)
+	}
+
+	// 4. UpdateQuestion, ReopenQuestion, DismissQuestion, DeleteQuestion emit SSE events with ResourceType="question".
+	updTitle := "Updated question title"
+	if _, err := qClient.UpdateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.UpdateQuestionRequest{
+		WorkspaceId: wsA.String(),
+		ActorId:     actorA.String(),
+		QuestionId:  qID,
+		Title:       &updTitle,
+	}), wsA, actorA, "question-agent")); err != nil {
+		t.Fatalf("UpdateQuestion: %v", err)
+	}
+	updateEvt := readNextMutation()
+	if updateEvt.ResourceType != "question" || updateEvt.Action != "Update" || updateEvt.ResourceID != qID {
+		t.Fatalf("unexpected UpdateQuestion SSE event: %+v", updateEvt)
+	}
+
+	if _, err := qClient.ReopenQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ReopenQuestionRequest{
+		WorkspaceId: wsA.String(),
+		ActorId:     actorA.String(),
+		QuestionId:  qID,
+		Note:        "Re-checking details",
+	}), wsA, actorA, "question-agent")); err != nil {
+		t.Fatalf("ReopenQuestion: %v", err)
+	}
+	reopenEvt := readNextMutation()
+	if reopenEvt.ResourceType != "question" || reopenEvt.Action != "Transition" || reopenEvt.ResourceID != qID {
+		t.Fatalf("unexpected ReopenQuestion SSE event: %+v", reopenEvt)
+	}
+
+	if _, err := qClient.DismissQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.DismissQuestionRequest{
+		WorkspaceId: wsA.String(),
+		ActorId:     actorA.String(),
+		QuestionId:  qID,
+		Reason:      "Duplicate",
+	}), wsA, actorA, "question-agent")); err != nil {
+		t.Fatalf("DismissQuestion: %v", err)
+	}
+	dismissEvt := readNextMutation()
+	if dismissEvt.ResourceType != "question" || dismissEvt.Action != "Transition" || dismissEvt.ResourceID != qID {
+		t.Fatalf("unexpected DismissQuestion SSE event: %+v", dismissEvt)
+	}
+
+	if _, err := qClient.DeleteQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.DeleteQuestionRequest{
+		WorkspaceId: wsA.String(),
+		ActorId:     actorA.String(),
+		QuestionId:  qID,
+	}), wsA, actorA, "question-agent")); err != nil {
+		t.Fatalf("DeleteQuestion: %v", err)
+	}
+	deleteEvt := readNextMutation()
+	if deleteEvt.ResourceType != "question" || deleteEvt.Action != "Delete" || deleteEvt.ResourceID != qID {
+		t.Fatalf("unexpected DeleteQuestion SSE event: %+v", deleteEvt)
+	}
+
+	select {
+	case leaked := <-foreignCh:
+		t.Fatalf("cross-tenant SSE broadcast leak into wsB: %+v", leaked)
+	default:
 	}
 }

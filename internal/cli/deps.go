@@ -1105,6 +1105,9 @@ type TaskSummaryView struct {
 	// Holder is the active lease holder handle, if claimed.
 	Holder string `json:"holder,omitempty"`
 
+	// LeaseExpiresAt is the optional UTC expiration timestamp of the active claim lease.
+	LeaseExpiresAt *time.Time `json:"lease_expires_at,omitempty"`
+
 	// Labels lists attached label names.
 	Labels []string `json:"labels,omitempty"`
 
@@ -1259,6 +1262,12 @@ type ProjectDigestView struct {
 
 	// BlockedTasks lists tasks awaiting upstream blockers.
 	BlockedTasks []TaskSummaryView `json:"blocked_tasks,omitempty"`
+
+	// OpenQuestionsCount records the count of active open clarification questions in the project.
+	OpenQuestionsCount int `json:"open_questions_count,omitempty"`
+
+	// OpenQuestions lists active open clarification questions awaiting answers.
+	OpenQuestions []QuestionView `json:"open_questions,omitempty"`
 }
 
 // BoardColumnView represents one workflow state column on `flowsk board`.
@@ -1628,6 +1637,168 @@ type DBPingView struct {
 	LatencyMS int64 `json:"latency_ms"`
 }
 
+// CreateSnapshotInput carries parameters for `flowsk db snapshot create`.
+type CreateSnapshotInput struct {
+	// Driver selects the persistence engine ("sqlite" required).
+	Driver string `json:"driver"`
+
+	// DSN holds the target SQLite database file path.
+	DSN string `json:"dsn"`
+
+	// VolumeDir specifies the Flowsk volume directory holding `snapshots/`, `locks/`, and `tmp/`.
+	VolumeDir string `json:"volume_dir"`
+
+	// Label attaches a descriptive tag to the snapshot ID (defaults to "manual").
+	Label string `json:"label,omitempty"`
+}
+
+// ListSnapshotsInput carries parameters for `flowsk db snapshot list`.
+type ListSnapshotsInput struct {
+	// Driver selects the persistence engine ("sqlite" required).
+	Driver string `json:"driver"`
+
+	// DSN holds the target SQLite database file path.
+	DSN string `json:"dsn"`
+
+	// VolumeDir specifies the Flowsk volume directory holding `snapshots/`.
+	VolumeDir string `json:"volume_dir"`
+}
+
+// VerifySnapshotInput carries parameters for `flowsk db snapshot verify`.
+type VerifySnapshotInput struct {
+	// Driver selects the persistence engine ("sqlite" required).
+	Driver string `json:"driver"`
+
+	// DSN holds the target SQLite database file path.
+	DSN string `json:"dsn"`
+
+	// VolumeDir specifies the Flowsk volume directory holding `snapshots/`.
+	VolumeDir string `json:"volume_dir"`
+
+	// SnapshotID identifies the target snapshot (with or without `.db` suffix).
+	SnapshotID string `json:"snapshot_id"`
+}
+
+// RestoreSnapshotInput carries parameters for `flowsk db snapshot restore`.
+type RestoreSnapshotInput struct {
+	// Driver selects the persistence engine ("sqlite" required).
+	Driver string `json:"driver"`
+
+	// DSN holds the target SQLite database file path.
+	DSN string `json:"dsn"`
+
+	// VolumeDir specifies the Flowsk volume directory holding `snapshots/`, `locks/`, and `tmp/`.
+	VolumeDir string `json:"volume_dir"`
+
+	// SnapshotID identifies the verified snapshot to restore.
+	SnapshotID string `json:"snapshot_id"`
+}
+
+// PruneSnapshotsInput carries parameters for `flowsk db snapshot prune`.
+type PruneSnapshotsInput struct {
+	// Driver selects the persistence engine ("sqlite" required).
+	Driver string `json:"driver"`
+
+	// DSN holds the target SQLite database file path.
+	DSN string `json:"dsn"`
+
+	// VolumeDir specifies the Flowsk volume directory holding `snapshots/` and `locks/`.
+	VolumeDir string `json:"volume_dir"`
+
+	// KeepLatest specifies how many newest snapshots to retain (>= 0).
+	KeepLatest int `json:"keep_latest"`
+}
+
+// SnapshotView represents a finalized point-in-time SQLite backup artifact.
+type SnapshotView struct {
+	// ID is the unique timestamped snapshot identifier.
+	ID string `json:"id"`
+
+	// Filename is the `.db` basename inside SnapshotsDir.
+	Filename string `json:"filename"`
+
+	// FilePath is the local snapshot artifact path for CLI operator inspection.
+	FilePath string `json:"file_path,omitempty"`
+
+	// SizeBytes is the finalized byte length of the snapshot `.db` file.
+	SizeBytes int64 `json:"size_bytes"`
+
+	// ChecksumSHA256 is the hex-encoded SHA-256 digest of the snapshot artifact.
+	ChecksumSHA256 string `json:"checksum_sha256"`
+
+	// CreatedAt is the UTC timestamp when the snapshot completed.
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// SnapshotListResult wraps finalized snapshots ordered newest-first for `flowsk db snapshot list`.
+type SnapshotListResult struct {
+	// Items contains the discovered snapshot artifacts.
+	Items []SnapshotView `json:"items"`
+}
+
+// SnapshotVerifyView reports SHA-256 and SQLite `PRAGMA integrity_check` verification results.
+type SnapshotVerifyView struct {
+	// ID is the verified snapshot identifier.
+	ID string `json:"id"`
+
+	// Filename is the `.db` basename inside SnapshotsDir.
+	Filename string `json:"filename"`
+
+	// FilePath is the local snapshot artifact path inspected on disk.
+	FilePath string `json:"file_path,omitempty"`
+
+	// SizeBytes is the byte length of the snapshot file.
+	SizeBytes int64 `json:"size_bytes"`
+
+	// ExpectedSHA256 holds the expected hex SHA-256 from the sidecar metadata, if present.
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+
+	// ActualSHA256 holds the freshly computed SHA-256 digest of the snapshot file.
+	ActualSHA256 string `json:"actual_sha256"`
+
+	// ChecksumMatch reports whether ActualSHA256 matches ExpectedSHA256.
+	ChecksumMatch bool `json:"checksum_match"`
+
+	// IntegrityOK reports whether SQLite `PRAGMA integrity_check` returned `"ok"`.
+	IntegrityOK bool `json:"integrity_ok"`
+
+	// Valid is true only when both ChecksumMatch and IntegrityOK pass.
+	Valid bool `json:"valid"`
+
+	// CheckedAt is the UTC timestamp when verification completed.
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+// SnapshotRestoreView summarizes an atomic SQLite snapshot restore operation.
+type SnapshotRestoreView struct {
+	// RestoredID is the snapshot identifier whose verified contents replaced TargetPath.
+	RestoredID string `json:"restored_id"`
+
+	// TargetPath is the local SQLite database file path replaced on disk.
+	TargetPath string `json:"target_path,omitempty"`
+
+	// PreRestoreBackupID identifies the automatic safety snapshot created before replacement, if any.
+	PreRestoreBackupID string `json:"pre_restore_backup_id,omitempty"`
+
+	// SizeBytes is the byte length of the restored database file.
+	SizeBytes int64 `json:"size_bytes"`
+
+	// ChecksumSHA256 is the verified SHA-256 digest of the restored database file.
+	ChecksumSHA256 string `json:"checksum_sha256"`
+
+	// RestoredAt is the UTC timestamp when the restore completed.
+	RestoredAt time.Time `json:"restored_at"`
+}
+
+// SnapshotPruneView summarizes retention pruning of older SQLite snapshots.
+type SnapshotPruneView struct {
+	// Kept is the retention threshold of newest snapshots kept.
+	Kept int `json:"kept"`
+
+	// Removed is the count of older snapshot files deleted.
+	Removed int `json:"removed"`
+}
+
 // ConfigPathsView displays resolved user-scoped Flowsk client file locations.
 type ConfigPathsView struct {
 	// ConfigDir is the user-level configuration directory (~/.flowsk).
@@ -1975,8 +2146,239 @@ type BlueprintBundleView struct {
 	// Tasks lists hydrated tasks and their inline `.md` specifications in execution order.
 	Tasks []BundledTaskView `json:"tasks"`
 
+	// OpenQuestionsCount reports how many open questions belong to the bundled goal or project.
+	OpenQuestionsCount int `json:"open_questions_count,omitempty"`
+
+	// Questions lists open and answered clarification questions relevant to the bundle.
+	Questions []QuestionView `json:"questions,omitempty"`
+
 	// Markdown contains the complete composed GitHub-Flavored Markdown blueprint document.
 	Markdown string `json:"markdown"`
+}
+
+// CreateQuestionInput carries parameters for `flowsk question ask` (`create`).
+type CreateQuestionInput struct {
+	// Workspace identifies the owning workspace UUID or slug.
+	Workspace string `json:"workspace"`
+
+	// Project identifies the owning project UUID, slug, or key.
+	Project string `json:"project"`
+
+	// Objective optionally links the question to an objective UUID, slug, or key.
+	Objective string `json:"objective,omitempty"`
+
+	// Task optionally links the question to a task UUID or compact key (e.g., "FLW-12").
+	Task string `json:"task,omitempty"`
+
+	// Title is the concise single-line question headline.
+	Title string `json:"title"`
+
+	// Context provides optional Markdown background details and candidate options.
+	Context string `json:"context,omitempty"`
+
+	// Priority ranks question urgency (0=none, 1=urgent .. 4=low).
+	Priority int `json:"priority"`
+
+	// Actor identifies the human or agent raising the question.
+	Actor string `json:"actor,omitempty"`
+}
+
+// ListQuestionsInput carries filter parameters for `flowsk question list`.
+type ListQuestionsInput struct {
+	// Workspace identifies the owning workspace UUID or slug.
+	Workspace string `json:"workspace"`
+
+	// Project optionally filters questions by project UUID, slug, or key.
+	Project string `json:"project,omitempty"`
+
+	// Objective optionally filters questions linked to an objective UUID, slug, or key.
+	Objective string `json:"objective,omitempty"`
+
+	// Task optionally filters questions linked to a task UUID or key.
+	Task string `json:"task,omitempty"`
+
+	// Status optionally filters by lifecycle status ("open", "answered", "dismissed").
+	Status string `json:"status,omitempty"`
+
+	// Query optionally matches across identifier, title, context, and answer text.
+	Query string `json:"query,omitempty"`
+
+	// Limit caps the maximum number of questions returned.
+	Limit int `json:"limit"`
+
+	// Cursor holds an opaque pagination cursor.
+	Cursor string `json:"cursor,omitempty"`
+}
+
+// UpdateQuestionInput carries partial updates for `flowsk question update`.
+type UpdateQuestionInput struct {
+	// Workspace identifies the owning workspace UUID or slug.
+	Workspace string `json:"workspace"`
+
+	// Project optionally scopes lookup when Question or Objective is project-relative.
+	Project string `json:"project,omitempty"`
+
+	// Question identifies the target question UUID or compact key (e.g., "FLW-Q1").
+	Question string `json:"question"`
+
+	// Title updates the question headline when non-nil.
+	Title *string `json:"title,omitempty"`
+
+	// Context updates the Markdown context when non-nil.
+	Context *string `json:"context,omitempty"`
+
+	// Priority updates the priority rank (0..4) when non-nil.
+	Priority *int `json:"priority,omitempty"`
+
+	// Objective updates or clears the linked objective when non-nil ("" clears).
+	Objective *string `json:"objective,omitempty"`
+
+	// Task updates or clears the linked task when non-nil ("" clears).
+	Task *string `json:"task,omitempty"`
+
+	// Actor identifies the principal updating the question.
+	Actor string `json:"actor,omitempty"`
+}
+
+// AnswerQuestionInput carries parameters for `flowsk question answer`.
+type AnswerQuestionInput struct {
+	// Workspace identifies the owning workspace UUID or slug.
+	Workspace string `json:"workspace"`
+
+	// Project optionally scopes lookup when Question is resolved locally.
+	Project string `json:"project,omitempty"`
+
+	// Question identifies the target question UUID or compact key (e.g., "FLW-Q1").
+	Question string `json:"question"`
+
+	// Answer holds the authoritative Markdown answer text.
+	Answer string `json:"answer"`
+
+	// Actor identifies the principal answering the question.
+	Actor string `json:"actor,omitempty"`
+}
+
+// ReopenQuestionInput carries parameters for `flowsk question reopen`.
+type ReopenQuestionInput struct {
+	// Workspace identifies the owning workspace UUID or slug.
+	Workspace string `json:"workspace"`
+
+	// Project optionally scopes lookup.
+	Project string `json:"project,omitempty"`
+
+	// Question identifies the target question UUID or compact key.
+	Question string `json:"question"`
+
+	// Note optionally explains why the question is being reopened.
+	Note string `json:"note,omitempty"`
+
+	// Actor identifies the principal reopening the question.
+	Actor string `json:"actor,omitempty"`
+}
+
+// DismissQuestionInput carries parameters for `flowsk question dismiss`.
+type DismissQuestionInput struct {
+	// Workspace identifies the owning workspace UUID or slug.
+	Workspace string `json:"workspace"`
+
+	// Project optionally scopes lookup.
+	Project string `json:"project,omitempty"`
+
+	// Question identifies the target question UUID or compact key.
+	Question string `json:"question"`
+
+	// Reason records an optional dismissal rationale.
+	Reason string `json:"reason,omitempty"`
+
+	// Actor identifies the principal dismissing the question.
+	Actor string `json:"actor,omitempty"`
+}
+
+// DeleteQuestionInput carries parameters for `flowsk question delete`.
+type DeleteQuestionInput struct {
+	// Workspace identifies the owning workspace UUID or slug.
+	Workspace string `json:"workspace"`
+
+	// Project optionally scopes lookup.
+	Project string `json:"project,omitempty"`
+
+	// Question identifies the target question UUID or compact key.
+	Question string `json:"question"`
+
+	// Actor identifies the principal deleting the question.
+	Actor string `json:"actor,omitempty"`
+}
+
+// QuestionView represents an open, answered, or dismissed clarification question.
+type QuestionView struct {
+	// ID is the immutable question UUID or identifier.
+	ID string `json:"id"`
+
+	// WorkspaceID identifies the owning workspace.
+	WorkspaceID string `json:"workspace_id"`
+
+	// ProjectID identifies the owning project.
+	ProjectID string `json:"project_id"`
+
+	// Key is the compact project-prefixed question key (e.g., "FLW-Q1").
+	Key string `json:"key"`
+
+	// ObjectiveKey holds the linked objective slug, key, or UUID when present.
+	ObjectiveKey string `json:"objective_key,omitempty"`
+
+	// TaskKey holds the linked task key or UUID when present.
+	TaskKey string `json:"task_key,omitempty"`
+
+	// Title is the concise question headline.
+	Title string `json:"title"`
+
+	// Context holds the optional Markdown background details.
+	Context string `json:"context,omitempty"`
+
+	// Status tracks the resolution lifecycle ("open", "answered", "dismissed").
+	Status string `json:"status"`
+
+	// Priority ranks urgency (0=none, 1=urgent .. 4=low).
+	Priority int `json:"priority"`
+
+	// Answer holds the authoritative Markdown answer or dismissal rationale once resolved.
+	Answer string `json:"answer,omitempty"`
+
+	// AskedBy identifies the actor handle or UUID that raised the question.
+	AskedBy string `json:"asked_by,omitempty"`
+
+	// AnsweredBy identifies the actor handle or UUID that answered or dismissed the question.
+	AnsweredBy string `json:"answered_by,omitempty"`
+
+	// AnsweredAt is the UTC resolution timestamp when answered or dismissed.
+	AnsweredAt *time.Time `json:"answered_at,omitempty"`
+
+	// CreatedAt is the UTC creation timestamp.
+	CreatedAt time.Time `json:"created_at"`
+
+	// UpdatedAt is the UTC last-modified timestamp.
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// QuestionListResult wraps paginated questions for `flowsk question list`.
+type QuestionListResult struct {
+	// Items holds the matching question views.
+	Items []QuestionView `json:"items"`
+
+	// NextCursor holds an optional pagination continuation token.
+	NextCursor string `json:"next_cursor,omitempty"`
+}
+
+// DeleteQuestionResultView confirms soft-deletion of a question.
+type DeleteQuestionResultView struct {
+	// WorkspaceID identifies the owning workspace.
+	WorkspaceID string `json:"workspace_id"`
+
+	// DeletedQuestionID is the soft-deleted question UUID or ID.
+	DeletedQuestionID string `json:"deleted_question_id"`
+
+	// DeletedKey is the compact question key (e.g., "FLW-Q1") when available.
+	DeletedKey string `json:"deleted_key,omitempty"`
 }
 
 // PurgeArchivedView summarizes permanent deletion of all archived tasks in a workspace.
@@ -2441,6 +2843,34 @@ type TaskClient interface {
 	PruneOrphans(ctx context.Context, workspaceRef, actor string, dryRun bool) (PruneResultView, error)
 }
 
+// QuestionClient defines the local/remote client port for workspace- and
+// project-scoped open, answered, and dismissed clarification questions.
+type QuestionClient interface {
+	// CreateQuestion mints a sequential question key and opens a new question.
+	CreateQuestion(ctx context.Context, in CreateQuestionInput) (QuestionView, error)
+
+	// ListQuestions queries questions matching filters across a workspace or project.
+	ListQuestions(ctx context.Context, in ListQuestionsInput) (QuestionListResult, error)
+
+	// GetQuestion retrieves a single question by UUID or compact key (e.g., "FLW-Q1").
+	GetQuestion(ctx context.Context, workspaceRef, questionRef string) (QuestionView, error)
+
+	// UpdateQuestion updates mutable question metadata or linked objective/task refs.
+	UpdateQuestion(ctx context.Context, in UpdateQuestionInput) (QuestionView, error)
+
+	// AnswerQuestion records an authoritative answer and marks the question answered.
+	AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (QuestionView, error)
+
+	// ReopenQuestion returns a resolved or dismissed question to open status.
+	ReopenQuestion(ctx context.Context, in ReopenQuestionInput) (QuestionView, error)
+
+	// DismissQuestion closes a question as dismissed with an optional rationale.
+	DismissQuestion(ctx context.Context, in DismissQuestionInput) (QuestionView, error)
+
+	// DeleteQuestion soft-deletes a question within a workspace.
+	DeleteQuestion(ctx context.Context, in DeleteQuestionInput) (DeleteQuestionResultView, error)
+}
+
 // LanguageClient defines the local/remote port for Cloudflare Code Mode
 // JavaScript execution (`flowsk code` / `flowsk_execute`) and on-demand
 // TypeScript SDK specification retrieval (`flowsk_language_guide`).
@@ -2476,6 +2906,25 @@ type DatabaseAdmin interface {
 
 	// PingDB verifies database connectivity and readiness.
 	PingDB(ctx context.Context, driver, dsn string) error
+}
+
+// SnapshotAdmin defines SQLite volume snapshot backup, listing, verification,
+// atomic restore, and retention pruning operations for `flowsk db snapshot`.
+type SnapshotAdmin interface {
+	// CreateSnapshot exports a consistent online SQLite snapshot via `VACUUM INTO`.
+	CreateSnapshot(ctx context.Context, in CreateSnapshotInput) (SnapshotView, error)
+
+	// ListSnapshots returns finalized SQLite snapshots ordered newest-first.
+	ListSnapshots(ctx context.Context, in ListSnapshotsInput) (SnapshotListResult, error)
+
+	// VerifySnapshot checks a snapshot's SHA-256 digest and SQLite `PRAGMA integrity_check`.
+	VerifySnapshot(ctx context.Context, in VerifySnapshotInput) (SnapshotVerifyView, error)
+
+	// RestoreSnapshot verifies a snapshot, creates an automatic pre-restore backup, and restores atomically.
+	RestoreSnapshot(ctx context.Context, in RestoreSnapshotInput) (SnapshotRestoreView, error)
+
+	// PruneSnapshots deletes older snapshots exceeding KeepLatest and returns counts.
+	PruneSnapshots(ctx context.Context, in PruneSnapshotsInput) (SnapshotPruneView, error)
 }
 
 // OutputFormatter encodes structured command outputs into terminal-human or
@@ -2525,6 +2974,11 @@ type TaskDependency interface {
 	TaskClient() TaskClient
 }
 
+// QuestionDependency provides the question client required by `flowsk question`.
+type QuestionDependency interface {
+	QuestionClient() QuestionClient
+}
+
 // LanguageDependency provides the Code Mode JavaScript client required by `flowsk code`.
 type LanguageDependency interface {
 	LanguageClient() LanguageClient
@@ -2538,6 +2992,11 @@ type AuditDependency interface {
 // DatabaseDependency provides the migration/ping admin required by `flowsk db`.
 type DatabaseDependency interface {
 	DatabaseAdmin() DatabaseAdmin
+}
+
+// SnapshotDependency optionally provides SQLite snapshot administration to `flowsk db snapshot`.
+type SnapshotDependency interface {
+	SnapshotAdmin() SnapshotAdmin
 }
 
 // FormatterDependency provides the token-aware output encoder shared across
@@ -2557,6 +3016,7 @@ type Dependencies interface {
 	LocalPathDependency
 	ObjectiveDependency
 	TaskDependency
+	QuestionDependency
 	LanguageDependency
 	AuditDependency
 	DatabaseDependency
@@ -2594,6 +3054,9 @@ func (defaultDependencies) ObjectiveClient() ObjectiveClient { return nil }
 // TaskClient returns nil until concrete local/remote task wiring is active.
 func (defaultDependencies) TaskClient() TaskClient { return nil }
 
+// QuestionClient returns nil until concrete local/remote question wiring is active.
+func (defaultDependencies) QuestionClient() QuestionClient { return nil }
+
 // LanguageClient returns nil until concrete local/remote DSL wiring is active.
 func (defaultDependencies) LanguageClient() LanguageClient { return nil }
 
@@ -2602,6 +3065,9 @@ func (defaultDependencies) AuditClient() AuditClient { return nil }
 
 // DatabaseAdmin returns nil until concrete Goose database administration is wired.
 func (defaultDependencies) DatabaseAdmin() DatabaseAdmin { return nil }
+
+// SnapshotAdmin returns nil until concrete SQLite volume snapshot administration is wired.
+func (defaultDependencies) SnapshotAdmin() SnapshotAdmin { return nil }
 
 // OutputFormatter returns nil so commands fall back to the built-in CLI renderer
 // when no external OutputFormatter adapter is injected.

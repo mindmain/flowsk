@@ -1,8 +1,8 @@
-// Package formatter_test verifies all 10 OutputFormatter methods across all
+// Package formatter_test verifies all OutputFormatter methods across all
 // supported terminal and agent encodings (human, compact, tsv, jsonl, json,
 // markdown, md), including visual goal progress bars, priority/status/blocker/lease
-// badges, and strict line-safe MaxTokens budget truncation with "+N more omitted"
-// continuation trailers.
+// badges, QuestionView / QuestionListResult formatting, and strict line-safe
+// MaxTokens budget truncation with "+N more omitted" continuation trailers.
 package formatter_test
 
 import (
@@ -23,22 +23,26 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 )
 
 type sampleFixtures struct {
-	workspaces []workspace.Workspace
-	proj       project.Project
-	projects   []project.Project
-	objProg    formatter.ObjectiveProgress
-	objectives []formatter.ObjectiveProgress
-	fullTask   task.Task
-	queue      []task.CompactTaskSummary
-	digest     task.ProjectDigest
-	board      formatter.BoardView
-	audits     []audit.Record
+	workspaces   []workspace.Workspace
+	proj         project.Project
+	projects     []project.Project
+	objProg      formatter.ObjectiveProgress
+	objectives   []formatter.ObjectiveProgress
+	fullTask     task.Task
+	queue        []task.CompactTaskSummary
+	question     formatter.QuestionView
+	questions    []formatter.QuestionView
+	questionList formatter.QuestionListResult
+	digest       task.ProjectDigest
+	board        formatter.BoardView
+	audits       []audit.Record
 }
 
 func buildFixtures() sampleFixtures {
@@ -219,23 +223,75 @@ func buildFixtures() sampleFixtures {
 		},
 	}
 
+	resolverID := uuid.MustParse("66666666-6666-6666-6666-666666666666")
+	answeredAt := now.Add(15 * time.Minute)
+	openQ := formatter.QuestionView{
+		Question: question.Question{
+			ID:             uuid.MustParse("77777777-7777-7777-7777-777777777771"),
+			WorkspaceID:    wsID,
+			ProjectID:      projID,
+			ObjectiveID:    &objID,
+			TaskID:         &taskID,
+			SequenceNumber: 1,
+			Identifier:     "FLW-Q1",
+			Title:          "Should QuestionService support batch answer operations?",
+			Context:        "Need clarity on whether CLI and MCP require atomic multi-question answers.",
+			Status:         question.StatusAnswered,
+			PriorityRank:   1,
+			Answer:         "Keep AnswerQuestion single-item per RPC; batch via Code Mode transactions.",
+			AskedByActorID: actorID,
+			AnsweredByActorID: func() *uuid.UUID {
+				return &resolverID
+			}(),
+			AnsweredAt: &answeredAt,
+			CreatedAt:  now,
+			UpdatedAt:  answeredAt,
+		},
+		ProjectKey:       proj.KeyPrefix,
+		ObjectiveSlug:    obj.Slug,
+		TaskKey:          fullTask.Key,
+		AskedByHandle:    "agent-1",
+		AnsweredByHandle: "mario",
+	}
+	secondQ := formatter.QuestionView{
+		Question: question.Question{
+			ID:             uuid.MustParse("77777777-7777-7777-7777-777777777772"),
+			WorkspaceID:    wsID,
+			ProjectID:      projID,
+			SequenceNumber: 2,
+			Identifier:     "FLW-Q2",
+			Title:          "Which retry jitter strategy should remote Connect clients use?",
+			Status:         question.StatusOpen,
+			PriorityRank:   2,
+			AskedByActorID: actorID,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		},
+		ProjectKey:    proj.KeyPrefix,
+		AskedByHandle: "agent-1",
+	}
+	questions := []formatter.QuestionView{openQ, secondQ}
+
 	return sampleFixtures{
-		workspaces: []workspace.Workspace{ws},
-		proj:       proj,
-		projects:   []project.Project{proj},
-		objProg:    objProg,
-		objectives: []formatter.ObjectiveProgress{objProg},
-		fullTask:   fullTask,
-		queue:      []task.CompactTaskSummary{readyItem, leasedItem, blockedItem},
-		digest:     digest,
-		board:      board,
-		audits:     audits,
+		workspaces:   []workspace.Workspace{ws},
+		proj:         proj,
+		projects:     []project.Project{proj},
+		objProg:      objProg,
+		objectives:   []formatter.ObjectiveProgress{objProg},
+		fullTask:     fullTask,
+		queue:        []task.CompactTaskSummary{readyItem, leasedItem, blockedItem},
+		question:     openQ,
+		questions:    questions,
+		questionList: formatter.QuestionListResult{Items: questions, NextCursor: "cursor-page-2"},
+		digest:       digest,
+		board:        board,
+		audits:       audits,
 	}
 }
 
-// TestOutputFormatter_All10MethodsAcrossAllFormats verifies every OutputFormatter
+// TestOutputFormatter_AllMethodsAcrossAllFormats verifies every OutputFormatter
 // method across human, compact, tsv, jsonl, json, markdown, and md encodings.
-func TestOutputFormatter_All10MethodsAcrossAllFormats(t *testing.T) {
+func TestOutputFormatter_AllMethodsAcrossAllFormats(t *testing.T) {
 	t.Parallel()
 
 	fx := buildFixtures()
@@ -298,6 +354,24 @@ func TestOutputFormatter_All10MethodsAcrossAllFormats(t *testing.T) {
 			name: "FormatTaskQueue",
 			call: func(w *bytes.Buffer, opts formatter.TokenBudgetOptions) error {
 				return outFmt.FormatTaskQueue(ctx, w, fx.queue, opts)
+			},
+		},
+		{
+			name: "FormatQuestion",
+			call: func(w *bytes.Buffer, opts formatter.TokenBudgetOptions) error {
+				return outFmt.FormatQuestion(ctx, w, fx.question, opts)
+			},
+		},
+		{
+			name: "FormatQuestions",
+			call: func(w *bytes.Buffer, opts formatter.TokenBudgetOptions) error {
+				return outFmt.FormatQuestions(ctx, w, fx.questions, opts)
+			},
+		},
+		{
+			name: "FormatQuestionList",
+			call: func(w *bytes.Buffer, opts formatter.TokenBudgetOptions) error {
+				return outFmt.FormatQuestionList(ctx, w, fx.questionList, opts)
 			},
 		},
 		{
@@ -563,5 +637,186 @@ func TestOutputFormatter_ExternalIDMarkdownDocAndEmptyJSONL(t *testing.T) {
 				t.Fatalf("FormatProject(%s) missing has_markdown_doc:\n%s", f, projBuf.String())
 			}
 		}
+	}
+}
+
+// TestOutputFormatter_QuestionDetailsTruncationOmitUUIDsAndEmptyLists verifies
+// QuestionView / QuestionListResult rendering across all formats, TruncateBodyChars,
+// OmitUUIDs, NextCursor preservation in JSON, and empty list handling.
+func TestOutputFormatter_QuestionDetailsTruncationOmitUUIDsAndEmptyLists(t *testing.T) {
+	t.Parallel()
+
+	fx := buildFixtures()
+	outFmt := formatter.NewOutputFormatter()
+	ctx := context.Background()
+
+	// Empty Question slice / QuestionListResult JSONL must emit "" (0 bytes).
+	var emptyJSONL bytes.Buffer
+	if err := outFmt.FormatQuestionList(ctx, &emptyJSONL, formatter.QuestionListResult{}, formatter.TokenBudgetOptions{
+		Format: formatter.FormatJSONL,
+	}); err != nil {
+		t.Fatalf("FormatQuestionList(empty jsonl): %v", err)
+	}
+	if emptyJSONL.String() != "" {
+		t.Fatalf("expected empty JSONL output \"\", got %q", emptyJSONL.String())
+	}
+
+	// Empty fallback messages across human, compact, and markdown.
+	for format, want := range map[formatter.Format]string{
+		formatter.FormatHuman:    "(no questions)",
+		formatter.FormatCompact:  "questions none",
+		formatter.FormatMarkdown: "_No questions._",
+	} {
+		var buf bytes.Buffer
+		if err := outFmt.FormatQuestions(ctx, &buf, nil, formatter.TokenBudgetOptions{Format: format}); err != nil {
+			t.Fatalf("FormatQuestions(empty %s): %v", format, err)
+		}
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("FormatQuestions(empty %s) expected %q, got %q", format, want, buf.String())
+		}
+	}
+
+	// Single QuestionView across human, compact, markdown, json with TruncateBodyChars & OmitUUIDs.
+	qUUID := fx.question.Question.ID.String()
+	for _, f := range []formatter.Format{
+		formatter.FormatHuman,
+		formatter.FormatCompact,
+		formatter.FormatTSV,
+		formatter.FormatJSONL,
+		formatter.FormatJSON,
+		formatter.FormatMarkdown,
+	} {
+		var buf bytes.Buffer
+		err := outFmt.FormatQuestion(ctx, &buf, fx.question, formatter.TokenBudgetOptions{
+			Format:            f,
+			TruncateBodyChars: 24,
+			OmitUUIDs:         true,
+		})
+		if err != nil {
+			t.Fatalf("FormatQuestion(%s): %v", f, err)
+		}
+		out := buf.String()
+		if strings.Contains(out, qUUID) {
+			t.Fatalf("FormatQuestion(%s) with OmitUUIDs=true leaked UUID %s:\n%s", f, qUUID, out)
+		}
+		for _, tok := range []string{"FLW-Q1", "answered", "agent-1", "mario", "FLW-104"} {
+			if !strings.Contains(strings.ToLower(out), strings.ToLower(tok)) {
+				t.Fatalf("FormatQuestion(%s) missing %q in:\n%s", f, tok, out)
+			}
+		}
+		if !strings.Contains(out, "...") {
+			t.Fatalf("FormatQuestion(%s) expected TruncateBodyChars ellipsis in:\n%s", f, out)
+		}
+	}
+
+	// Verify OmitUUIDs=false includes UUIDs and FormatQuestionList(json) includes next_cursor.
+	var listJSON bytes.Buffer
+	if err := outFmt.FormatQuestionList(ctx, &listJSON, fx.questionList, formatter.TokenBudgetOptions{
+		Format:    formatter.FormatJSON,
+		OmitUUIDs: false,
+	}); err != nil {
+		t.Fatalf("FormatQuestionList(json): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(listJSON.Bytes(), &decoded); err != nil {
+		t.Fatalf("FormatQuestionList(json) invalid JSON: %v\n%s", err, listJSON.String())
+	}
+	if decoded["next_cursor"] != "cursor-page-2" {
+		t.Fatalf("expected next_cursor=cursor-page-2, got %v", decoded["next_cursor"])
+	}
+	if !strings.Contains(listJSON.String(), qUUID) {
+		t.Fatalf("expected UUID %s when OmitUUIDs=false", qUUID)
+	}
+}
+
+// TestOutputFormatter_QuestionMaxTokensElision verifies that FormatQuestions and
+// FormatQuestionList respect MaxTokens across all formats without cutting lines
+// mid-record and emit explicit omitted trailers.
+func TestOutputFormatter_QuestionMaxTokensElision(t *testing.T) {
+	t.Parallel()
+
+	outFmt := formatter.NewOutputFormatter()
+	ctx := context.Background()
+	wsID := uuid.New()
+	projID := uuid.New()
+	actorID := uuid.New()
+
+	const totalQuestions = 12
+	items := make([]formatter.QuestionView, 0, totalQuestions)
+	for i := 1; i <= totalQuestions; i++ {
+		items = append(items, formatter.QuestionView{
+			Question: question.Question{
+				ID:             uuid.New(),
+				WorkspaceID:    wsID,
+				ProjectID:      projID,
+				SequenceNumber: int64(i),
+				Identifier:     fmt.Sprintf("FLW-Q%d", i),
+				Title:          fmt.Sprintf("Clarify architecture decision number %02d for verification", i),
+				Status:         question.StatusOpen,
+				PriorityRank:   2,
+				AskedByActorID: actorID,
+			},
+			ProjectKey:    "FLW",
+			AskedByHandle: "agent-1",
+		})
+	}
+
+	for _, f := range []formatter.Format{
+		formatter.FormatCompact,
+		formatter.FormatHuman,
+		formatter.FormatTSV,
+		formatter.FormatJSONL,
+		formatter.FormatMarkdown,
+	} {
+		t.Run(string(f), func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			err := outFmt.FormatQuestions(ctx, &buf, items, formatter.TokenBudgetOptions{
+				Format:    f,
+				MaxTokens: 80,
+				OmitUUIDs: true,
+			})
+			if err != nil {
+				t.Fatalf("FormatQuestions(%s) with MaxTokens failed: %v", f, err)
+			}
+			out := buf.String()
+			if !strings.HasSuffix(out, "\n") {
+				t.Fatalf("expected newline-terminated output, got:\n%q", out)
+			}
+			if !strings.Contains(out, "more omitted") || !strings.Contains(out, "+") {
+				t.Fatalf("expected '+N more omitted' trailer in %s output, got:\n%s", f, out)
+			}
+			if strings.Contains(out, "FLW-Q12") {
+				t.Fatalf("expected tail item FLW-Q12 elided under tight MaxTokens budget, got:\n%s", out)
+			}
+			for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+				if strings.Contains(line, "FLW-Q") && !strings.Contains(line, "verification") {
+					t.Fatalf("line appears cut mid-line in %s output: %q", f, line)
+				}
+			}
+		})
+	}
+
+	// Verify FormatQuestionList(json) under tight MaxTokens keeps valid JSON envelope with omitted summary.
+	var jsonBuf bytes.Buffer
+	if err := outFmt.FormatQuestionList(ctx, &jsonBuf, formatter.QuestionListResult{
+		Items:      items,
+		NextCursor: "cursor-next",
+	}, formatter.TokenBudgetOptions{
+		Format:    formatter.FormatJSON,
+		MaxTokens: 120,
+		OmitUUIDs: true,
+	}); err != nil {
+		t.Fatalf("FormatQuestionList(json) with MaxTokens failed: %v", err)
+	}
+	var env map[string]any
+	if err := json.Unmarshal(jsonBuf.Bytes(), &env); err != nil {
+		t.Fatalf("FormatQuestionList(json) with MaxTokens emitted invalid JSON: %v\n%s", err, jsonBuf.String())
+	}
+	if _, ok := env["omitted"]; !ok {
+		t.Fatalf("expected omitted field in truncated FormatQuestionList(json) envelope: %v", env)
+	}
+	if env["next_cursor"] != "cursor-next" {
+		t.Fatalf("expected next_cursor preserved in truncated FormatQuestionList(json) envelope: %v", env)
 	}
 }

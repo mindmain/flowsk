@@ -48,8 +48,12 @@ const (
 type AuditServiceClient interface {
 	// ListAuditEvents queries workspace audit events ordered newest-first with
 	// filtering by project, actor, entity, action, and time window.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (invalid time bounds, page_size, or page_token), UNAUTHENTICATED, PERMISSION_DENIED.
 	ListAuditEvents(context.Context, *connect.Request[v1.ListAuditEventsRequest]) (*connect.Response[v1.ListAuditEventsResponse], error)
 	// GetAuditEvent retrieves a single immutable audit event by UUID within the workspace.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (malformed UUID), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetAuditEvent(context.Context, *connect.Request[v1.GetAuditEventRequest]) (*connect.Response[v1.GetAuditEventResponse], error)
 }
 
@@ -99,8 +103,12 @@ func (c *auditServiceClient) GetAuditEvent(ctx context.Context, req *connect.Req
 type AuditServiceHandler interface {
 	// ListAuditEvents queries workspace audit events ordered newest-first with
 	// filtering by project, actor, entity, action, and time window.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (invalid time bounds, page_size, or page_token), UNAUTHENTICATED, PERMISSION_DENIED.
 	ListAuditEvents(context.Context, *connect.Request[v1.ListAuditEventsRequest]) (*connect.Response[v1.ListAuditEventsResponse], error)
 	// GetAuditEvent retrieves a single immutable audit event by UUID within the workspace.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (malformed UUID), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetAuditEvent(context.Context, *connect.Request[v1.GetAuditEventRequest]) (*connect.Response[v1.GetAuditEventResponse], error)
 }
 

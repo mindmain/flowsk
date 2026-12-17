@@ -1,6 +1,6 @@
-// File repositories.go implements all 5 concrete PostgreSQL domain repositories
+// File repositories.go implements all 6 concrete PostgreSQL domain repositories
 // (`WorkspaceRepository`, `ProjectRepository`, `ObjectiveRepository`,
-// `TaskRepository`, and `AuditRepository`) strictly over `postgres/sqlcgen`.
+// `TaskRepository`, `QuestionRepository`, and `AuditRepository`) strictly over `postgres/sqlcgen`.
 package postgres
 
 import (
@@ -22,6 +22,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
@@ -34,6 +35,7 @@ var (
 	_ project.BoardMetadataRepository = (*ProjectRepository)(nil)
 	_ objective.Repository            = (*ObjectiveRepository)(nil)
 	_ task.Repository                 = (*TaskRepository)(nil)
+	_ question.Repository             = (*QuestionRepository)(nil)
 	_ audit.Repository                = (*AuditRepository)(nil)
 )
 
@@ -644,7 +646,7 @@ func (r *ProjectRepository) NextTaskSequence(ctx context.Context, workspaceID, p
 }
 
 // SoftDelete marks (workspaceID, projectID) as soft-deleted after cascading soft-deletes
-// to its tasks (releasing active leases) and objectives inside the enclosing transaction.
+// to its tasks (releasing active leases), objectives, and questions inside the enclosing transaction.
 func (r *ProjectRepository) SoftDelete(ctx context.Context, workspaceID, projectID uuid.UUID) error {
 	const op = "postgres.ProjectRepository.SoftDelete"
 	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
@@ -664,6 +666,12 @@ func (r *ProjectRepository) SoftDelete(ctx context.Context, workspaceID, project
 		return db.MapSQLDriverError(op, err)
 	}
 	if err := q.SoftDeleteObjectivesByProject(ctx, sqlcgen.SoftDeleteObjectivesByProjectParams{
+		WorkspaceID: workspaceID,
+		ProjectID:   projectID,
+	}); err != nil {
+		return db.MapSQLDriverError(op, err)
+	}
+	if err := q.SoftDeleteQuestionsByProject(ctx, sqlcgen.SoftDeleteQuestionsByProjectParams{
 		WorkspaceID: workspaceID,
 		ProjectID:   projectID,
 	}); err != nil {
@@ -2715,4 +2723,507 @@ func (r *AuditRepository) Query(ctx context.Context, filter audit.QueryFilter) (
 		}
 	}
 	return db.FilterSortAndSliceAuditRecords(mapped, filter), nil
+}
+
+// =============================================================================
+// 6. QUESTION REPOSITORY (PostgreSQL)
+// =============================================================================
+
+// QuestionRepository implements `question.Repository` over PostgreSQL sqlc queries.
+type QuestionRepository struct {
+	adapter *Adapter
+	scoped  bool
+	scope   tx.Scope
+}
+
+// WithScope returns a shallow copy of QuestionRepository bound to scope.
+func (r *QuestionRepository) WithScope(scope tx.Scope) question.Repository {
+	return &QuestionRepository{adapter: r.adapter, scoped: true, scope: scope}
+}
+
+func postgresActorHintFromContext(ctx context.Context, actorID uuid.UUID) (authctx.ActorKind, string) {
+	if id, err := authctx.FromContext(ctx); err == nil && id.ActorID == actorID {
+		return id.Kind, id.Handle
+	}
+	return "", ""
+}
+
+func resolvePostgresQuestionLinks(
+	ctx context.Context,
+	op string,
+	q sqlcgen.Querier,
+	workspaceID uuid.UUID,
+	objectiveID, taskID *uuid.UUID,
+) (*uuid.UUID, *uuid.UUID, error) {
+	var objPtr, taskPtr *uuid.UUID
+	if objectiveID != nil && *objectiveID != uuid.Nil {
+		objID := *objectiveID
+		if _, err := q.GetObjectiveByID(ctx, sqlcgen.GetObjectiveByIDParams{
+			WorkspaceID: workspaceID,
+			ID:          objID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, nil, errs.New(errs.ErrNotFound, op, "objective not found in workspace")
+			}
+			return nil, nil, db.MapSQLDriverError(op, err)
+		}
+		objPtr = &objID
+	}
+	if taskID != nil && *taskID != uuid.Nil {
+		tID := *taskID
+		if _, err := q.GetTaskByID(ctx, sqlcgen.GetTaskByIDParams{
+			WorkspaceID: workspaceID,
+			ID:          tID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, nil, errs.New(errs.ErrNotFound, op, "task not found in workspace")
+			}
+			return nil, nil, db.MapSQLDriverError(op, err)
+		}
+		taskPtr = &tID
+	}
+	return objPtr, taskPtr, nil
+}
+
+func resolvePostgresQuestionResolutionMeta(
+	ctx context.Context,
+	q sqlcgen.Querier,
+	workspaceID, actorID uuid.UUID,
+	resolvedAt time.Time,
+) (*uuid.UUID, *time.Time, error) {
+	var actorPtr *uuid.UUID
+	if actorID != uuid.Nil {
+		hintKind, hintHandle := postgresActorHintFromContext(ctx, actorID)
+		var err error
+		actorPtr, err = ensurePostgresActorRow(ctx, q, workspaceID, actorID, hintKind, hintHandle)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	var tsPtr *time.Time
+	if !resolvedAt.IsZero() {
+		utc := resolvedAt.UTC()
+		tsPtr = &utc
+	}
+	return actorPtr, tsPtr, nil
+}
+
+func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Actor) question.Question {
+	var objID *uuid.UUID
+	if row.ObjectiveID != nil && *row.ObjectiveID != uuid.Nil {
+		v := *row.ObjectiveID
+		objID = &v
+	}
+	var taskID *uuid.UUID
+	if row.TaskID != nil && *row.TaskID != uuid.Nil {
+		v := *row.TaskID
+		taskID = &v
+	}
+
+	askedBy, _, _ := resolvePostgresPrincipalFromActorMap(actorMap, row.AskedByActorID)
+	var answeredBy *uuid.UUID
+	if row.AnsweredByActorID != nil && *row.AnsweredByActorID != uuid.Nil {
+		principal, _, _ := resolvePostgresPrincipalFromActorMap(actorMap, row.AnsweredByActorID)
+		if principal != uuid.Nil {
+			answeredBy = &principal
+		}
+	}
+
+	var answeredAt *time.Time
+	if row.AnsweredAt != nil {
+		t := row.AnsweredAt.UTC()
+		answeredAt = &t
+	}
+	var deletedAt *time.Time
+	if row.DeletedAt != nil {
+		t := row.DeletedAt.UTC()
+		deletedAt = &t
+	}
+
+	return question.Question{
+		ID:                row.ID,
+		WorkspaceID:       row.WorkspaceID,
+		ProjectID:         row.ProjectID,
+		ObjectiveID:       objID,
+		TaskID:            taskID,
+		SequenceNumber:    row.SequenceNumber,
+		Identifier:        row.Identifier,
+		Title:             row.Title,
+		Context:           row.Context,
+		Status:            question.Status(row.Status),
+		PriorityRank:      row.PriorityRank,
+		Answer:            row.Answer,
+		AskedByActorID:    askedBy,
+		AnsweredByActorID: answeredBy,
+		AnsweredAt:        answeredAt,
+		CreatedAt:         row.CreatedAt.UTC(),
+		UpdatedAt:         row.UpdatedAt.UTC(),
+		DeletedAt:         deletedAt,
+	}
+}
+
+// NextSequence verifies that (workspaceID, projectID) refers to an active Project and
+// returns its key prefix together with the next 1-based monotonic question sequence number.
+func (r *QuestionRepository) NextSequence(ctx context.Context, workspaceID, projectID uuid.UUID) (string, int64, error) {
+	const op = "postgres.QuestionRepository.NextSequence"
+	if err := ctx.Err(); err != nil {
+		return "", 0, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return "", 0, err
+	}
+	proj, err := q.GetProjectByID(ctx, sqlcgen.GetProjectByIDParams{
+		WorkspaceID: workspaceID,
+		ID:          projectID,
+	})
+	if err != nil {
+		return "", 0, db.MapSQLDriverError(op, err)
+	}
+	seq, err := q.NextQuestionSequenceNumber(ctx, sqlcgen.NextQuestionSequenceNumberParams{
+		WorkspaceID: workspaceID,
+		ProjectID:   projectID,
+	})
+	if err != nil {
+		return "", 0, db.MapSQLDriverError(op, err)
+	}
+	return proj.KeyPrefix, seq, nil
+}
+
+// Create inserts a new Question scoped to (qst.WorkspaceID, qst.ProjectID).
+func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) error {
+	const op = "postgres.QuestionRepository.Create"
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return err
+	}
+	if _, err := q.GetProjectByID(ctx, sqlcgen.GetProjectByIDParams{
+		WorkspaceID: qst.WorkspaceID,
+		ID:          qst.ProjectID,
+	}); err != nil {
+		return db.MapSQLDriverError(op, err)
+	}
+
+	objPtr, taskPtr, err := resolvePostgresQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, qst.TaskID)
+	if err != nil {
+		return err
+	}
+
+	qID := qst.ID
+	if qID == uuid.Nil {
+		qID = uuid.New()
+	}
+	status := qst.Status
+	if status == "" {
+		status = question.StatusOpen
+	}
+
+	var askedByPtr *uuid.UUID
+	if qst.AskedByActorID != uuid.Nil {
+		hintKind, hintHandle := postgresActorHintFromContext(ctx, qst.AskedByActorID)
+		askedByPtr, err = ensurePostgresActorRow(ctx, q, qst.WorkspaceID, qst.AskedByActorID, hintKind, hintHandle)
+		if err != nil {
+			return db.MapSQLDriverError(op, err)
+		}
+	}
+
+	var answeredByPtr *uuid.UUID
+	if qst.AnsweredByActorID != nil && *qst.AnsweredByActorID != uuid.Nil {
+		hintKind, hintHandle := postgresActorHintFromContext(ctx, *qst.AnsweredByActorID)
+		answeredByPtr, err = ensurePostgresActorRow(ctx, q, qst.WorkspaceID, *qst.AnsweredByActorID, hintKind, hintHandle)
+		if err != nil {
+			return db.MapSQLDriverError(op, err)
+		}
+	}
+
+	var answeredAtPtr *time.Time
+	if qst.AnsweredAt != nil && !qst.AnsweredAt.IsZero() {
+		utc := qst.AnsweredAt.UTC()
+		answeredAtPtr = &utc
+	}
+
+	_, err = q.CreateQuestion(ctx, sqlcgen.CreateQuestionParams{
+		ID:                qID,
+		WorkspaceID:       qst.WorkspaceID,
+		ProjectID:         qst.ProjectID,
+		ObjectiveID:       objPtr,
+		TaskID:            taskPtr,
+		SequenceNumber:    qst.SequenceNumber,
+		Identifier:        strings.ToUpper(strings.TrimSpace(qst.Identifier)),
+		Title:             qst.Title,
+		Context:           qst.Context,
+		Status:            string(status),
+		PriorityRank:      qst.PriorityRank,
+		Answer:            qst.Answer,
+		AskedByActorID:    askedByPtr,
+		AnsweredByActorID: answeredByPtr,
+		AnsweredAt:        answeredAtPtr,
+	})
+	return db.MapSQLDriverError(op, err)
+}
+
+// GetByID retrieves an active Question by (workspaceID, questionID).
+func (r *QuestionRepository) GetByID(ctx context.Context, workspaceID, questionID uuid.UUID) (question.Question, error) {
+	const op = "postgres.QuestionRepository.GetByID"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+	row, err := q.GetQuestionByID(ctx, sqlcgen.GetQuestionByIDParams{
+		WorkspaceID: workspaceID,
+		ID:          questionID,
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+}
+
+// GetByIdentifier retrieves an active Question by normalized (workspaceID, identifier).
+func (r *QuestionRepository) GetByIdentifier(ctx context.Context, workspaceID uuid.UUID, identifier string) (question.Question, error) {
+	const op = "postgres.QuestionRepository.GetByIdentifier"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	normKey := strings.ToUpper(strings.TrimSpace(identifier))
+	if normKey == "" {
+		return question.Question{}, errs.New(errs.ErrNotFound, op, "question not found")
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+	row, err := q.GetQuestionByIdentifier(ctx, sqlcgen.GetQuestionByIdentifierParams{
+		WorkspaceID: workspaceID,
+		Identifier:  normKey,
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+}
+
+// List returns active Questions matching filter within filter.WorkspaceID ordered
+// by open status first, priority rank ascending, and sequence number ascending.
+func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuestionsFilter) ([]question.Question, error) {
+	const op = "postgres.QuestionRepository.List"
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return nil, err
+	}
+
+	var projPtr, objPtr, taskPtr *uuid.UUID
+	if filter.ProjectID != uuid.Nil {
+		p := filter.ProjectID
+		projPtr = &p
+	}
+	if filter.ObjectiveID != nil && *filter.ObjectiveID != uuid.Nil {
+		o := *filter.ObjectiveID
+		objPtr = &o
+	}
+	if filter.TaskID != nil && *filter.TaskID != uuid.Nil {
+		t := *filter.TaskID
+		taskPtr = &t
+	}
+	var statusPtr, searchPtr *string
+	if filter.Status != nil && *filter.Status != "" {
+		s := string(*filter.Status)
+		statusPtr = &s
+	}
+	if trimmed := strings.TrimSpace(filter.SearchQuery); trimmed != "" {
+		searchPtr = &trimmed
+	}
+
+	rows, err := q.ListQuestions(ctx, sqlcgen.ListQuestionsParams{
+		WorkspaceID: filter.WorkspaceID,
+		ProjectID:   projPtr,
+		ObjectiveID: objPtr,
+		TaskID:      taskPtr,
+		Status:      statusPtr,
+		SearchQuery: searchPtr,
+	})
+	if err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+
+	actorMap := buildPostgresActorLookup(ctx, q, filter.WorkspaceID)
+	mapped := make([]question.Question, len(rows))
+	for i, row := range rows {
+		mapped[i] = mapPostgresQuestion(row, actorMap)
+	}
+	return db.PaginateSlice(mapped, filter.Offset, filter.Limit), nil
+}
+
+// Update persists mutable metadata and optional Objective/Task link modifications
+// on an active Question matching (qst.WorkspaceID, qst.ID).
+func (r *QuestionRepository) Update(ctx context.Context, qst question.Question) error {
+	const op = "postgres.QuestionRepository.Update"
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return err
+	}
+
+	objPtr, taskPtr, err := resolvePostgresQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, qst.TaskID)
+	if err != nil {
+		return err
+	}
+
+	title := qst.Title
+	ctxBody := qst.Context
+	prio := qst.PriorityRank
+	_, err = q.UpdateQuestion(ctx, sqlcgen.UpdateQuestionParams{
+		ObjectiveID:  objPtr,
+		TaskID:       taskPtr,
+		Title:        &title,
+		Context:      &ctxBody,
+		PriorityRank: &prio,
+		WorkspaceID:  qst.WorkspaceID,
+		ID:           qst.ID,
+	})
+	return db.MapSQLDriverError(op, err)
+}
+
+// Answer transitions an active Question to StatusAnswered and persists the
+// authoritative answer, resolver actor UUID, and resolution timestamp.
+func (r *QuestionRepository) Answer(
+	ctx context.Context,
+	workspaceID, questionID, actorID uuid.UUID,
+	answer string,
+	answeredAt time.Time,
+) (question.Question, error) {
+	const op = "postgres.QuestionRepository.Answer"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+
+	actorPtr, tsPtr, err := resolvePostgresQuestionResolutionMeta(ctx, q, workspaceID, actorID, answeredAt)
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	row, err := q.AnswerQuestion(ctx, sqlcgen.AnswerQuestionParams{
+		Answer:            answer,
+		AnsweredByActorID: actorPtr,
+		AnsweredAt:        tsPtr,
+		WorkspaceID:       workspaceID,
+		ID:                questionID,
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+}
+
+// Reopen transitions an active Question back to StatusOpen, clears resolution
+// metadata, and optionally replaces Context when ctxBody is non-nil.
+func (r *QuestionRepository) Reopen(ctx context.Context, workspaceID, questionID uuid.UUID, ctxBody *string) (question.Question, error) {
+	const op = "postgres.QuestionRepository.Reopen"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+	row, err := q.ReopenQuestion(ctx, sqlcgen.ReopenQuestionParams{
+		Context:     ctxBody,
+		WorkspaceID: workspaceID,
+		ID:          questionID,
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+}
+
+// Dismiss transitions an active Question to StatusDismissed and persists the
+// optional dismissal rationale, resolver actor UUID, and dismissal timestamp.
+func (r *QuestionRepository) Dismiss(
+	ctx context.Context,
+	workspaceID, questionID, actorID uuid.UUID,
+	reason string,
+	dismissedAt time.Time,
+) (question.Question, error) {
+	const op = "postgres.QuestionRepository.Dismiss"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+
+	actorPtr, tsPtr, err := resolvePostgresQuestionResolutionMeta(ctx, q, workspaceID, actorID, dismissedAt)
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	row, err := q.DismissQuestion(ctx, sqlcgen.DismissQuestionParams{
+		Answer:            reason,
+		AnsweredByActorID: actorPtr,
+		AnsweredAt:        tsPtr,
+		WorkspaceID:       workspaceID,
+		ID:                questionID,
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+}
+
+// SoftDelete marks (workspaceID, questionID) as soft-deleted.
+func (r *QuestionRepository) SoftDelete(ctx context.Context, workspaceID, questionID uuid.UUID) error {
+	const op = "postgres.QuestionRepository.SoftDelete"
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return err
+	}
+	rows, err := q.SoftDeleteQuestion(ctx, sqlcgen.SoftDeleteQuestionParams{
+		WorkspaceID: workspaceID,
+		ID:          questionID,
+	})
+	if err != nil {
+		return db.MapSQLDriverError(op, err)
+	}
+	if rows == 0 {
+		return errs.New(errs.ErrNotFound, op, "question not found or already soft-deleted")
+	}
+	return nil
+}
+
+// CountOpenByProject returns the number of active StatusOpen questions inside (workspaceID, projectID).
+func (r *QuestionRepository) CountOpenByProject(ctx context.Context, workspaceID, projectID uuid.UUID) (int64, error) {
+	const op = "postgres.QuestionRepository.CountOpenByProject"
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return 0, err
+	}
+	count, err := q.CountOpenQuestionsByProject(ctx, sqlcgen.CountOpenQuestionsByProjectParams{
+		WorkspaceID: workspaceID,
+		ProjectID:   projectID,
+	})
+	if err != nil {
+		return 0, db.MapSQLDriverError(op, err)
+	}
+	return count, nil
 }

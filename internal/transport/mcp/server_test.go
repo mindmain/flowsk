@@ -542,3 +542,69 @@ func TestStreamableHTTPSecurityGuardsAndJSONRPCNotifications(t *testing.T) {
 		t.Fatalf("expected exactly 1 response frame (for id=99), got %d: %q", len(lines), stdout.String())
 	}
 }
+
+type customDigestDeps struct {
+	*fakeMCPDeps
+	out mcp.DigestOutput
+}
+
+func (d *customDigestDeps) ProjectDigestProvider() mcp.ProjectDigestProvider { return d }
+
+func (d *customDigestDeps) Digest(ctx context.Context, in mcp.DigestInput) (mcp.DigestOutput, error) {
+	return d.out, nil
+}
+
+func TestHandleDigest_OpenQuestionsFallbackAndFormatting(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// Fallback summary includes open_questions when FormattedDigest is empty and OpenQuestions > 0.
+	depsFallback := &customDigestDeps{
+		fakeMCPDeps: &fakeMCPDeps{},
+		out: mcp.DigestOutput{
+			ReadyTasks:      2,
+			InProgressTasks: 1,
+			BlockedTasks:    0,
+			OpenQuestions:   3,
+		},
+	}
+	srvFallback := mcp.NewServer(mcp.Config{
+		Transport:          mcp.TransportStdio,
+		DefaultWorkspaceID: uuid.NewString(),
+		DefaultProjectID:   "FLW",
+		DefaultActorID:     "agent-1",
+	}, depsFallback)
+	resFallback, err := srvFallback.HandleDigest(ctx, json.RawMessage(`{"limit":10}`))
+	if err != nil {
+		t.Fatalf("HandleDigest fallback err=%v", err)
+	}
+	if resFallback.IsError || !strings.Contains(resFallback.Content[0].Text, "open_questions=3") {
+		t.Fatalf("expected fallback text with open_questions=3, got %+v", resFallback)
+	}
+
+	// FormattedDigest with open_questions header and QUESTION lines is returned intact.
+	depsFormatted := &customDigestDeps{
+		fakeMCPDeps: &fakeMCPDeps{},
+		out: mcp.DigestOutput{
+			FormattedDigest: "DIGEST FLW [ready=1] open_questions=1\nQUESTION FLW-Q1 [P1|open] Decide cache TTL\n",
+			ReadyTasks:      1,
+			OpenQuestions:   1,
+		},
+	}
+	srvFormatted := mcp.NewServer(mcp.Config{
+		Transport:          mcp.TransportStdio,
+		DefaultWorkspaceID: uuid.NewString(),
+		DefaultProjectID:   "FLW",
+		DefaultActorID:     "agent-1",
+	}, depsFormatted)
+	resFormatted, err := srvFormatted.HandleDigest(ctx, json.RawMessage(`{"limit":5}`))
+	if err != nil {
+		t.Fatalf("HandleDigest formatted err=%v", err)
+	}
+	if resFormatted.IsError ||
+		!strings.Contains(resFormatted.Content[0].Text, "open_questions=1") ||
+		!strings.Contains(resFormatted.Content[0].Text, "QUESTION FLW-Q1 [P1|open] Decide cache TTL") {
+		t.Fatalf("unexpected formatted digest response: %+v", resFormatted)
+	}
+}

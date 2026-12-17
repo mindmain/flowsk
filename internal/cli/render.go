@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 	"unicode/utf8"
 )
 
@@ -58,7 +59,14 @@ func renderPayload(w io.Writer, formatter OutputFormatter, opts *GlobalOptions, 
 // deterministic line-level token ceiling (~4 UTF-8 bytes per token) when
 // maxTokens > 0.
 func Render(w io.Writer, format OutputFormat, maxTokens int, payload any) error {
+	return renderAt(w, format, maxTokens, payload, time.Now().UTC())
+}
+
+func renderAt(w io.Writer, format OutputFormat, maxTokens int, payload any, now time.Time) error {
 	resolved := ResolveOutputFormat(w, format)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 
 	var buf bytes.Buffer
 	var err error
@@ -70,11 +78,11 @@ func Render(w io.Writer, format OutputFormat, maxTokens int, payload any) error 
 	case FormatTSV:
 		err = renderTSV(&buf, payload)
 	case FormatCompact:
-		err = renderCompact(&buf, payload)
+		err = renderCompactAt(&buf, payload, now)
 	case FormatMarkdown:
-		err = renderMarkdown(&buf, payload)
+		err = renderMarkdownAt(&buf, payload, now)
 	case FormatHuman:
-		err = renderHuman(&buf, payload)
+		err = renderHumanAt(&buf, payload, now)
 	default:
 		return fmt.Errorf("unsupported output format %q", format)
 	}
@@ -177,7 +185,11 @@ func extractSliceItems(payload any) ([]any, bool) {
 		return toAnySlice(v.Items), true
 	case CommentListResult:
 		return toAnySlice(v.Items), true
+	case QuestionListResult:
+		return toAnySlice(v.Items), true
 	case AuditEventListResult:
+		return toAnySlice(v.Items), true
+	case SnapshotListResult:
 		return toAnySlice(v.Items), true
 	case WorkspaceOverviewView:
 		return toAnySlice(flattenProjectSummaries(v.Projects)), true
@@ -241,7 +253,26 @@ func formatPriorityBadge(p int) string {
 	return fmt.Sprintf("P%d", p)
 }
 
-func compactTaskLine(t TaskSummaryView) string {
+// formatLeaseRemaining formats the remaining duration until expiresAt relative
+// to now as a compact countdown token (e.g., "28m14s", "45s", or "expired").
+func formatLeaseRemaining(expiresAt *time.Time, now time.Time) string {
+	if expiresAt == nil || expiresAt.IsZero() {
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	remaining := expiresAt.Sub(now)
+	if remaining <= 0 {
+		return "expired"
+	}
+	if remaining < time.Second {
+		return "1s"
+	}
+	return remaining.Truncate(time.Second).String()
+}
+
+func compactTaskLineAt(t TaskSummaryView, now time.Time) string {
 	var extras []string
 	if t.ExternalID != "" {
 		extras = append(extras, "ext="+t.ExternalID)
@@ -253,7 +284,13 @@ func compactTaskLine(t TaskSummaryView) string {
 		extras = append(extras, "parent="+t.ParentKey)
 	}
 	if t.Holder != "" {
-		extras = append(extras, "@"+t.Holder)
+		holderTag := "@" + t.Holder
+		if t.LeaseExpiresAt != nil && !t.LeaseExpiresAt.IsZero() {
+			if rem := formatLeaseRemaining(t.LeaseExpiresAt, now); rem != "" {
+				holderTag += "(" + rem + ")"
+			}
+		}
+		extras = append(extras, holderTag)
 	} else if t.Assignee != "" {
 		extras = append(extras, "->"+t.Assignee)
 	}
@@ -272,6 +309,54 @@ func compactTaskLine(t TaskSummaryView) string {
 		suffix = " " + strings.Join(extras, " ")
 	}
 	return fmt.Sprintf("%s [%s|%s] %s%s", t.Key, formatPriorityBadge(t.Priority), t.State, t.Title, suffix)
+}
+
+func compactQuestionLine(q QuestionView) string {
+	key := firstNonEmptyCLI(q.Key, q.ID, "-")
+	status := firstNonEmptyCLI(q.Status, "open")
+	var extras []string
+	if q.ObjectiveKey != "" {
+		extras = append(extras, "~"+singleLine(q.ObjectiveKey))
+	}
+	if q.TaskKey != "" {
+		extras = append(extras, "task="+singleLine(q.TaskKey))
+	}
+	if q.AskedBy != "" {
+		extras = append(extras, "@"+singleLine(q.AskedBy))
+	}
+	if q.AnsweredBy != "" {
+		extras = append(extras, "ans=@"+singleLine(q.AnsweredBy))
+	}
+	suffix := ""
+	if len(extras) > 0 {
+		suffix = " " + strings.Join(extras, " ")
+	}
+	return fmt.Sprintf("%s [P%d|%s] %s%s", key, q.Priority, status, singleLine(q.Title), suffix)
+}
+
+func formatQuestionLink(q QuestionView) string {
+	var parts []string
+	if strings.TrimSpace(q.ObjectiveKey) != "" {
+		parts = append(parts, "~"+strings.TrimSpace(q.ObjectiveKey))
+	}
+	if strings.TrimSpace(q.TaskKey) != "" {
+		parts = append(parts, strings.TrimSpace(q.TaskKey))
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, " ")
+}
+
+func renderBlueprintBundleMarkdown(w io.Writer, v BlueprintBundleView) error {
+	if strings.TrimSpace(v.Markdown) == "" && len(v.Questions) > 0 {
+		var b strings.Builder
+		writeCLIBundleQuestionsSections(&b, v.Questions)
+		_, err := io.WriteString(w, ensureTrailingNewline(b.String()))
+		return err
+	}
+	_, err := io.WriteString(w, ensureTrailingNewline(v.Markdown))
+	return err
 }
 
 func compactObjectiveLine(o ObjectiveView) string {
@@ -293,6 +378,10 @@ func compactObjectiveLine(o ObjectiveView) string {
 }
 
 func renderCompact(w io.Writer, payload any) error {
+	return renderCompactAt(w, payload, time.Now().UTC())
+}
+
+func renderCompactAt(w io.Writer, payload any, now time.Time) error {
 	switch v := payload.(type) {
 	case WorkspaceView:
 		_, err := fmt.Fprintf(w, "ws %s name=%q ttl=%ds\n", v.Slug, v.Name, v.DefaultLeaseTTLSeconds)
@@ -375,10 +464,10 @@ func renderCompact(w io.Writer, payload any) error {
 		}
 		return nil
 	case TaskView:
-		return renderCompactTaskDetail(w, v)
+		return renderCompactTaskDetailAt(w, v, now)
 	case TaskListResult:
 		for _, t := range v.Items {
-			_, _ = fmt.Fprintln(w, compactTaskLine(t))
+			_, _ = fmt.Fprintln(w, compactTaskLineAt(t, now))
 		}
 		return nil
 	case NextTaskResult:
@@ -386,7 +475,7 @@ func renderCompact(w io.Writer, payload any) error {
 			_, err := fmt.Fprintln(w, "next=none")
 			return err
 		}
-		return renderCompactTaskDetail(w, *v.Task)
+		return renderCompactTaskDetailAt(w, *v.Task, now)
 	case CommentView:
 		_, err := fmt.Fprintf(w, "comment %s [%s] @%s: %s\n", v.ID, v.Kind, v.Author, singleLine(v.Body))
 		return err
@@ -395,12 +484,33 @@ func renderCompact(w io.Writer, payload any) error {
 			_, _ = fmt.Fprintf(w, "%s [%s] @%s: %s\n", c.ID, c.Kind, c.Author, singleLine(c.Body))
 		}
 		return nil
+	case QuestionView:
+		_, _ = fmt.Fprintln(w, compactQuestionLine(v))
+		if strings.TrimSpace(v.Context) != "" {
+			_, _ = fmt.Fprintf(w, "  ctx: %s\n", singleLine(v.Context))
+		}
+		if strings.TrimSpace(v.Answer) != "" {
+			_, _ = fmt.Fprintf(w, "  ans: %s\n", singleLine(v.Answer))
+		}
+		return nil
+	case QuestionListResult:
+		if len(v.Items) == 0 {
+			_, err := fmt.Fprintln(w, "questions none")
+			return err
+		}
+		for _, q := range v.Items {
+			_, _ = fmt.Fprintln(w, compactQuestionLine(q))
+		}
+		return nil
+	case DeleteQuestionResultView:
+		_, err := fmt.Fprintf(w, "deleted_question=%s id=%s\n", v.DeletedKey, v.DeletedQuestionID)
+		return err
 	case ProjectDigestView:
-		return renderCompactDigest(w, v)
+		return renderCompactDigestAt(w, v, now)
 	case BoardView:
-		return renderCompactBoard(w, v)
+		return renderCompactBoardAt(w, v, now)
 	case SearchView:
-		return renderCompactSearch(w, v)
+		return renderCompactSearchAt(w, v, now)
 	case ExecuteScriptResult:
 		return renderCompactExecResult(w, v)
 	case LanguageGuideView:
@@ -428,6 +538,31 @@ func renderCompact(w io.Writer, payload any) error {
 		return nil
 	case DBPingView:
 		_, err := fmt.Fprintf(w, "db=%s status=%s latency_ms=%d\n", v.Driver, v.Status, v.LatencyMS)
+		return err
+	case SnapshotView:
+		_, err := fmt.Fprintf(w, "snapshot %s size=%d sha256=%s file=%s\n",
+			v.ID, v.SizeBytes, v.ChecksumSHA256[:min(len(v.ChecksumSHA256), 12)], firstNonEmptyCLI(v.Filename, v.ID+".db"))
+		return err
+	case SnapshotListResult:
+		if len(v.Items) == 0 {
+			_, err := fmt.Fprintln(w, "snapshots none")
+			return err
+		}
+		for _, s := range v.Items {
+			_, _ = fmt.Fprintf(w, "%s\t%d\t%s\t%s\n",
+				s.ID, s.SizeBytes, s.ChecksumSHA256[:min(len(s.ChecksumSHA256), 12)], s.CreatedAt.UTC().Format(time.RFC3339))
+		}
+		return nil
+	case SnapshotVerifyView:
+		_, err := fmt.Fprintf(w, "verify %s valid=%t checksum_match=%t integrity_ok=%t size=%d\n",
+			v.ID, v.Valid, v.ChecksumMatch, v.IntegrityOK, v.SizeBytes)
+		return err
+	case SnapshotRestoreView:
+		_, err := fmt.Fprintf(w, "restored %s pre_restore_backup=%s size=%d sha256=%s\n",
+			v.RestoredID, firstNonEmptyCLI(v.PreRestoreBackupID, "-"), v.SizeBytes, v.ChecksumSHA256[:min(len(v.ChecksumSHA256), 12)])
+		return err
+	case SnapshotPruneView:
+		_, err := fmt.Fprintf(w, "prune_snapshots kept=%d removed=%d\n", v.Kept, v.Removed)
 		return err
 	case ConfigPathsView:
 		_, err := fmt.Fprintf(w, "config_dir=%s config_file=%s local_paths_file=%s local_db_file=%s\n",
@@ -466,8 +601,7 @@ func renderCompact(w io.Writer, payload any) error {
 		_, err := fmt.Fprintf(w, "doc %s:%s action=%s exists=%t\n", v.EntityKind, v.EntityKey, v.Action, v.HasMarkdownDoc)
 		return err
 	case BlueprintBundleView:
-		_, err := io.WriteString(w, ensureTrailingNewline(v.Markdown))
-		return err
+		return renderBlueprintBundleMarkdown(w, v)
 	case PurgeArchivedView:
 		_, err := fmt.Fprintf(w, "purged_archived tasks=%d md_files=%d keys=%s\n",
 			v.DeletedTaskCount, v.DeletedMarkdownCount, strings.Join(v.DeletedTaskKeys, ","))
@@ -523,38 +657,44 @@ func renderCompact(w io.Writer, payload any) error {
 	}
 }
 
-func renderCompactTaskDetail(w io.Writer, v TaskView) error {
+func renderCompactTaskDetailAt(w io.Writer, v TaskView, now time.Time) error {
 	holder := ""
+	var leaseExpiresAt *time.Time
 	if v.Lease != nil {
 		holder = v.Lease.Holder
+		if !v.Lease.ExpiresAt.IsZero() {
+			exp := v.Lease.ExpiresAt
+			leaseExpiresAt = &exp
+		}
 	}
 	sum := TaskSummaryView{
-		ID:           v.ID,
-		Key:          v.Key,
-		ExternalID:   v.ExternalID,
-		Title:        v.Title,
-		State:        v.State,
-		Category:     v.Category,
-		Priority:     v.Priority,
-		ObjectiveKey: v.ObjectiveKey,
-		ParentKey:    v.ParentKey,
-		Assignee:     v.Assignee,
-		Holder:       holder,
-		Labels:       v.Labels,
-		Blocked:      v.Blocked,
-		BlockedBy:    v.BlockedBy,
+		ID:             v.ID,
+		Key:            v.Key,
+		ExternalID:     v.ExternalID,
+		Title:          v.Title,
+		State:          v.State,
+		Category:       v.Category,
+		Priority:       v.Priority,
+		ObjectiveKey:   v.ObjectiveKey,
+		ParentKey:      v.ParentKey,
+		Assignee:       v.Assignee,
+		Holder:         holder,
+		LeaseExpiresAt: leaseExpiresAt,
+		Labels:         v.Labels,
+		Blocked:        v.Blocked,
+		BlockedBy:      v.BlockedBy,
 	}
-	_, _ = fmt.Fprintln(w, compactTaskLine(sum))
+	_, _ = fmt.Fprintln(w, compactTaskLineAt(sum, now))
 	if v.Acceptance != "" {
 		_, _ = fmt.Fprintf(w, "  accept: %s\n", singleLine(v.Acceptance))
 	}
 	for _, st := range v.Subtasks {
-		_, _ = fmt.Fprintf(w, "  sub: %s\n", compactTaskLine(st))
+		_, _ = fmt.Fprintf(w, "  sub: %s\n", compactTaskLineAt(st, now))
 	}
 	return nil
 }
 
-func renderCompactDigest(w io.Writer, v ProjectDigestView) error {
+func renderCompactDigestAt(w io.Writer, v ProjectDigestView, now time.Time) error {
 	var counts []string
 	keys := make([]string, 0, len(v.CountsByState))
 	for k := range v.CountsByState {
@@ -564,23 +704,31 @@ func renderCompactDigest(w io.Writer, v ProjectDigestView) error {
 	for _, k := range keys {
 		counts = append(counts, fmt.Sprintf("%s=%d", k, v.CountsByState[k]))
 	}
-	_, _ = fmt.Fprintf(w, "DIGEST %s [%s]\n", v.ProjectKey, strings.Join(counts, " "))
+	openQ := max(v.OpenQuestionsCount, len(v.OpenQuestions))
+	extra := ""
+	if openQ > 0 {
+		extra = fmt.Sprintf(" open_questions=%d", openQ)
+	}
+	_, _ = fmt.Fprintf(w, "DIGEST %s [%s]%s\n", v.ProjectKey, strings.Join(counts, " "), extra)
 	for _, o := range v.Objectives {
 		_, _ = fmt.Fprintf(w, "OBJ %s\n", compactObjectiveLine(o))
 	}
 	for _, l := range v.ActiveLeases {
-		_, _ = fmt.Fprintf(w, "LEASE %s\n", compactTaskLine(l))
+		_, _ = fmt.Fprintf(w, "LEASE %s\n", compactTaskLineAt(l, now))
 	}
 	for _, r := range v.ReadyQueue {
-		_, _ = fmt.Fprintf(w, "READY %s\n", compactTaskLine(r))
+		_, _ = fmt.Fprintf(w, "READY %s\n", compactTaskLineAt(r, now))
 	}
 	for _, b := range v.BlockedTasks {
-		_, _ = fmt.Fprintf(w, "BLOCKED %s\n", compactTaskLine(b))
+		_, _ = fmt.Fprintf(w, "BLOCKED %s\n", compactTaskLineAt(b, now))
+	}
+	for _, q := range v.OpenQuestions {
+		_, _ = fmt.Fprintf(w, "QUESTION %s\n", compactQuestionLine(q))
 	}
 	return nil
 }
 
-func renderCompactBoard(w io.Writer, v BoardView) error {
+func renderCompactBoardAt(w io.Writer, v BoardView, now time.Time) error {
 	sc := v.StateCounts
 	extra := ""
 	if sc.Archived > 0 {
@@ -614,7 +762,7 @@ func renderCompactBoard(w io.Writer, v BoardView) error {
 		}
 		_, _ = fmt.Fprintf(w, "[%s:%d]\n", col.State, col.TotalCount)
 		for _, t := range col.Tasks {
-			_, _ = fmt.Fprintf(w, "  %s\n", compactTaskLine(t))
+			_, _ = fmt.Fprintf(w, "  %s\n", compactTaskLineAt(t, now))
 		}
 		if col.OmittedCount > 0 {
 			_, _ = fmt.Fprintf(w, "  ... +%d more\n", col.OmittedCount)
@@ -623,7 +771,7 @@ func renderCompactBoard(w io.Writer, v BoardView) error {
 	return nil
 }
 
-func renderCompactSearch(w io.Writer, v SearchView) error {
+func renderCompactSearchAt(w io.Writer, v SearchView, now time.Time) error {
 	if v.Scope == "sdk" {
 		for _, m := range v.SDKMethods {
 			_, _ = fmt.Fprintf(w, "%s — %s (e.g. %s)\n", m.Signature, m.Summary, m.Example)
@@ -634,7 +782,7 @@ func renderCompactSearch(w io.Writer, v SearchView) error {
 		_, _ = fmt.Fprintf(w, "GOAL %s\n", compactObjectiveLine(g))
 	}
 	for _, t := range v.Tasks {
-		_, _ = fmt.Fprintln(w, compactTaskLine(t))
+		_, _ = fmt.Fprintln(w, compactTaskLineAt(t, now))
 	}
 	if len(v.Goals) == 0 && len(v.Tasks) == 0 {
 		_, _ = fmt.Fprintf(w, "search(%q) matches=0\n", v.Query)
@@ -704,11 +852,62 @@ func renderTSV(w io.Writer, payload any) error {
 			_, _ = fmt.Fprintf(w, "%s\tP%d\t%s\t%s\t%s\n", t.Key, t.Priority, t.State, t.Holder, t.Title)
 		}
 		return nil
+	case QuestionView:
+		_, err := fmt.Fprintf(w, "%s\tP%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			firstNonEmptyCLI(v.Key, v.ID, "-"),
+			v.Priority,
+			firstNonEmptyCLI(v.Status, "open"),
+			firstNonEmptyCLI(v.AskedBy, "-"),
+			firstNonEmptyCLI(v.AnsweredBy, "-"),
+			firstNonEmptyCLI(v.ObjectiveKey, "-"),
+			firstNonEmptyCLI(v.TaskKey, "-"),
+			singleLine(v.Title),
+			singleLine(firstNonEmptyCLI(v.Context, "-")),
+			singleLine(firstNonEmptyCLI(v.Answer, "-")),
+		)
+		return err
+	case QuestionListResult:
+		for _, q := range v.Items {
+			_, _ = fmt.Fprintf(w, "%s\tP%d\t%s\t%s\t%s\t%s\t%s\n",
+				firstNonEmptyCLI(q.Key, q.ID, "-"),
+				q.Priority,
+				firstNonEmptyCLI(q.Status, "open"),
+				firstNonEmptyCLI(q.AskedBy, "-"),
+				firstNonEmptyCLI(q.ObjectiveKey, "-"),
+				firstNonEmptyCLI(q.TaskKey, "-"),
+				singleLine(q.Title),
+			)
+		}
+		return nil
+	case DeleteQuestionResultView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%s\n", v.WorkspaceID, firstNonEmptyCLI(v.DeletedKey, "-"), v.DeletedQuestionID)
+		return err
 	case []MigrationStatusEntry:
 		for _, m := range v {
 			_, _ = fmt.Fprintf(w, "%d\t%t\t%s\n", m.Version, m.Applied, m.Name)
 		}
 		return nil
+	case SnapshotView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n",
+			v.ID, firstNonEmptyCLI(v.Filename, v.ID+".db"), v.SizeBytes, v.ChecksumSHA256, v.CreatedAt.UTC().Format(time.RFC3339))
+		return err
+	case SnapshotListResult:
+		for _, s := range v.Items {
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n",
+				s.ID, firstNonEmptyCLI(s.Filename, s.ID+".db"), s.SizeBytes, s.ChecksumSHA256, s.CreatedAt.UTC().Format(time.RFC3339))
+		}
+		return nil
+	case SnapshotVerifyView:
+		_, err := fmt.Fprintf(w, "%s\t%t\t%t\t%t\t%d\t%s\n",
+			v.ID, v.Valid, v.ChecksumMatch, v.IntegrityOK, v.SizeBytes, v.ActualSHA256)
+		return err
+	case SnapshotRestoreView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n",
+			v.RestoredID, firstNonEmptyCLI(v.PreRestoreBackupID, "-"), v.SizeBytes, v.ChecksumSHA256, v.TargetPath)
+		return err
+	case SnapshotPruneView:
+		_, err := fmt.Fprintf(w, "%d\t%d\n", v.Kept, v.Removed)
+		return err
 	case AuditEventListResult:
 		for _, ev := range v.Items {
 			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", ev.ID, ev.Action, ev.EntityType, ev.EntityID, ev.Actor)
@@ -719,7 +918,7 @@ func renderTSV(w io.Writer, payload any) error {
 	}
 }
 
-func renderMarkdown(w io.Writer, payload any) error {
+func renderMarkdownAt(w io.Writer, payload any, now time.Time) error {
 	switch v := payload.(type) {
 	case WorkspaceOverviewView:
 		return renderMarkdownWorkspaceOverview(w, v)
@@ -745,7 +944,7 @@ func renderMarkdown(w io.Writer, payload any) error {
 			}
 			_, _ = fmt.Fprintf(w, "## %s (%d)\n", col.State, col.TotalCount)
 			for _, t := range col.Tasks {
-				_, _ = fmt.Fprintf(w, "- %s\n", compactTaskLine(t))
+				_, _ = fmt.Fprintf(w, "- %s\n", compactTaskLineAt(t, now))
 			}
 			if col.OmittedCount > 0 {
 				_, _ = fmt.Fprintf(w, "- _+%d more omitted_\n", col.OmittedCount)
@@ -760,15 +959,132 @@ func renderMarkdown(w io.Writer, payload any) error {
 		}
 		_, err := io.WriteString(w, ensureTrailingNewline(v.Markdown))
 		return err
-	case BlueprintBundleView:
-		_, err := io.WriteString(w, ensureTrailingNewline(v.Markdown))
+	case QuestionView:
+		return renderMarkdownQuestion(w, v)
+	case QuestionListResult:
+		return renderMarkdownQuestionList(w, v)
+	case DeleteQuestionResultView:
+		_, err := fmt.Fprintf(w, "Deleted question `%s` (`%s`).\n",
+			firstNonEmptyCLI(v.DeletedKey, v.DeletedQuestionID), v.DeletedQuestionID)
 		return err
+	case ProjectDigestView:
+		return renderMarkdownDigestAt(w, v, now)
+	case BlueprintBundleView:
+		return renderBlueprintBundleMarkdown(w, v)
+	case SnapshotListResult:
+		if len(v.Items) == 0 {
+			_, err := fmt.Fprintln(w, "_No snapshots found._")
+			return err
+		}
+		_, _ = fmt.Fprintln(w, "## Snapshots\n\n| ID | Size (bytes) | SHA-256 | Created At |")
+		_, _ = fmt.Fprintln(w, "| :--- | ---: | :--- | :--- |")
+		for _, s := range v.Items {
+			_, _ = fmt.Fprintf(w, "| `%s` | %d | `%s` | `%s` |\n",
+				escapeCLITableCell(s.ID), s.SizeBytes, escapeCLITableCell(s.ChecksumSHA256), s.CreatedAt.UTC().Format(time.RFC3339))
+		}
+		return nil
 	default:
-		return renderHuman(w, payload)
+		return renderHumanAt(w, payload, now)
 	}
 }
 
+func renderMarkdownQuestion(w io.Writer, v QuestionView) error {
+	_, _ = fmt.Fprintf(w, "## %s: %s\n\n", firstNonEmptyCLI(v.Key, v.ID, "-"), escapeCLITableCell(v.Title))
+	_, _ = fmt.Fprintf(w, "- **Status**: `%s` | **Priority**: `P%d`\n", firstNonEmptyCLI(v.Status, "open"), v.Priority)
+	if v.ObjectiveKey != "" {
+		_, _ = fmt.Fprintf(w, "- **Objective**: `%s`\n", v.ObjectiveKey)
+	}
+	if v.TaskKey != "" {
+		_, _ = fmt.Fprintf(w, "- **Task**: `%s`\n", v.TaskKey)
+	}
+	if v.AskedBy != "" {
+		_, _ = fmt.Fprintf(w, "- **Asked By**: `@%s`\n", v.AskedBy)
+	}
+	if v.AnsweredBy != "" {
+		_, _ = fmt.Fprintf(w, "- **Answered By**: `@%s`\n", v.AnsweredBy)
+	}
+	if v.AnsweredAt != nil && !v.AnsweredAt.IsZero() {
+		_, _ = fmt.Fprintf(w, "- **Answered At**: `%s`\n", v.AnsweredAt.UTC().Format(time.RFC3339))
+	}
+	if strings.TrimSpace(v.Context) != "" {
+		_, _ = fmt.Fprintf(w, "\n### Context\n\n%s\n", strings.TrimSpace(v.Context))
+	}
+	if strings.TrimSpace(v.Answer) != "" {
+		_, _ = fmt.Fprintf(w, "\n### Answer\n\n%s\n", strings.TrimSpace(v.Answer))
+	}
+	return nil
+}
+
+func renderMarkdownQuestionList(w io.Writer, v QuestionListResult) error {
+	if len(v.Items) == 0 {
+		_, err := fmt.Fprintln(w, "_No questions._")
+		return err
+	}
+	_, _ = fmt.Fprintln(w, "## Questions\n\n| Key | Priority | Status | Asked By | Link | Title |")
+	_, _ = fmt.Fprintln(w, "| :--- | :--- | :--- | :--- | :--- | :--- |")
+	for _, q := range v.Items {
+		askedBy := "-"
+		if q.AskedBy != "" {
+			askedBy = "@" + q.AskedBy
+		}
+		_, _ = fmt.Fprintf(w, "| `%s` | `P%d` | `%s` | %s | %s | %s |\n",
+			escapeCLITableCell(firstNonEmptyCLI(q.Key, q.ID, "-")),
+			q.Priority,
+			escapeCLITableCell(firstNonEmptyCLI(q.Status, "open")),
+			escapeCLITableCell(askedBy),
+			escapeCLITableCell(formatQuestionLink(q)),
+			escapeCLITableCell(q.Title),
+		)
+	}
+	return nil
+}
+
+func renderMarkdownDigestAt(w io.Writer, v ProjectDigestView, now time.Time) error {
+	_, _ = fmt.Fprintf(w, "# Project Digest: %s (%s)\n\n", v.ProjectKey, firstNonEmptyCLI(v.ProjectName, v.ProjectKey))
+	if len(v.Objectives) > 0 {
+		_, _ = fmt.Fprintln(w, "## Goals & Milestones")
+		for _, o := range v.Objectives {
+			_, _ = fmt.Fprintf(w, "- `%s` (%s, %s): %s — `%s`\n", o.Key, o.Kind, o.Status, o.Title, progressBar(o.CompletedTasks, o.TotalTasks, 8))
+		}
+		_, _ = fmt.Fprintln(w)
+	}
+	if v.OpenQuestionsCount > 0 || len(v.OpenQuestions) > 0 {
+		cnt := max(v.OpenQuestionsCount, len(v.OpenQuestions))
+		_, _ = fmt.Fprintf(w, "## Open Questions (%d)\n", cnt)
+		for _, q := range v.OpenQuestions {
+			_, _ = fmt.Fprintf(w, "- %s\n", compactQuestionLine(q))
+		}
+		_, _ = fmt.Fprintln(w)
+	}
+	if len(v.ActiveLeases) > 0 {
+		_, _ = fmt.Fprintln(w, "## Active Leases")
+		for _, t := range v.ActiveLeases {
+			_, _ = fmt.Fprintf(w, "- %s\n", compactTaskLineAt(t, now))
+		}
+		_, _ = fmt.Fprintln(w)
+	}
+	if len(v.ReadyQueue) > 0 {
+		_, _ = fmt.Fprintln(w, "## Ready Queue")
+		for _, t := range v.ReadyQueue {
+			_, _ = fmt.Fprintf(w, "- %s\n", compactTaskLineAt(t, now))
+		}
+		_, _ = fmt.Fprintln(w)
+	}
+	if len(v.BlockedTasks) > 0 {
+		_, _ = fmt.Fprintln(w, "## Blocked Tasks")
+		for _, t := range v.BlockedTasks {
+			_, _ = fmt.Fprintf(w, "- %s\n", compactTaskLineAt(t, now))
+		}
+		_, _ = fmt.Fprintln(w)
+	}
+	return nil
+}
+
 func renderHuman(w io.Writer, payload any) error {
+	return renderHumanAt(w, payload, time.Now().UTC())
+}
+
+func renderHumanAt(w io.Writer, payload any, now time.Time) error {
 	switch v := payload.(type) {
 	case WorkspaceView:
 		_, err := fmt.Fprintf(w, "Workspace:   %s (%s)\nID:          %s\nLease TTL:   %ds\nDescription: %s\n",
@@ -875,7 +1191,7 @@ func renderHuman(w io.Writer, payload any) error {
 		}
 		return tw.Flush()
 	case TaskView:
-		return renderHumanTaskDetail(w, v)
+		return renderHumanTaskDetailAt(w, v, now)
 	case TaskListResult:
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprintln(tw, "KEY\tPRIO\tSTATE\tCLAIM/ASSIGNEE\tOBJ\tTITLE")
@@ -883,6 +1199,11 @@ func renderHuman(w io.Writer, payload any) error {
 			actor := t.Assignee
 			if t.Holder != "" {
 				actor = "@" + t.Holder + " (lease)"
+				if t.LeaseExpiresAt != nil && !t.LeaseExpiresAt.IsZero() {
+					if rem := formatLeaseRemaining(t.LeaseExpiresAt, now); rem != "" {
+						actor = "@" + t.Holder + " (" + rem + ")"
+					}
+				}
 			}
 			title := t.Title
 			if t.Blocked {
@@ -900,7 +1221,7 @@ func renderHuman(w io.Writer, payload any) error {
 		if v.Claimed {
 			_, _ = fmt.Fprintln(w, "Claimed next ready task:")
 		}
-		return renderHumanTaskDetail(w, *v.Task)
+		return renderHumanTaskDetailAt(w, *v.Task, now)
 	case CommentView:
 		_, err := fmt.Fprintf(w, "[%s] %s (@%s): %s\n", v.Kind, v.ID, v.Author, v.Body)
 		return err
@@ -909,10 +1230,18 @@ func renderHuman(w io.Writer, payload any) error {
 			_, _ = fmt.Fprintf(w, "- [%s] @%s (%s): %s\n", c.Kind, c.Author, c.ID, strings.TrimSpace(c.Body))
 		}
 		return nil
+	case QuestionView:
+		return renderHumanQuestionDetail(w, v)
+	case QuestionListResult:
+		return renderHumanQuestionList(w, v)
+	case DeleteQuestionResultView:
+		_, err := fmt.Fprintf(w, "Deleted question %s (%s).\n",
+			firstNonEmptyCLI(v.DeletedKey, v.DeletedQuestionID), v.DeletedQuestionID)
+		return err
 	case ProjectDigestView:
-		return renderHumanDigest(w, v)
+		return renderHumanDigestAt(w, v, now)
 	case BoardView:
-		return renderHumanBoard(w, v)
+		return renderHumanBoardAt(w, v, now)
 	case SearchView:
 		return renderHumanSearch(w, v)
 	default:
@@ -949,7 +1278,7 @@ func renderHumanSearch(w io.Writer, v SearchView) error {
 	return nil
 }
 
-func renderHumanTaskDetail(w io.Writer, v TaskView) error {
+func renderHumanTaskDetailAt(w io.Writer, v TaskView, now time.Time) error {
 	_, _ = fmt.Fprintf(w, "Task:        %s — %s\nState:       %s | Priority: P%d\n", v.Key, v.Title, v.State, v.Priority)
 	if v.ExternalID != "" {
 		_, _ = fmt.Fprintf(w, "External ID: %s\n", v.ExternalID)
@@ -977,7 +1306,7 @@ func renderHumanTaskDetail(w io.Writer, v TaskView) error {
 	if len(v.Subtasks) > 0 {
 		_, _ = fmt.Fprintln(w, "Subtasks:")
 		for _, st := range v.Subtasks {
-			_, _ = fmt.Fprintf(w, "  - %s\n", compactTaskLine(st))
+			_, _ = fmt.Fprintf(w, "  - %s\n", compactTaskLineAt(st, now))
 		}
 	}
 	if len(v.Comments) > 0 {
@@ -989,7 +1318,61 @@ func renderHumanTaskDetail(w io.Writer, v TaskView) error {
 	return nil
 }
 
-func renderHumanDigest(w io.Writer, v ProjectDigestView) error {
+func renderHumanQuestionDetail(w io.Writer, v QuestionView) error {
+	key := firstNonEmptyCLI(v.Key, v.ID, "-")
+	status := strings.ToUpper(firstNonEmptyCLI(v.Status, "open"))
+	_, _ = fmt.Fprintf(w, "Question:    %s — %s\nStatus:      [%s] | Priority: P%d\n", key, v.Title, status, v.Priority)
+	if v.ObjectiveKey != "" || v.TaskKey != "" {
+		_, _ = fmt.Fprintf(w, "Links:       objective=%s task=%s\n",
+			firstNonEmptyCLI(v.ObjectiveKey, "-"), firstNonEmptyCLI(v.TaskKey, "-"))
+	}
+	if v.AskedBy != "" {
+		_, _ = fmt.Fprintf(w, "Asked By:    @%s\n", v.AskedBy)
+	}
+	if v.AnsweredBy != "" || (v.AnsweredAt != nil && !v.AnsweredAt.IsZero()) {
+		var parts []string
+		if v.AnsweredBy != "" {
+			parts = append(parts, "@"+v.AnsweredBy)
+		}
+		if v.AnsweredAt != nil && !v.AnsweredAt.IsZero() {
+			parts = append(parts, v.AnsweredAt.UTC().Format("2006-01-02 15:04:05Z"))
+		}
+		_, _ = fmt.Fprintf(w, "Resolved:    %s\n", strings.Join(parts, " at "))
+	}
+	if strings.TrimSpace(v.Context) != "" {
+		_, _ = fmt.Fprintf(w, "Context:     %s\n", strings.TrimSpace(v.Context))
+	}
+	if strings.TrimSpace(v.Answer) != "" {
+		_, _ = fmt.Fprintf(w, "Answer:      %s\n", strings.TrimSpace(v.Answer))
+	}
+	return nil
+}
+
+func renderHumanQuestionList(w io.Writer, v QuestionListResult) error {
+	if len(v.Items) == 0 {
+		_, err := fmt.Fprintln(w, "No questions found.")
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "KEY\tPRIO\tSTATUS\tASKED BY\tLINK\tTITLE")
+	for _, q := range v.Items {
+		askedBy := "-"
+		if q.AskedBy != "" {
+			askedBy = "@" + q.AskedBy
+		}
+		_, _ = fmt.Fprintf(tw, "%s\tP%d\t%s\t%s\t%s\t%s\n",
+			firstNonEmptyCLI(q.Key, q.ID, "-"),
+			q.Priority,
+			strings.ToUpper(firstNonEmptyCLI(q.Status, "open")),
+			askedBy,
+			formatQuestionLink(q),
+			q.Title,
+		)
+	}
+	return tw.Flush()
+}
+
+func renderHumanDigestAt(w io.Writer, v ProjectDigestView, now time.Time) error {
 	_, _ = fmt.Fprintf(w, "Project Digest: %s (%s)\n", v.ProjectKey, v.ProjectName)
 	if len(v.Objectives) > 0 {
 		_, _ = fmt.Fprintln(w, "\nGoals & Milestones:")
@@ -998,28 +1381,35 @@ func renderHumanDigest(w io.Writer, v ProjectDigestView) error {
 				o.Key, o.Kind, progressBar(o.CompletedTasks, o.TotalTasks, 8), o.Title)
 		}
 	}
+	if v.OpenQuestionsCount > 0 || len(v.OpenQuestions) > 0 {
+		cnt := max(v.OpenQuestionsCount, len(v.OpenQuestions))
+		_, _ = fmt.Fprintf(w, "\nOpen Questions (%d):\n", cnt)
+		for _, q := range v.OpenQuestions {
+			_, _ = fmt.Fprintf(w, "  %s\n", compactQuestionLine(q))
+		}
+	}
 	if len(v.ActiveLeases) > 0 {
 		_, _ = fmt.Fprintln(w, "\nActive Agent/Human Leases:")
 		for _, t := range v.ActiveLeases {
-			_, _ = fmt.Fprintf(w, "  %s\n", compactTaskLine(t))
+			_, _ = fmt.Fprintf(w, "  %s\n", compactTaskLineAt(t, now))
 		}
 	}
 	if len(v.ReadyQueue) > 0 {
 		_, _ = fmt.Fprintln(w, "\nReady Queue:")
 		for _, t := range v.ReadyQueue {
-			_, _ = fmt.Fprintf(w, "  %s\n", compactTaskLine(t))
+			_, _ = fmt.Fprintf(w, "  %s\n", compactTaskLineAt(t, now))
 		}
 	}
 	if len(v.BlockedTasks) > 0 {
 		_, _ = fmt.Fprintln(w, "\nBlocked Tasks:")
 		for _, t := range v.BlockedTasks {
-			_, _ = fmt.Fprintf(w, "  %s\n", compactTaskLine(t))
+			_, _ = fmt.Fprintf(w, "  %s\n", compactTaskLineAt(t, now))
 		}
 	}
 	return nil
 }
 
-func renderHumanBoard(w io.Writer, v BoardView) error {
+func renderHumanBoardAt(w io.Writer, v BoardView, now time.Time) error {
 	_, _ = fmt.Fprintf(w, "=== PROJECT BOARD: %s — %s [%s] ===\n", v.Project.Key, v.Project.Name, v.Project.Status)
 	if len(v.ParentKeys) > 0 {
 		_, _ = fmt.Fprintf(w, "Parent Project: %s (subpath: %s)\n",
@@ -1096,7 +1486,7 @@ func renderHumanBoard(w io.Writer, v BoardView) error {
 		}
 		_, _ = fmt.Fprintf(w, "\n[%s] (%d)\n", col.State, col.TotalCount)
 		for _, t := range col.Tasks {
-			_, _ = fmt.Fprintf(w, "  • %s\n", compactTaskLine(t))
+			_, _ = fmt.Fprintf(w, "  • %s\n", compactTaskLineAt(t, now))
 		}
 		if col.OmittedCount > 0 {
 			_, _ = fmt.Fprintf(w, "  ... +%d more in %s\n", col.OmittedCount, col.State)
@@ -1150,6 +1540,33 @@ func renderHumanAdminAndSystem(w io.Writer, payload any) error {
 	case DBPingView:
 		_, err := fmt.Fprintf(w, "Database ping %s: driver=%s latency=%dms\n", v.Status, v.Driver, v.LatencyMS)
 		return err
+	case SnapshotView:
+		_, err := fmt.Fprintf(w, "Snapshot: %s\nFile:     %s\nSize:     %d bytes\nSHA-256:  %s\nCreated:  %s\n",
+			v.ID, firstNonEmptyCLI(v.FilePath, v.Filename), v.SizeBytes, v.ChecksumSHA256, v.CreatedAt.UTC().Format(time.RFC3339))
+		return err
+	case SnapshotListResult:
+		if len(v.Items) == 0 {
+			_, err := fmt.Fprintln(w, "No snapshots found.")
+			return err
+		}
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "ID\tSIZE\tSHA256\tCREATED")
+		for _, s := range v.Items {
+			_, _ = fmt.Fprintf(tw, "%s\t%d\t%s\t%s\n",
+				s.ID, s.SizeBytes, s.ChecksumSHA256[:min(len(s.ChecksumSHA256), 12)], s.CreatedAt.UTC().Format(time.RFC3339))
+		}
+		return tw.Flush()
+	case SnapshotVerifyView:
+		_, err := fmt.Fprintf(w, "Snapshot Verify: %s (valid=%t)\nChecksum Match:  %t (actual=%s, expected=%s)\nIntegrity Check: %t\nSize:            %d bytes\n",
+			v.ID, v.Valid, v.ChecksumMatch, v.ActualSHA256, firstNonEmptyCLI(v.ExpectedSHA256, "-"), v.IntegrityOK, v.SizeBytes)
+		return err
+	case SnapshotRestoreView:
+		_, err := fmt.Fprintf(w, "Restored Snapshot:  %s\nTarget Database:    %s\nPre-Restore Backup: %s\nSize:               %d bytes\nSHA-256:            %s\n",
+			v.RestoredID, v.TargetPath, firstNonEmptyCLI(v.PreRestoreBackupID, "-"), v.SizeBytes, v.ChecksumSHA256)
+		return err
+	case SnapshotPruneView:
+		_, err := fmt.Fprintf(w, "Pruned snapshots: removed=%d kept=%d\n", v.Removed, v.Kept)
+		return err
 	case ConfigPathsView:
 		_, err := fmt.Fprintf(w, "Config Dir:       %s\nConfig File:      %s\nLocal Paths File: %s\nLocal SQLite DB:  %s\n",
 			v.ConfigDir, v.ConfigFile, v.LocalPathsFile, v.LocalDBFile)
@@ -1199,8 +1616,7 @@ func renderHumanAdminAndSystem(w io.Writer, payload any) error {
 			return err
 		}
 	case BlueprintBundleView:
-		_, err := io.WriteString(w, ensureTrailingNewline(v.Markdown))
-		return err
+		return renderBlueprintBundleMarkdown(w, v)
 	case PurgeArchivedView:
 		if v.DeletedTaskCount == 0 {
 			_, err := fmt.Fprintln(w, "No archived tasks to purge.")

@@ -108,49 +108,87 @@ const (
 type ProjectServiceClient interface {
 	// CreateProject creates a new project inside a workspace and optionally seeds
 	// standard Linear-style workflow states (Triage, Backlog, Todo, In Progress, Done, Canceled).
+	// Authorization: requires authenticated actor_id belonging to workspace_id; rejects host paths.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate slug/key_prefix).
 	CreateProject(context.Context, *connect.Request[v1.CreateProjectRequest]) (*connect.Response[v1.CreateProjectResponse], error)
 	// GetProject fetches a project by UUID within the caller's workspace.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetProject(context.Context, *connect.Request[v1.GetProjectRequest]) (*connect.Response[v1.GetProjectResponse], error)
 	// GetProjectBySlug fetches a project by its workspace-unique slug.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetProjectBySlug(context.Context, *connect.Request[v1.GetProjectBySlugRequest]) (*connect.Response[v1.GetProjectBySlugResponse], error)
 	// ListProjects lists projects in a workspace with optional status filtering and pagination.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
 	ListProjects(context.Context, *connect.Request[v1.ListProjectsRequest]) (*connect.Response[v1.ListProjectsResponse], error)
 	// UpdateProject modifies mutable project metadata (slug, name, description, status).
+	// Authorization: requires authenticated actor_id belonging to workspace_id; rejects host paths.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (slug collision).
 	UpdateProject(context.Context, *connect.Request[v1.UpdateProjectRequest]) (*connect.Response[v1.UpdateProjectResponse], error)
 	// ArchiveProject transitions a project to PROJECT_STATUS_ARCHIVED without losing task history.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	ArchiveProject(context.Context, *connect.Request[v1.ArchiveProjectRequest]) (*connect.Response[v1.ArchiveProjectResponse], error)
 	// DeleteProject permanently deletes a project and its dependent workflow states,
 	// labels, objectives, and tasks within the workspace.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	DeleteProject(context.Context, *connect.Request[v1.DeleteProjectRequest]) (*connect.Response[v1.DeleteProjectResponse], error)
 	// CreateWorkflowState adds a custom workflow state column to a project.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate state name).
 	CreateWorkflowState(context.Context, *connect.Request[v1.CreateWorkflowStateRequest]) (*connect.Response[v1.CreateWorkflowStateResponse], error)
 	// ListWorkflowStates returns all workflow states configured for a project ordered by position.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	ListWorkflowStates(context.Context, *connect.Request[v1.ListWorkflowStatesRequest]) (*connect.Response[v1.ListWorkflowStatesResponse], error)
 	// UpdateWorkflowState updates the name, category, color, ordering, or default flag of a state.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate state name).
 	UpdateWorkflowState(context.Context, *connect.Request[v1.UpdateWorkflowStateRequest]) (*connect.Response[v1.UpdateWorkflowStateResponse], error)
 	// CreateLabel creates a new classification label within a project.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate label name).
 	CreateLabel(context.Context, *connect.Request[v1.CreateLabelRequest]) (*connect.Response[v1.CreateLabelResponse], error)
 	// ListLabels lists all classification labels defined for a project.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	ListLabels(context.Context, *connect.Request[v1.ListLabelsRequest]) (*connect.Response[v1.ListLabelsResponse], error)
 	// DeleteLabel removes a label from a project and detaches it from associated tasks.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	DeleteLabel(context.Context, *connect.Request[v1.DeleteLabelRequest]) (*connect.Response[v1.DeleteLabelResponse], error)
 	// BindSubproject links a child sub-project under a macro/parent project within
 	// the multi-binding project DAG (rejecting cycles and host filesystem paths).
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (self-binding or host path), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (cycle detected).
 	BindSubproject(context.Context, *connect.Request[v1.BindSubprojectRequest]) (*connect.Response[v1.BindSubprojectResponse], error)
 	// UnbindSubproject removes only the parent->child binding edge without deleting
 	// either project or its tasks.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	UnbindSubproject(context.Context, *connect.Request[v1.UnbindSubprojectRequest]) (*connect.Response[v1.UnbindSubprojectResponse], error)
 	// ListProjectBindings lists parent->child sub-project bindings in a workspace,
 	// optionally filtered by parent_project_id or child_project_id.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
 	ListProjectBindings(context.Context, *connect.Request[v1.ListProjectBindingsRequest]) (*connect.Response[v1.ListProjectBindingsResponse], error)
 	// GetProjectMarkdown retrieves the optional extended Markdown document (`<project_id>.md`)
 	// associated with a project in Flowsk's global storage directory.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetProjectMarkdown(context.Context, *connect.Request[v1.GetProjectMarkdownRequest]) (*connect.Response[v1.GetProjectMarkdownResponse], error)
 	// PutProjectMarkdown creates or updates the extended Markdown document (`<project_id>.md`)
 	// associated with a project and marks has_markdown_doc true.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	PutProjectMarkdown(context.Context, *connect.Request[v1.PutProjectMarkdownRequest]) (*connect.Response[v1.PutProjectMarkdownResponse], error)
 	// DeleteProjectMarkdown deletes the extended Markdown document (`<project_id>.md`)
 	// associated with a project and marks has_markdown_doc false.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	DeleteProjectMarkdown(context.Context, *connect.Request[v1.DeleteProjectMarkdownRequest]) (*connect.Response[v1.DeleteProjectMarkdownResponse], error)
 }
 
@@ -404,49 +442,87 @@ func (c *projectServiceClient) DeleteProjectMarkdown(ctx context.Context, req *c
 type ProjectServiceHandler interface {
 	// CreateProject creates a new project inside a workspace and optionally seeds
 	// standard Linear-style workflow states (Triage, Backlog, Todo, In Progress, Done, Canceled).
+	// Authorization: requires authenticated actor_id belonging to workspace_id; rejects host paths.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate slug/key_prefix).
 	CreateProject(context.Context, *connect.Request[v1.CreateProjectRequest]) (*connect.Response[v1.CreateProjectResponse], error)
 	// GetProject fetches a project by UUID within the caller's workspace.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetProject(context.Context, *connect.Request[v1.GetProjectRequest]) (*connect.Response[v1.GetProjectResponse], error)
 	// GetProjectBySlug fetches a project by its workspace-unique slug.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetProjectBySlug(context.Context, *connect.Request[v1.GetProjectBySlugRequest]) (*connect.Response[v1.GetProjectBySlugResponse], error)
 	// ListProjects lists projects in a workspace with optional status filtering and pagination.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
 	ListProjects(context.Context, *connect.Request[v1.ListProjectsRequest]) (*connect.Response[v1.ListProjectsResponse], error)
 	// UpdateProject modifies mutable project metadata (slug, name, description, status).
+	// Authorization: requires authenticated actor_id belonging to workspace_id; rejects host paths.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (slug collision).
 	UpdateProject(context.Context, *connect.Request[v1.UpdateProjectRequest]) (*connect.Response[v1.UpdateProjectResponse], error)
 	// ArchiveProject transitions a project to PROJECT_STATUS_ARCHIVED without losing task history.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	ArchiveProject(context.Context, *connect.Request[v1.ArchiveProjectRequest]) (*connect.Response[v1.ArchiveProjectResponse], error)
 	// DeleteProject permanently deletes a project and its dependent workflow states,
 	// labels, objectives, and tasks within the workspace.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	DeleteProject(context.Context, *connect.Request[v1.DeleteProjectRequest]) (*connect.Response[v1.DeleteProjectResponse], error)
 	// CreateWorkflowState adds a custom workflow state column to a project.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate state name).
 	CreateWorkflowState(context.Context, *connect.Request[v1.CreateWorkflowStateRequest]) (*connect.Response[v1.CreateWorkflowStateResponse], error)
 	// ListWorkflowStates returns all workflow states configured for a project ordered by position.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	ListWorkflowStates(context.Context, *connect.Request[v1.ListWorkflowStatesRequest]) (*connect.Response[v1.ListWorkflowStatesResponse], error)
 	// UpdateWorkflowState updates the name, category, color, ordering, or default flag of a state.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate state name).
 	UpdateWorkflowState(context.Context, *connect.Request[v1.UpdateWorkflowStateRequest]) (*connect.Response[v1.UpdateWorkflowStateResponse], error)
 	// CreateLabel creates a new classification label within a project.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate label name).
 	CreateLabel(context.Context, *connect.Request[v1.CreateLabelRequest]) (*connect.Response[v1.CreateLabelResponse], error)
 	// ListLabels lists all classification labels defined for a project.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	ListLabels(context.Context, *connect.Request[v1.ListLabelsRequest]) (*connect.Response[v1.ListLabelsResponse], error)
 	// DeleteLabel removes a label from a project and detaches it from associated tasks.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	DeleteLabel(context.Context, *connect.Request[v1.DeleteLabelRequest]) (*connect.Response[v1.DeleteLabelResponse], error)
 	// BindSubproject links a child sub-project under a macro/parent project within
 	// the multi-binding project DAG (rejecting cycles and host filesystem paths).
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT (self-binding or host path), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (cycle detected).
 	BindSubproject(context.Context, *connect.Request[v1.BindSubprojectRequest]) (*connect.Response[v1.BindSubprojectResponse], error)
 	// UnbindSubproject removes only the parent->child binding edge without deleting
 	// either project or its tasks.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	UnbindSubproject(context.Context, *connect.Request[v1.UnbindSubprojectRequest]) (*connect.Response[v1.UnbindSubprojectResponse], error)
 	// ListProjectBindings lists parent->child sub-project bindings in a workspace,
 	// optionally filtered by parent_project_id or child_project_id.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
 	ListProjectBindings(context.Context, *connect.Request[v1.ListProjectBindingsRequest]) (*connect.Response[v1.ListProjectBindingsResponse], error)
 	// GetProjectMarkdown retrieves the optional extended Markdown document (`<project_id>.md`)
 	// associated with a project in Flowsk's global storage directory.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	GetProjectMarkdown(context.Context, *connect.Request[v1.GetProjectMarkdownRequest]) (*connect.Response[v1.GetProjectMarkdownResponse], error)
 	// PutProjectMarkdown creates or updates the extended Markdown document (`<project_id>.md`)
 	// associated with a project and marks has_markdown_doc true.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	PutProjectMarkdown(context.Context, *connect.Request[v1.PutProjectMarkdownRequest]) (*connect.Response[v1.PutProjectMarkdownResponse], error)
 	// DeleteProjectMarkdown deletes the extended Markdown document (`<project_id>.md`)
 	// associated with a project and marks has_markdown_doc false.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
 	DeleteProjectMarkdown(context.Context, *connect.Request[v1.DeleteProjectMarkdownRequest]) (*connect.Response[v1.DeleteProjectMarkdownResponse], error)
 }
 

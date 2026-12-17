@@ -216,6 +216,88 @@ func formatTaskQueueTSV(w io.Writer, items []task.CompactTaskSummary, opts Token
 	return writeBudgetedItems(w, header, rows, "", FormatTSV, opts.MaxTokens)
 }
 
+func compactQuestionLine(it QuestionView, opts TokenBudgetOptions) string {
+	q := it.Question
+	var sb strings.Builder
+	_, _ = fmt.Fprintf(&sb, "%s [P%d|%s] %s", questionDisplayKey(q), q.PriorityRank, fallbackQuestionStatus(q.Status), cleanOneLine(q.Title))
+	if proj := strings.TrimSpace(it.ProjectKey); proj != "" {
+		sb.WriteString(" proj=" + cleanOneLine(proj))
+	}
+	if obj := resolveOptionalRef(it.ObjectiveSlug, q.ObjectiveID, opts); obj != "" {
+		sb.WriteString(" ~" + cleanOneLine(obj))
+	}
+	if tsk := resolveOptionalRef(it.TaskKey, q.TaskID, opts); tsk != "" {
+		sb.WriteString(" task=" + cleanOneLine(tsk))
+	}
+	if askedBy := questionActorLabel(it.AskedByHandle, q.AskedByActorID, opts); askedBy != "-" {
+		if strings.HasPrefix(askedBy, "@") {
+			sb.WriteString(" " + cleanOneLine(askedBy))
+		} else {
+			sb.WriteString(" by=" + askedBy)
+		}
+	}
+	if answeredBy := questionActorLabel(it.AnsweredByHandle, derefUUID(q.AnsweredByActorID), opts); answeredBy != "-" {
+		sb.WriteString(" ans=" + cleanOneLine(answeredBy))
+	}
+	return sb.String()
+}
+
+func formatQuestionCompact(w io.Writer, item QuestionView, opts TokenBudgetOptions) error {
+	q := item.Question
+	lines := []string{compactQuestionLine(item, opts)}
+	if q.Context != "" {
+		lines = append(lines, "ctx: "+cleanOneLine(truncateRunes(q.Context, opts.TruncateBodyChars)))
+	}
+	if q.Answer != "" {
+		lines = append(lines, "ans: "+cleanOneLine(truncateRunes(q.Answer, opts.TruncateBodyChars)))
+	}
+	return writeBudgetedItems(w, "", lines, "", FormatCompact, opts.MaxTokens)
+}
+
+func formatQuestionsCompact(w io.Writer, items []QuestionView, opts TokenBudgetOptions) error {
+	rows := make([]string, 0, len(items))
+	for _, it := range items {
+		rows = append(rows, compactQuestionLine(it, opts))
+	}
+	return writeBudgetedItems(w, "", rows, "questions none\n", FormatCompact, opts.MaxTokens)
+}
+
+func questionTSVBaseColumns(it QuestionView, opts TokenBudgetOptions) string {
+	q := it.Question
+	return fmt.Sprintf(
+		"%s\tP%d\t%s\t%s\t%s\t%s\t%s\t%s",
+		cleanOneLine(questionDisplayKey(q)),
+		q.PriorityRank,
+		fallbackQuestionStatus(q.Status),
+		cleanOneLine(questionActorLabel(it.AskedByHandle, q.AskedByActorID, opts)),
+		cleanOneLine(questionActorLabel(it.AnsweredByHandle, derefUUID(q.AnsweredByActorID), opts)),
+		cleanOneLine(fallbackDash(resolveOptionalRef(it.ObjectiveSlug, q.ObjectiveID, opts))),
+		cleanOneLine(fallbackDash(resolveOptionalRef(it.TaskKey, q.TaskID, opts))),
+		cleanOneLine(q.Title),
+	)
+}
+
+func formatQuestionTSV(w io.Writer, item QuestionView, opts TokenBudgetOptions) error {
+	q := item.Question
+	header := "identifier\tpriority\tstatus\tasked_by\tanswered_by\tobjective\ttask\ttitle\tcontext\tanswer\n"
+	row := fmt.Sprintf(
+		"%s\t%s\t%s",
+		questionTSVBaseColumns(item, opts),
+		cleanOneLine(fallbackDash(truncateRunes(q.Context, opts.TruncateBodyChars))),
+		cleanOneLine(fallbackDash(truncateRunes(q.Answer, opts.TruncateBodyChars))),
+	)
+	return writeBudgetedItems(w, header, []string{row}, "", FormatTSV, opts.MaxTokens)
+}
+
+func formatQuestionsTSV(w io.Writer, items []QuestionView, opts TokenBudgetOptions) error {
+	header := "identifier\tpriority\tstatus\tasked_by\tanswered_by\tobjective\ttask\ttitle\n"
+	rows := make([]string, 0, len(items))
+	for _, it := range items {
+		rows = append(rows, questionTSVBaseColumns(it, opts))
+	}
+	return writeBudgetedItems(w, header, rows, "", FormatTSV, opts.MaxTokens)
+}
+
 func formatProjectDigestCompact(w io.Writer, digest task.ProjectDigest, opts TokenBudgetOptions) error {
 	header := fmt.Sprintf(
 		"digest %s [%s] ready=%d wip=%d blk=%d done=%d\n",

@@ -1,0 +1,87 @@
+// File to_proto.go provides outbound-only ToProto serialization helpers mapping
+// pure domain Question entities onto flowsk.question.v1 Protobuf messages.
+package question
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// ToProto translates a pure domain Question Status into its wire-level
+// flowsk.question.v1.QuestionStatus enum value.
+func (s Status) ToProto() flowsk_question_pb.QuestionStatus {
+	switch s {
+	case StatusOpen:
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN
+	case StatusAnswered:
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_ANSWERED
+	case StatusDismissed:
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_DISMISSED
+	default:
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_UNSPECIFIED
+	}
+}
+
+// ToProto serializes a pure domain Question aggregate into its wire-level
+// flowsk.question.v1.Question Protobuf message.
+//
+// Architectural Invariant (`ocinsh-connectrpc-go-service`):
+//   - Safely returns nil when invoked on a nil *Question receiver.
+//   - Domain models define outbound `ToProto()` mappers only; generic
+//     `FromProto()` constructors are strictly prohibited.
+func (q *Question) ToProto() *flowsk_question_pb.Question {
+	if q == nil {
+		return nil
+	}
+	return &flowsk_question_pb.Question{
+		Id:                uuidToString(q.ID),
+		WorkspaceId:       uuidToString(q.WorkspaceID),
+		ProjectId:         uuidToString(q.ProjectID),
+		ObjectiveId:       uuidPtrToStringPtr(q.ObjectiveID),
+		TaskId:            uuidPtrToStringPtr(q.TaskID),
+		Identifier:        q.Identifier,
+		SequenceNumber:    q.SequenceNumber,
+		Title:             q.Title,
+		Context:           q.Context,
+		Status:            q.Status.ToProto(),
+		PriorityRank:      q.PriorityRank,
+		Answer:            q.Answer,
+		AskedByActorId:    uuidToString(q.AskedByActorID),
+		AnsweredByActorId: uuidPtrToStringPtr(q.AnsweredByActorID),
+		AnsweredAt:        timePtrToProto(q.AnsweredAt),
+		CreatedAt:         timeToProto(q.CreatedAt),
+		UpdatedAt:         timeToProto(q.UpdatedAt),
+	}
+}
+
+func uuidToString(id uuid.UUID) string {
+	if id == uuid.Nil {
+		return ""
+	}
+	return id.String()
+}
+
+func uuidPtrToStringPtr(id *uuid.UUID) *string {
+	if id == nil || *id == uuid.Nil {
+		return nil
+	}
+	s := id.String()
+	return &s
+}
+
+func timeToProto(t time.Time) *timestamppb.Timestamp {
+	if t.IsZero() {
+		return nil
+	}
+	return timestamppb.New(t.UTC())
+}
+
+func timePtrToProto(t *time.Time) *timestamppb.Timestamp {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	return timestamppb.New(t.UTC())
+}

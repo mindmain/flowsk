@@ -75,15 +75,15 @@ func (h *auditHandler) newListSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("audit list context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			if limit <= 0 {
 				return fmt.Errorf("--limit must be > 0, got %d", limit)
 			}
 			sinceTime, err := parseSinceFlag(since)
 			if err != nil {
 				return err
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			res, err := h.client.ListAuditEvents(ctx, ListAuditEventsInput{
 				Workspace:  defaultWorkspace(h.opts.Workspace),
@@ -124,12 +124,12 @@ func (h *auditHandler) newGetSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("audit get context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			id := strings.TrimSpace(args[0])
 			if id == "" {
 				return errors.New("audit event ID must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ev, err := h.client.GetAuditEvent(ctx, defaultWorkspace(h.opts.Workspace), id)
 			if err != nil {

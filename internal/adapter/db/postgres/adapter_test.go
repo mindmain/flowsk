@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
@@ -63,6 +65,7 @@ func TestNewAdapterOfflineAndScopeBridge(t *testing.T) {
 		adapter.ProjectRepository() == nil ||
 		adapter.ObjectiveRepository() == nil ||
 		adapter.TaskRepository() == nil ||
+		adapter.QuestionRepository() == nil ||
 		adapter.AuditRepository() == nil ||
 		adapter.Migrations() == nil {
 		t.Fatal("expected all DatabaseAdapter providers on postgres.Adapter to return non-nil implementations")
@@ -78,7 +81,7 @@ func TestNewAdapterOfflineAndScopeBridge(t *testing.T) {
 }
 
 // TestLivePostgresIntegration exercises full Goose migrations, ACID transactions,
-// and all 5 concrete PostgreSQL repositories when FLOWSK_TEST_POSTGRES_DSN is set.
+// and all 6 concrete PostgreSQL repositories when FLOWSK_TEST_POSTGRES_DSN is set.
 func TestLivePostgresIntegration(t *testing.T) {
 	dsn := os.Getenv("FLOWSK_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -219,5 +222,133 @@ func TestLivePostgresIntegration(t *testing.T) {
 		})
 	}); err != nil {
 		t.Fatalf("multi-workspace actor transaction failed (25P02 regression): %v", err)
+	}
+
+	// Verify PostgreSQL QuestionRepository full lifecycle, sequence allocation, and Project.SoftDelete cascade.
+	qRepo := adapter.QuestionRepository()
+	responderID := uuid.New()
+	var q1ID, q2ID uuid.UUID
+	q1ID = uuid.New()
+	q2ID = uuid.New()
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		qTx := qRepo.WithScope(scope)
+		pfx, seq, nErr := qTx.NextSequence(txCtx, ws.ID, proj.ID)
+		if nErr != nil {
+			return nErr
+		}
+		if seq != 1 {
+			t.Fatalf("postgres NextSequence #1 = %d, want 1", seq)
+		}
+		if err := qTx.Create(txCtx, question.Question{
+			ID:             q1ID,
+			WorkspaceID:    ws.ID,
+			ProjectID:      proj.ID,
+			ObjectiveID:    &obj.ID,
+			TaskID:         &tsk.ID,
+			SequenceNumber: seq,
+			Identifier:     pfx + "-Q1",
+			Title:          "Postgres Question 1",
+			Context:        "Initial pg context",
+			Status:         question.StatusOpen,
+			PriorityRank:   2,
+			AskedByActorID: actorID,
+		}); err != nil {
+			return err
+		}
+		pfx2, seq2, nErr := qTx.NextSequence(txCtx, ws.ID, proj.ID)
+		if nErr != nil {
+			return nErr
+		}
+		if err := qTx.Create(txCtx, question.Question{
+			ID:             q2ID,
+			WorkspaceID:    ws.ID,
+			ProjectID:      proj.ID,
+			SequenceNumber: seq2,
+			Identifier:     pfx2 + "-Q2",
+			Title:          "Postgres Question 2",
+			Context:        "Dismiss target",
+			Status:         question.StatusOpen,
+			PriorityRank:   1,
+			AskedByActorID: actorID,
+		}); err != nil {
+			return err
+		}
+		if err := qTx.SoftDelete(txCtx, ws.ID, q2ID); err != nil {
+			return err
+		}
+		_, seq3, nErr := qTx.NextSequence(txCtx, ws.ID, proj.ID)
+		if nErr != nil {
+			return nErr
+		}
+		if seq3 != 3 {
+			t.Fatalf("postgres NextSequence after soft-delete = %d, want 3", seq3)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("postgres question create/sequence transaction failed: %v", err)
+	}
+
+	gotQ1, err := qRepo.GetByID(ctx, ws.ID, q1ID)
+	if err != nil {
+		t.Fatalf("postgres QuestionRepository.GetByID: %v", err)
+	}
+	if _, err := qRepo.GetByIdentifier(ctx, ws.ID, " "+strings.ToLower(gotQ1.Identifier)+" "); err != nil {
+		t.Fatalf("postgres QuestionRepository.GetByIdentifier: %v", err)
+	}
+	if listed, err := qRepo.List(ctx, question.ListQuestionsFilter{
+		WorkspaceID: ws.ID,
+		ProjectID:   proj.ID,
+		SearchQuery: "postgres question",
+		Limit:       10,
+	}); err != nil || len(listed) != 1 || listed[0].ID != q1ID {
+		t.Fatalf("postgres QuestionRepository.List = %+v (err=%v), want [q1]", listed, err)
+	}
+	if _, err := qRepo.GetByID(ctx, ws2.ID, q1ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("postgres cross-tenant Question.GetByID = %v, want errs.ErrNotFound", err)
+	}
+
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		qTx := qRepo.WithScope(scope)
+		gotQ1.TaskID = nil
+		gotQ1.Title = "Postgres Question 1 Updated"
+		if err := qTx.Update(txCtx, gotQ1); err != nil {
+			return err
+		}
+		ans, err := qTx.Answer(txCtx, ws.ID, q1ID, responderID, "Resolved in Postgres", time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		if ans.Status != question.StatusAnswered {
+			t.Fatalf("expected StatusAnswered, got %s", ans.Status)
+		}
+		reopened, err := qTx.Reopen(txCtx, ws.ID, q1ID, nil)
+		if err != nil {
+			return err
+		}
+		if reopened.Status != question.StatusOpen || reopened.Answer != "" {
+			t.Fatalf("expected reopened open state, got %+v", reopened)
+		}
+		dismissed, err := qTx.Dismiss(txCtx, ws.ID, q1ID, responderID, "Not needed", time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		if dismissed.Status != question.StatusDismissed {
+			t.Fatalf("expected StatusDismissed, got %s", dismissed.Status)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("postgres question lifecycle failed: %v", err)
+	}
+
+	if openCnt, err := qRepo.CountOpenByProject(ctx, ws.ID, proj.ID); err != nil || openCnt != 0 {
+		t.Fatalf("postgres CountOpenByProject = %d (err=%v), want 0", openCnt, err)
+	}
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		return adapter.ProjectRepository().WithScope(scope).SoftDelete(txCtx, ws.ID, proj.ID)
+	}); err != nil {
+		t.Fatalf("postgres Project.SoftDelete cascade failed: %v", err)
+	}
+	if _, err := qRepo.GetByID(ctx, ws.ID, q1ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after postgres Project.SoftDelete, got %v", err)
 	}
 }

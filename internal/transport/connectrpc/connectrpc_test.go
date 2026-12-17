@@ -12,6 +12,8 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
+	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/db/sqlite"
@@ -21,6 +23,7 @@ import (
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/languagehandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/objectivehandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/projecthandler"
+	"github.com/mindmain/flowsk/internal/transport/connectrpc/questionhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/taskhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/workspacehandler"
 	"google.golang.org/protobuf/proto"
@@ -142,11 +145,13 @@ func TestMuxInterceptorsAndHandlers(t *testing.T) {
 	projHandler := projecthandler.New(adapter, nil)
 	objHandler := objectivehandler.New(adapter, nil)
 	tskHandler := taskhandler.New(adapter, nil)
+	qHandler := questionhandler.New(adapter, nil)
 	langHandler := languagehandler.New(adapter, nil)
 	audHandler := audithandler.New(adapter, nil)
 
 	if wsHandler.Service() == nil || projHandler.Service() == nil || objHandler.Service() == nil ||
-		tskHandler.Service() == nil || langHandler.Executor() == nil || langHandler.Guide() == nil ||
+		tskHandler.Service() == nil || qHandler.Service() == nil ||
+		langHandler.Executor() == nil || langHandler.Guide() == nil ||
 		audHandler.Service() == nil {
 		t.Fatal("expected all handler constructors to resolve non-nil domain/language services")
 	}
@@ -156,11 +161,17 @@ func TestMuxInterceptorsAndHandlers(t *testing.T) {
 		Project:   projHandler,
 		Objective: objHandler,
 		Task:      tskHandler,
+		Question:  qHandler,
 		Language:  langHandler,
 		Audit:     audHandler,
 	}
 	if err := handlers.Validate(); err != nil {
 		t.Fatalf("handlers.Validate(): %v", err)
+	}
+	missingQuestion := handlers
+	missingQuestion.Question = nil
+	if err := missingQuestion.Validate(); err == nil {
+		t.Fatal("expected handlers.Validate() to reject nil Question handler")
 	}
 
 	validator := connectrpc.ProtoValidatorFunc(func(msg proto.Message) error {
@@ -350,5 +361,94 @@ func TestOriginAndHostGuardAndNewServer(t *testing.T) {
 	wildcardGuard.ServeHTTP(recWild, reqWild)
 	if recWild.Code != http.StatusOK {
 		t.Fatalf("expected 200 on wildcard bind for CLI request, got %d", recWild.Code)
+	}
+}
+
+func TestNewProtoValidator_WithValidationInterceptor(t *testing.T) {
+	t.Parallel()
+
+	validator, err := connectrpc.NewProtoValidator()
+	if err != nil {
+		t.Fatalf("connectrpc.NewProtoValidator(): %v", err)
+	}
+
+	svcs := &fakeServiceContainer{
+		qSvc: newFakeQuestionService(),
+	}
+	mux := connectrpc.NewMux(
+		connectrpc.HandlerSet{
+			Question: questionhandler.New(nil, svcs),
+		},
+		connect.WithInterceptors(
+			connectrpc.NewAuthContextInterceptor(nil),
+			connectrpc.NewValidationInterceptor(validator),
+		),
+	)
+
+	httpClient := &inMemoryHTTPClient{handler: mux}
+	qClient := flowsk_question_pbconnect.NewQuestionServiceClient(httpClient, "http://127.0.0.1:8080")
+
+	wsID := uuid.New()
+	actorID := uuid.New()
+	projID := uuid.New()
+	ctx := context.Background()
+
+	// 1. Invalid UUID fails buf.validate rule before reaching handler.
+	badUUIDReq := connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: "not-a-uuid",
+		ActorId:     actorID.String(),
+		ProjectId:   projID.String(),
+		Title:       "Valid title",
+	})
+	attachAuth(badUUIDReq, wsID, actorID, "validator-agent")
+	_, err = qClient.CreateQuestion(ctx, badUUIDReq)
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("invalid UUID CreateQuestion code = %v, want %v (err=%v)", connect.CodeOf(err), connect.CodeInvalidArgument, err)
+	}
+
+	// 2. Out-of-range priority_rank (> 4) fails buf.validate rule.
+	outOfRangeRank := int32(9)
+	badRankReq := connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		ProjectId:    projID.String(),
+		Title:        "Out of range priority",
+		PriorityRank: &outOfRangeRank,
+	})
+	attachAuth(badRankReq, wsID, actorID, "validator-agent")
+	_, err = qClient.CreateQuestion(ctx, badRankReq)
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("out-of-range priority_rank code = %v, want %v (err=%v)", connect.CodeOf(err), connect.CodeInvalidArgument, err)
+	}
+
+	// 3. Out-of-range page_size (> 200) on ListQuestions fails buf.validate rule.
+	badPageReq := connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		PageSize:    201,
+	})
+	attachAuth(badPageReq, wsID, actorID, "validator-agent")
+	_, err = qClient.ListQuestions(ctx, badPageReq)
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("out-of-range page_size code = %v, want %v (err=%v)", connect.CodeOf(err), connect.CodeInvalidArgument, err)
+	}
+
+	// 4. Valid CreateQuestionRequest passes NewProtoValidator and reaches handler.
+	rank1 := int32(1)
+	validReq := connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		ProjectId:    projID.String(),
+		Title:        "Should SSE stream emit question mutations?",
+		Context:      "Evaluating real-time UI sync",
+		PriorityRank: &rank1,
+	})
+	attachAuth(validReq, wsID, actorID, "validator-agent")
+	resp, err := qClient.CreateQuestion(ctx, validReq)
+	if err != nil {
+		t.Fatalf("valid CreateQuestion through NewProtoValidator failed: %v", err)
+	}
+	if resp.Msg.GetQuestion().GetPriorityRank() != 1 {
+		t.Fatalf("priority_rank = %d, want 1", resp.Msg.GetQuestion().GetPriorityRank())
 	}
 }

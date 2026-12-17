@@ -11,6 +11,8 @@ import (
 )
 
 type Querier interface {
+	// AnswerQuestion transitions an active question to 'answered' and records the authoritative answer and resolver metadata.
+	AnswerQuestion(ctx context.Context, arg AnswerQuestionParams) (Question, error)
 	// AttachTaskLabel idempotently links a label to a task within a workspace.
 	AttachTaskLabel(ctx context.Context, arg AttachTaskLabelParams) error
 	// CheckActorIDExists reports whether an actor primary key UUID is already allocated in any workspace.
@@ -21,6 +23,8 @@ type Querier interface {
 	// using optimistic concurrency: succeeds only if unclaimed, already held by actor_id, or expired.
 	// Optionally transitions state_id (e.g. into a 'started' workflow state) and defaults assignee_actor_id.
 	ClaimTaskLease(ctx context.Context, arg ClaimTaskLeaseParams) (Task, error)
+	// CountOpenQuestionsByProject returns the number of active open questions inside a workspace project.
+	CountOpenQuestionsByProject(ctx context.Context, arg CountOpenQuestionsByProjectParams) (int64, error)
 	// PostgreSQL queries for workspace-scoped human and autonomous agent actors.
 	// All queries enforce workspace_id tenant isolation and soft-delete safety (deleted_at IS NULL).
 	// CreateActor registers a new human or agent actor inside a workspace and returns the created row.
@@ -40,6 +44,8 @@ type Querier interface {
 	// Reminder: projects NEVER store local user filesystem paths on the server.
 	// CreateProject inserts a new project into a workspace and returns the persisted row.
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
+	// CreateQuestion inserts a new question record within a project and returns the persisted row.
+	CreateQuestion(ctx context.Context, arg CreateQuestionParams) (Question, error)
 	// PostgreSQL queries for tasks, optimistic agent leases, task labels, directed task relations, and task comments.
 	// Entity tables (tasks, task_comments) strictly enforce soft-delete safety (deleted_at IS NULL).
 	// Operational link tables (task_labels, task_relations) use physical deletion while respecting workspace_id scope.
@@ -68,6 +74,8 @@ type Querier interface {
 	DetachSubtasksFromParent(ctx context.Context, arg DetachSubtasksFromParentParams) error
 	// DetachTaskLabel physically removes a label link from a task within a workspace.
 	DetachTaskLabel(ctx context.Context, arg DetachTaskLabelParams) (int64, error)
+	// DismissQuestion transitions an active question to 'dismissed' and records the dismissal rationale and actor metadata.
+	DismissQuestion(ctx context.Context, arg DismissQuestionParams) (Question, error)
 	// GetActorByHandle retrieves an active actor within a workspace by its unique @handle.
 	GetActorByHandle(ctx context.Context, arg GetActorByHandleParams) (Actor, error)
 	// GetActorByID retrieves an active actor within a workspace by its UUID.
@@ -87,6 +95,10 @@ type Querier interface {
 	GetProjectByKeyPrefix(ctx context.Context, arg GetProjectByKeyPrefixParams) (Project, error)
 	// GetProjectBySlug retrieves an active project within a workspace by its URL/CLI slug.
 	GetProjectBySlug(ctx context.Context, arg GetProjectBySlugParams) (Project, error)
+	// GetQuestionByID retrieves a single active question within an active project by its UUID.
+	GetQuestionByID(ctx context.Context, arg GetQuestionByIDParams) (Question, error)
+	// GetQuestionByIdentifier retrieves a single active question within an active project by its compact key (e.g. "FLW-Q12").
+	GetQuestionByIdentifier(ctx context.Context, arg GetQuestionByIdentifierParams) (Question, error)
 	// GetTaskByExternalID retrieves a single active task within an active project by its external tracker ID (e.g. 'CU-869abc').
 	GetTaskByExternalID(ctx context.Context, arg GetTaskByExternalIDParams) (Task, error)
 	// GetTaskByID retrieves a single active task within an active project by its UUID.
@@ -135,6 +147,9 @@ type Querier interface {
 	ListProjectBindingsByWorkspace(ctx context.Context, arg ListProjectBindingsByWorkspaceParams) ([]ProjectBinding, error)
 	// ListProjectsByWorkspace lists active projects in a workspace with optional lifecycle status filtering.
 	ListProjectsByWorkspace(ctx context.Context, arg ListProjectsByWorkspaceParams) ([]Project, error)
+	// ListQuestions returns active questions across active workspace projects with optional filters
+	// for project, objective, task, status, and case-insensitive substring search.
+	ListQuestions(ctx context.Context, arg ListQuestionsParams) ([]Question, error)
 	// ListTaskComments returns active comments on a task ordered chronologically, with optional kind filtering.
 	ListTaskComments(ctx context.Context, arg ListTaskCommentsParams) ([]TaskComment, error)
 	// ListTaskLabels returns all active labels currently attached to a task within a workspace.
@@ -150,8 +165,15 @@ type Querier interface {
 	ListWorkflowStatesByProject(ctx context.Context, arg ListWorkflowStatesByProjectParams) ([]WorkflowState, error)
 	// ListWorkspaces returns all non-deleted workspaces ordered deterministically by creation time.
 	ListWorkspaces(ctx context.Context) ([]Workspace, error)
+	// PostgreSQL queries for workspace- and project-scoped open questions.
+	// All queries strictly enforce workspace_id tenant isolation and soft-delete safety (deleted_at IS NULL).
+	// NextQuestionSequenceNumber returns the next 1-based monotonic sequence number for minting a project question identifier (e.g. "FLW-Q12").
+	// Considers all historical rows (including soft-deleted ones) so question keys are never reused.
+	NextQuestionSequenceNumber(ctx context.Context, arg NextQuestionSequenceNumberParams) (int64, error)
 	// ReleaseTaskLease clears the active execution lease on a task when matching optional actor_id/claim_token guards.
 	ReleaseTaskLease(ctx context.Context, arg ReleaseTaskLeaseParams) (int64, error)
+	// ReopenQuestion transitions an active question back to 'open', clears answer resolution metadata, and optionally updates context.
+	ReopenQuestion(ctx context.Context, arg ReopenQuestionParams) (Question, error)
 	// SetProjectMarkdownDoc toggles the has_markdown_doc indicator on an active project within a workspace.
 	SetProjectMarkdownDoc(ctx context.Context, arg SetProjectMarkdownDocParams) (Project, error)
 	// SetTaskExternalID sets or clears (when NULL) the project-unique external_id on an active task within a workspace.
@@ -168,6 +190,10 @@ type Querier interface {
 	SoftDeleteObjectivesByProject(ctx context.Context, arg SoftDeleteObjectivesByProjectParams) error
 	// SoftDeleteProject marks an active project within a workspace as soft-deleted.
 	SoftDeleteProject(ctx context.Context, arg SoftDeleteProjectParams) (int64, error)
+	// SoftDeleteQuestion marks an active question within a workspace as soft-deleted.
+	SoftDeleteQuestion(ctx context.Context, arg SoftDeleteQuestionParams) (int64, error)
+	// SoftDeleteQuestionsByProject soft-deletes all active questions belonging to a project.
+	SoftDeleteQuestionsByProject(ctx context.Context, arg SoftDeleteQuestionsByProjectParams) error
 	// SoftDeleteTask marks an active task as soft-deleted and releases any held execution lease.
 	SoftDeleteTask(ctx context.Context, arg SoftDeleteTaskParams) (int64, error)
 	// SoftDeleteTaskComment marks an active task comment within a workspace as soft-deleted.
@@ -188,6 +214,8 @@ type Querier interface {
 	UpdateObjective(ctx context.Context, arg UpdateObjectiveParams) (Objective, error)
 	// UpdateProject performs an atomic partial update on an active project within a workspace.
 	UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error)
+	// UpdateQuestion performs an atomic update on mutable metadata and nullable objective/task links of an active question.
+	UpdateQuestion(ctx context.Context, arg UpdateQuestionParams) (Question, error)
 	// UpdateTask performs an atomic update on mutable metadata fields (including nullable foreign keys) of an active task.
 	UpdateTask(ctx context.Context, arg UpdateTaskParams) (Task, error)
 	// UpdateWorkflowState performs an atomic partial update on an active project workflow state.

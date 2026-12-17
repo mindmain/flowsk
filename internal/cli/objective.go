@@ -16,6 +16,7 @@ type objectiveCommandDeps interface {
 	ObjectiveDependency
 	ProjectDependency
 	TaskDependency
+	QuestionDependency
 	LocalPathDependency
 	FormatterDependency
 }
@@ -25,6 +26,7 @@ type objectiveHandler struct {
 	client     ObjectiveClient
 	projects   ProjectClient
 	tasks      TaskClient
+	questions  QuestionClient
 	localPaths LocalPathRegistry
 	formatter  OutputFormatter
 }
@@ -37,6 +39,7 @@ func newObjectiveCommand(opts *GlobalOptions, deps objectiveCommandDeps) *cobra.
 		client     ObjectiveClient
 		projects   ProjectClient
 		tasks      TaskClient
+		questions  QuestionClient
 		localPaths LocalPathRegistry
 		formatter  OutputFormatter
 	)
@@ -44,6 +47,7 @@ func newObjectiveCommand(opts *GlobalOptions, deps objectiveCommandDeps) *cobra.
 		client = deps.ObjectiveClient()
 		projects = deps.ProjectClient()
 		tasks = deps.TaskClient()
+		questions = deps.QuestionClient()
 		localPaths = deps.LocalPathRegistry()
 		formatter = deps.OutputFormatter()
 	}
@@ -52,6 +56,7 @@ func newObjectiveCommand(opts *GlobalOptions, deps objectiveCommandDeps) *cobra.
 		client:     client,
 		projects:   projects,
 		tasks:      tasks,
+		questions:  questions,
 		localPaths: localPaths,
 		formatter:  formatter,
 	}
@@ -101,9 +106,6 @@ func (h *objectiveHandler) newCreateSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("objective create context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			title := strings.TrimSpace(args[0])
 			if title == "" {
 				return errors.New("objective title must not be empty")
@@ -117,6 +119,9 @@ func (h *objectiveHandler) newCreateSubcommand() *cobra.Command {
 			}
 			if err := validateOptionalDate(targetDate); err != nil {
 				return err
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, "")
 			if err != nil {
@@ -170,9 +175,6 @@ func (h *objectiveHandler) newListSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("objective list context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			if limit <= 0 {
 				return fmt.Errorf("--limit must be > 0, got %d", limit)
 			}
@@ -184,6 +186,17 @@ func (h *objectiveHandler) newListSubcommand() *cobra.Command {
 					return err
 				}
 			}
+			normStatus := ""
+			if strings.TrimSpace(status) != "" {
+				var err error
+				normStatus, err = validateObjectiveStatus(status)
+				if err != nil {
+					return err
+				}
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, "")
 			if err != nil {
 				return err
@@ -192,7 +205,7 @@ func (h *objectiveHandler) newListSubcommand() *cobra.Command {
 				Workspace: ws,
 				Project:   proj,
 				Kind:      normKind,
-				Status:    strings.ToLower(strings.TrimSpace(status)),
+				Status:    normStatus,
 				Owner:     strings.TrimSpace(owner),
 				Limit:     limit,
 				Cursor:    strings.TrimSpace(cursor),
@@ -223,12 +236,12 @@ func (h *objectiveHandler) newGetSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("objective get context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("objective identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			obj, err := h.client.GetObjective(ctx, ws, proj, ref)
@@ -242,15 +255,16 @@ func (h *objectiveHandler) newGetSubcommand() *cobra.Command {
 
 func (h *objectiveHandler) newBundleSubcommand() *cobra.Command {
 	var (
-		excludeDone   bool
-		noProjectDoc  bool
-		noComments    bool
+		excludeDone  bool
+		noProjectDoc bool
+		noComments   bool
+		noQuestions  bool
 	)
 
 	cmd := &cobra.Command{
 		Use:     "bundle <objective-id-or-key>",
 		Aliases: []string{"doc", "dossier"},
-		Short:   "Compose the complete Goal Markdown blueprint (project charter, criteria, DAG table, and all task .md specs)",
+		Short:   "Compose the complete Goal Markdown blueprint (project charter, criteria, questions, DAG table, and all task .md specs)",
 		Example: `  flowsk goal bundle auth-v2
   flowsk goal doc auth-v2 --exclude-done
   flowsk goal bundle auth-v2 --format json`,
@@ -260,12 +274,12 @@ func (h *objectiveHandler) newBundleSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("objective bundle context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("objective identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj, err := resolveActiveProject(ctx, h.opts, h.localPaths, "")
 			if err != nil {
@@ -275,7 +289,8 @@ func (h *objectiveHandler) newBundleSubcommand() *cobra.Command {
 				IncludeDone:       !excludeDone,
 				IncludeProjectDoc: !noProjectDoc,
 				IncludeComments:   !noComments,
-			}, h.projects, h.client, h.tasks)
+				IncludeQuestions:  !noQuestions,
+			}, h.projects, h.client, h.tasks, h.questions)
 			if err != nil {
 				return err
 			}
@@ -286,6 +301,7 @@ func (h *objectiveHandler) newBundleSubcommand() *cobra.Command {
 	cmd.Flags().BoolVar(&excludeDone, "exclude-done", false, "Omit completed and canceled tasks from the composed blueprint")
 	cmd.Flags().BoolVar(&noProjectDoc, "no-project-doc", false, "Omit the project-level .md charter from the composed blueprint")
 	cmd.Flags().BoolVar(&noComments, "no-comments", false, "Omit task timeline comments from the composed blueprint")
+	cmd.Flags().BoolVar(&noQuestions, "no-questions", false, "Omit open and answered questions from the composed blueprint")
 	return cmd
 }
 
@@ -309,23 +325,20 @@ func (h *objectiveHandler) newUpdateSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("objective update context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("objective identifier must not be empty")
 			}
-			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			in := UpdateObjectiveInput{
-				Workspace: ws,
-				Project:   proj,
 				Objective: ref,
 				Actor:     strings.TrimSpace(h.opts.Actor),
 			}
 			changed := false
 			if cmd.Flags().Changed("title") {
 				v := strings.TrimSpace(title)
+				if v == "" {
+					return errors.New("--title must not be empty")
+				}
 				in.Title = &v
 				changed = true
 			}
@@ -343,7 +356,10 @@ func (h *objectiveHandler) newUpdateSubcommand() *cobra.Command {
 				changed = true
 			}
 			if cmd.Flags().Changed("status") {
-				v := strings.ToLower(strings.TrimSpace(status))
+				v, err := validateObjectiveStatus(status)
+				if err != nil {
+					return err
+				}
 				in.Status = &v
 				changed = true
 			}
@@ -371,6 +387,13 @@ func (h *objectiveHandler) newUpdateSubcommand() *cobra.Command {
 			if !changed {
 				return errors.New("at least one objective field flag must be specified")
 			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			in.Workspace = ws
+			in.Project = proj
+
 			obj, err := h.client.UpdateObjective(ctx, in)
 			if err != nil {
 				return err
@@ -382,7 +405,7 @@ func (h *objectiveHandler) newUpdateSubcommand() *cobra.Command {
 	cmd.Flags().StringVar(&title, "title", "", "Updated objective title")
 	cmd.Flags().StringVar(&summary, "summary", "", "Updated objective outcome summary")
 	cmd.Flags().StringSliceVar(&successCriteria, "success-criteria", nil, "Updated verifiable completion criteria (repeatable; pass \"\" to clear)")
-	cmd.Flags().StringVar(&status, "status", "", "Updated status: planned|active|at_risk|completed|canceled")
+	cmd.Flags().StringVar(&status, "status", "", "Updated status: planned|active|at_risk|achieved|dropped")
 	cmd.Flags().IntVar(&priority, "priority", -1, "Updated priority rank (0..4)")
 	cmd.Flags().StringVar(&targetDate, "target-date", "", "Updated YYYY-MM-DD target date")
 	cmd.Flags().StringVar(&owner, "owner", "", "Updated owner actor handle")
@@ -404,9 +427,6 @@ func (h *objectiveHandler) newCloseSubcommand() *cobra.Command {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("objective close context canceled: %w", err)
 			}
-			if h.client == nil {
-				return ErrNotImplemented
-			}
 			ref := strings.TrimSpace(args[0])
 			if ref == "" {
 				return errors.New("objective identifier must not be empty")
@@ -416,6 +436,9 @@ func (h *objectiveHandler) newCloseSubcommand() *cobra.Command {
 			case "completed", "achieved", "canceled", "cancelled", "superseded", "dropped":
 			default:
 				return fmt.Errorf("invalid --resolution %q: must be completed, canceled, or superseded", resolution)
+			}
+			if h.client == nil {
+				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			obj, err := h.client.CloseObjective(ctx, CloseObjectiveInput{
@@ -445,6 +468,16 @@ func validateObjectiveKind(kind string) (string, error) {
 		return norm, nil
 	default:
 		return "", fmt.Errorf("invalid objective --kind %q: must be goal, milestone, or cycle", kind)
+	}
+}
+
+func validateObjectiveStatus(status string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(status))
+	switch norm {
+	case "planned", "draft", "active", "at_risk", "at-risk", "achieved", "completed", "done", "dropped", "canceled", "cancelled", "superseded":
+		return norm, nil
+	default:
+		return "", fmt.Errorf("invalid objective --status %q: must be planned, active, at_risk, achieved, or dropped", status)
 	}
 }
 

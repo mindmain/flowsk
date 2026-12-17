@@ -225,7 +225,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
 	"## 2. JavaScript SDK Syntax & Verbs (`flowsk_execute` / `flowsk code`)\n\n" +
 	"```ts\n" +
 	`declare const flowsk: {
-  search(query: string): { tasks: Task[]; goals: Goal[] };
+  search(query: string): { tasks: Task[]; goals: Goal[]; questions?: Question[] };
   board(opts?: { includeCompleted?: boolean; objective?: string; project?: string }): Board;
   projects: {
     list(): Project[];
@@ -238,13 +238,13 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
     setDoc(markdown: string): Project;
     setDoc(slugOrKey: string, markdown: string): Project;
     deleteDoc(slugOrKey?: string): Project;
-    bundle(slugOrKeyOrOpts?: string | { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean }, opts?: { includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean }): ProjectBundle;
+    bundle(slugOrKeyOrOpts?: string | { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }, opts?: { includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): ProjectBundle;
   };
   goals: { // alias: flowsk.objectives
     list(filter?: string): Goal[];
     get(slugOrId: string, opts?: { project?: string }): Goal;
-    bundle(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean }): GoalBundle;
-    getDoc(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean }): GoalBundle;
+    bundle(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): GoalBundle;
+    getDoc(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): GoalBundle;
     create(in: {
       title: string;
       project?: string;
@@ -316,8 +316,55 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
     setDoc(keyOrId: string, markdown: string): TaskDetail;
     deleteDoc(keyOrId: string): TaskDetail;
   };
+  questions: {
+    ask(in: {
+      title: string;
+      context?: string;
+      priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low";
+      project?: string;
+      objective?: string;
+      task?: string;
+    }): Question;
+    create(in: {
+      title: string;
+      context?: string;
+      priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low";
+      project?: string;
+      objective?: string;
+      task?: string;
+    }): Question;
+    get(idOrKey: string): Question;
+    list(filter?: {
+      project?: string;
+      objective?: string;
+      task?: string;
+      status?: "open" | "answered" | "dismissed";
+      query?: string;
+      limit?: number;
+    }): Question[];
+    update(idOrKey: string, patch: {
+      title?: string;
+      context?: string;
+      priority?: number | string;
+      objective?: string | null; // "" or null clears objective link
+      task?: string | null; // "" or null clears task link
+    }): Question;
+    answer(idOrKey: string, answer: string): Question;
+    reopen(idOrKey: string, note?: string): Question;
+    dismiss(idOrKey: string, reason?: string): Question;
+    delete(idOrKey: string): { id: string; key: string; identifier: string; deleted: boolean };
+  };
+  snapshots: {
+    create(label?: string): Snapshot;
+    list(): Snapshot[];
+    verify(snapshotId: string): SnapshotVerification;
+    restore(snapshotId: string): SnapshotRestore;
+    prune(keepLatest?: number): { kept: number; removed: number; dryRun: boolean };
+  };
 };
-// TaskDetail exposes inline markdown: string (populated automatically when hasMarkdownDoc is true) and lastSignalAt: string | null.` + "\n```\n\n---\n\n## 3. Multi-Step Atomic JavaScript Recipes & Examples\n\n### Plan a Goal with Self-Contained Task `.md` Specifications (`flowsk-plan`)\n```js\nconst goal = flowsk.goals.create({\n  title: \"Ship Storage & MCP v1\",\n  slug: \"storage-mcp-v1\",\n  priority: \"urgent\",\n  targetDate: \"2026-12-31\",\n  successCriteria: [\"Zero lock contention under -race\", \"Cross-tenant isolation verified\"]\n});\nconst t1 = flowsk.tasks.create({\n  title: \"Implement SQLite WAL pool & Goose runner\",\n  objective: goal.slug,\n  priority: \"urgent\",\n  tags: [\"db\", \"golang\"],\n  markdown: \"# SQLite WAL & Goose\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/sqlite/...`\"\n});\nconst t2 = flowsk.tasks.create({\n  title: \"Add cross-tenant isolation integration tests\",\n  objective: goal.slug,\n  priority: \"high\",\n  dependsOn: [t1.key],\n  markdown: \"# Cross-Tenant Isolation Tests\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter_test.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/...`\"\n});\nreturn flowsk.goals.bundle(goal.slug).markdown;\n```\n\n### Validate Goal Blueprint, Claim Ready Task & Complete (`flowsk-dev`)\n```js\n// 1. Download composed Goal blueprint (charter + criteria + DAG + all task .md specs) before coding:\nconst blueprint = flowsk.goals.bundle(\"storage-mcp-v1\");\n// 2. Claim ready task (returns TaskDetail with inline `markdown`):\nconst active = flowsk.tasks.claim(\"FLW-1\", 1800);\nreturn { blueprintMarkdown: blueprint.markdown, taskSpec: active.markdown };\n```\n"
+// TaskDetail exposes inline markdown: string (populated automatically when hasMarkdownDoc is true) and lastSignalAt: string | null.
+// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, title, context, status ("open" | "answered" | "dismissed"), priority (0..4), answer, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
+// Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).` + "\n```\n\n---\n\n## 3. Multi-Step Atomic JavaScript Recipes & Examples\n\n### Plan a Goal with Self-Contained Task `.md` Specifications (`flowsk-plan`)\n```js\nconst goal = flowsk.goals.create({\n  title: \"Ship Storage & MCP v1\",\n  slug: \"storage-mcp-v1\",\n  priority: \"urgent\",\n  targetDate: \"2026-12-31\",\n  successCriteria: [\"Zero lock contention under -race\", \"Cross-tenant isolation verified\"]\n});\nconst t1 = flowsk.tasks.create({\n  title: \"Implement SQLite WAL pool & Goose runner\",\n  objective: goal.slug,\n  priority: \"urgent\",\n  tags: [\"db\", \"golang\"],\n  markdown: \"# SQLite WAL & Goose\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/sqlite/...`\"\n});\nconst t2 = flowsk.tasks.create({\n  title: \"Add cross-tenant isolation integration tests\",\n  objective: goal.slug,\n  priority: \"high\",\n  dependsOn: [t1.key],\n  markdown: \"# Cross-Tenant Isolation Tests\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter_test.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/...`\"\n});\nreturn flowsk.goals.bundle(goal.slug).markdown;\n```\n\n### Validate Goal Blueprint, Claim Ready Task & Complete (`flowsk-dev`)\n```js\n// 1. Download composed Goal blueprint (charter + criteria + DAG + all task .md specs) before coding:\nconst blueprint = flowsk.goals.bundle(\"storage-mcp-v1\");\n// 2. Claim ready task (returns TaskDetail with inline `markdown`):\nconst active = flowsk.tasks.claim(\"FLW-1\", 1800);\nreturn { blueprintMarkdown: blueprint.markdown, taskSpec: active.markdown };\n```\n\n### Ask, Inspect & Resolve Clarification Questions (`flowsk.questions.*`)\n```js\nconst q = flowsk.questions.ask({\n  title: \"Clarify refresh token grace window\",\n  context: \"Spec does not specify whether old refresh tokens expire immediately on rotation.\",\n  objective: \"storage-mcp-v1\",\n  task: \"FLW-1\",\n  priority: \"urgent\"\n});\nconst open = flowsk.questions.list({ objective: \"storage-mcp-v1\", status: \"open\" });\nflowsk.questions.answer(q.key, \"Expire previous refresh tokens after a 60s clock-skew grace window.\");\nreturn { askedKey: q.key, openBeforeAnswer: open.length, blueprint: flowsk.goals.bundle(\"storage-mcp-v1\").markdown };\n```\n"
 
 var defaultExamples = []Example{
 	{
@@ -358,6 +405,23 @@ const sub = flowsk.tasks.create({
   priority: "high"
 });
 return { parent: parent.key, subtask: sub.key };
+`,
+	},
+	{
+		Slug:        "clarification-questions-lifecycle",
+		Category:    "questions",
+		Title:       "Log Clarification Question, List Open Queue & Persist Answer",
+		Description: "Records a specification ambiguity against a goal and task, lists unresolved questions, and commits the authoritative decision.",
+		Script: `const q = flowsk.questions.ask({
+  title: "Clarify refresh token grace window",
+  context: "Specify whether superseded refresh tokens fail immediately or after a 60s window.",
+  objective: "storage-mcp-v1",
+  task: "FLW-1",
+  priority: "urgent"
+});
+const open = flowsk.questions.list({ objective: "storage-mcp-v1", status: "open" });
+const answered = flowsk.questions.answer(q.key, "Allow a 60s rotation grace window for concurrent requests.");
+return { key: answered.key, status: answered.status, openCount: open.length };
 `,
 	},
 }

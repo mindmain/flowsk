@@ -15,10 +15,13 @@
 package codemode
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,10 +29,13 @@ import (
 
 	"github.com/dop251/goja"
 	"github.com/google/uuid"
+	"github.com/mindmain/flowsk/internal/adapter/db"
+	"github.com/mindmain/flowsk/internal/adapter/volume"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/language"
@@ -57,6 +63,33 @@ type MarkdownStore interface {
 	project.MarkdownStore
 }
 
+// SnapshotManager abstracts SQLite volume snapshot backup, listing, verification,
+// atomic restore, and retention pruning exposed to Code Mode scripts via `flowsk.snapshots.*`.
+type SnapshotManager interface {
+	// CreateSnapshot exports a consistent online SQLite backup artifact.
+	CreateSnapshot(ctx context.Context, label string) (volume.SnapshotMetadata, error)
+
+	// ListSnapshots lists finalized snapshots ordered newest-first.
+	ListSnapshots(ctx context.Context) ([]volume.SnapshotMetadata, error)
+
+	// VerifySnapshot checks SHA-256 checksum and read-only SQLite `PRAGMA integrity_check`.
+	VerifySnapshot(ctx context.Context, snapshotID string) (volume.SnapshotVerification, error)
+
+	// RestoreSnapshot verifies snapshotID, creates a pre-restore backup, and restores atomically.
+	RestoreSnapshot(ctx context.Context, snapshotID string) (volume.SnapshotRestoreResult, error)
+
+	// PruneSnapshots deletes older snapshots exceeding keepLatest and returns the removed count.
+	PruneSnapshots(ctx context.Context, keepLatest int) (int, error)
+}
+
+// SnapshotRestoreLifecycle is an optional lifecycle hook implemented by SnapshotManager
+// providers that must close and evict open SQLite database handles immediately
+// before RestoreSnapshot replaces the database file on disk.
+type SnapshotRestoreLifecycle interface {
+	// BeforeRestore closes open database pools and evicts cached runtime handles.
+	BeforeRestore(ctx context.Context) error
+}
+
 // Dependencies groups the persistence repositories and transaction manager
 // required to construct a Code Mode JavaScript Engine.
 type Dependencies struct {
@@ -72,11 +105,17 @@ type Dependencies struct {
 	// TaskRepo provides task, relation, lease, and comment persistence inside the active transaction scope.
 	TaskRepo task.Repository
 
+	// QuestionRepo optionally provides clarification question persistence inside the active transaction scope.
+	QuestionRepo question.Repository
+
 	// KeyAllocator optionally allocates monotonic per-project task keys (`PROJ-N`) inside the active transaction scope.
 	KeyAllocator task.KeyAllocator
 
 	// MarkdownStore optionally persists extended `.md` documents for tasks and projects on commit.
 	MarkdownStore MarkdownStore
+
+	// SnapshotManager optionally provides file-backed SQLite snapshot operations for `flowsk.snapshots.*`.
+	SnapshotManager SnapshotManager
 }
 
 // ExecuteInput carries parameters for evaluating a JavaScript Code Mode script.
@@ -177,6 +216,7 @@ func (e *Engine) Execute(ctx context.Context, in ExecuteInput) (ExecuteOutput, e
 	defer cancel()
 
 	stagedMD := newStagedMarkdownStore(e.deps.MarkdownStore)
+	pendingRestoreID := ""
 	var out ExecuteOutput
 	txErr := e.deps.TxManager.WithTransaction(execCtx, func(txCtx context.Context, scope tx.Scope) error {
 		reentrantTx := &scopedTxManager{scope: scope}
@@ -197,6 +237,11 @@ func (e *Engine) Execute(ctx context.Context, in ExecuteInput) (ExecuteOutput, e
 			})
 		}
 		taskSvc := task.NewServiceWithKeyAllocator(scopedTaskRepo, reentrantTx, keyAlloc).WithMarkdownResources(stagedMD, nil)
+		var questionSvc question.Service
+		if e.deps.QuestionRepo != nil {
+			scopedQuestionRepo := e.deps.QuestionRepo.WithScope(scope)
+			questionSvc = question.NewService(scopedQuestionRepo, reentrantTx)
+		}
 
 		rt := &scriptSession{
 			ctx:         txCtx,
@@ -207,6 +252,9 @@ func (e *Engine) Execute(ctx context.Context, in ExecuteInput) (ExecuteOutput, e
 			objSvc:      objSvc,
 			taskSvc:     taskSvc,
 			taskRepo:    scopedTaskRepo,
+			questionSvc: questionSvc,
+			snapshotMgr: e.deps.SnapshotManager,
+			dryRun:      in.DryRun,
 		}
 
 		vm := goja.New()
@@ -283,6 +331,7 @@ func (e *Engine) Execute(ctx context.Context, in ExecuteInput) (ExecuteOutput, e
 		if in.DryRun {
 			return errDryRunRollback
 		}
+		pendingRestoreID = rt.pendingRestoreID
 		return nil
 	})
 
@@ -294,6 +343,18 @@ func (e *Engine) Execute(ctx context.Context, in ExecuteInput) (ExecuteOutput, e
 		defer flushCancel()
 		if flushErr := stagedMD.flush(flushCtx, in.WorkspaceID); flushErr != nil {
 			return ExecuteOutput{}, flushErr
+		}
+		if pendingRestoreID != "" {
+			restoreCtx, restoreCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer restoreCancel()
+			if lc, ok := e.deps.SnapshotManager.(SnapshotRestoreLifecycle); ok {
+				if preErr := lc.BeforeRestore(restoreCtx); preErr != nil {
+					return ExecuteOutput{}, preErr
+				}
+			}
+			if _, restoreErr := e.deps.SnapshotManager.RestoreSnapshot(restoreCtx, pendingRestoreID); restoreErr != nil {
+				return ExecuteOutput{}, restoreErr
+			}
 		}
 	}
 	return out, nil
@@ -467,17 +528,21 @@ func (s *scopedTxManager) WithNoAuditTransaction(ctx context.Context, fn tx.TxFu
 }
 
 type scriptSession struct {
-	ctx           context.Context
-	ident         authctx.Identity
-	wsID          uuid.UUID
-	defaultProj   *uuid.UUID
-	projSvc       project.Service
-	objSvc        objective.Service
-	taskSvc       task.Service
-	taskRepo      task.Repository
-	mutations     int
-	console       []string
-	lastDomainErr error
+	ctx              context.Context
+	ident            authctx.Identity
+	wsID             uuid.UUID
+	defaultProj      *uuid.UUID
+	projSvc          project.Service
+	objSvc           objective.Service
+	taskSvc          task.Service
+	taskRepo         task.Repository
+	questionSvc      question.Service
+	snapshotMgr      SnapshotManager
+	dryRun           bool
+	pendingRestoreID string
+	mutations        int
+	console          []string
+	lastDomainErr    error
 }
 
 func (s *scriptSession) hostFn(fn func(goja.FunctionCall) goja.Value) func(goja.FunctionCall) goja.Value {
@@ -1758,11 +1823,426 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		})
 	}))
 
+	questionsObj := vm.NewObject()
+	_ = questionsObj.Set("ask", s.newAskQuestionFn(vm, "flowsk.questions.ask"))
+	_ = questionsObj.Set("create", s.newAskQuestionFn(vm, "flowsk.questions.create"))
+	_ = questionsObj.Set("get", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.questions.get"
+		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
+		s.ensureQuestionsReady(vm, op)
+		q, err := s.resolveQuestion(ref)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		return vm.ToValue(s.questionMap(q))
+	}))
+	_ = questionsObj.Set("list", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.questions.list"
+		var (
+			projRef   string
+			objRef    string
+			taskRef   string
+			statusRaw string
+			queryStr  string
+			limit     int
+			hasLimit  bool
+		)
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			obj, m := argPlainObject(vm, call, 0, op)
+			projRef, _ = optObjStringProp(vm, obj, m, op, "project")
+			objRef, _ = optObjStringProp(vm, obj, m, op, "objective")
+			taskRef, _ = optObjStringProp(vm, obj, m, op, "task")
+			statusRaw, _ = optObjStringProp(vm, obj, m, op, "status")
+			queryStr, _ = optObjStringProp(vm, obj, m, op, "query")
+			limit, hasLimit = optObjIntProp(vm, obj, m, op, "limit")
+		}
+
+		var statusPtr *question.Status
+		if trimmedStatus := strings.ToLower(strings.TrimSpace(statusRaw)); trimmedStatus != "" {
+			st := question.Status(trimmedStatus)
+			if !st.Valid() {
+				panic(vm.NewTypeError(op + ": status must be open, answered, or dismissed"))
+			}
+			statusPtr = &st
+		}
+
+		s.ensureQuestionsReady(vm, op)
+
+		filter := question.ListQuestionsFilter{
+			WorkspaceID: s.wsID,
+			Status:      statusPtr,
+			SearchQuery: strings.TrimSpace(queryStr),
+		}
+		if projRef != "" {
+			p, err := s.resolveProject(projRef)
+			if err != nil {
+				s.throwErr(vm, err)
+			}
+			filter.ProjectID = p.ID
+		} else if s.defaultProj != nil && *s.defaultProj != uuid.Nil {
+			p, err := s.resolveProject("")
+			if err != nil {
+				s.throwErr(vm, err)
+			}
+			filter.ProjectID = p.ID
+		}
+
+		if trimmedObj := strings.TrimSpace(objRef); trimmedObj != "" {
+			if filter.ProjectID == uuid.Nil {
+				if oid, err := uuid.Parse(trimmedObj); err == nil {
+					o, oErr := s.objSvc.GetObjective(s.ctx, s.wsID, oid)
+					if oErr != nil {
+						s.throwErr(vm, oErr)
+					}
+					filter.ObjectiveID = &o.ID
+				} else {
+					p, pErr := s.resolveProject("")
+					if pErr != nil {
+						s.throwErr(vm, pErr)
+					}
+					filter.ProjectID = p.ID
+				}
+			}
+			if filter.ObjectiveID == nil {
+				o, oErr := s.resolveObjective(filter.ProjectID, trimmedObj)
+				if oErr != nil {
+					s.throwErr(vm, oErr)
+				}
+				filter.ObjectiveID = &o.ID
+			}
+		}
+
+		if trimmedTask := strings.TrimSpace(taskRef); trimmedTask != "" {
+			t, tErr := s.resolveTaskQuietInProject(filter.ProjectID, trimmedTask)
+			if tErr != nil {
+				s.throwErr(vm, tErr)
+			}
+			filter.TaskID = &t.ID
+		}
+
+		var (
+			items []question.Question
+			err   error
+		)
+		if hasLimit {
+			if limit == 0 {
+				return vm.ToValue([]map[string]any{})
+			}
+			items, err = s.listQuestionsWithLimit(filter, limit)
+		} else {
+			items, err = s.listAllQuestions(filter)
+		}
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		return vm.ToValue(s.buildQuestionMaps(items, nil, nil, nil))
+	}))
+	_ = questionsObj.Set("update", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.questions.update"
+		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
+		obj, m := argPlainObject(vm, call, 1, op)
+
+		upd := question.UpdateQuestionInput{
+			WorkspaceID: s.wsID,
+		}
+		if v, present := jsObjProp(obj, m, "title"); present {
+			if goja.IsNull(v) {
+				panic(vm.NewTypeError(op + ": title must be a non-empty string"))
+			}
+			rawTitle, ok := v.Export().(string)
+			if !ok || strings.TrimSpace(rawTitle) == "" {
+				panic(vm.NewTypeError(op + ": title must be a non-empty string"))
+			}
+			trimmed := strings.TrimSpace(rawTitle)
+			upd.Title = &trimmed
+		}
+		if v, present := jsObjProp(obj, m, "context"); present {
+			if goja.IsNull(v) {
+				panic(vm.NewTypeError(op + ": context must be a string"))
+			}
+			rawCtx, ok := v.Export().(string)
+			if !ok {
+				panic(vm.NewTypeError(op + ": context must be a string"))
+			}
+			trimmed := strings.TrimSpace(rawCtx)
+			upd.Context = &trimmed
+		}
+		if v, present := jsObjProp(obj, m, "priority"); present {
+			if goja.IsNull(v) {
+				panic(vm.NewTypeError(op + ": priority must be 0..4 or one of none, urgent, high, medium, low"))
+			}
+			pr := parseJSQuestionPriority(vm, op, v.Export())
+			upd.PriorityRank = &pr
+		}
+
+		var objRef string
+		if v, present := jsObjProp(obj, m, "objective"); present {
+			if goja.IsNull(v) {
+				upd.ClearObjective = true
+			} else if rawObj, ok := v.Export().(string); ok {
+				if strings.TrimSpace(rawObj) == "" {
+					upd.ClearObjective = true
+				} else {
+					objRef = strings.TrimSpace(rawObj)
+				}
+			} else {
+				panic(vm.NewTypeError(op + ": objective must be a string or null"))
+			}
+		}
+
+		var taskRef string
+		if v, present := jsObjProp(obj, m, "task"); present {
+			if goja.IsNull(v) {
+				upd.ClearTask = true
+			} else if rawTask, ok := v.Export().(string); ok {
+				if strings.TrimSpace(rawTask) == "" {
+					upd.ClearTask = true
+				} else {
+					taskRef = strings.TrimSpace(rawTask)
+				}
+			} else {
+				panic(vm.NewTypeError(op + ": task must be a string or null"))
+			}
+		}
+
+		s.ensureQuestionsReady(vm, op)
+		q, err := s.resolveQuestion(ref)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		upd.QuestionID = q.ID
+		if objRef != "" {
+			o, oErr := s.resolveObjective(q.ProjectID, objRef)
+			if oErr != nil {
+				s.throwErr(vm, oErr)
+			}
+			upd.ObjectiveID = &o.ID
+		}
+		if taskRef != "" {
+			t, tErr := s.resolveTaskQuietInProject(q.ProjectID, taskRef)
+			if tErr != nil {
+				s.throwErr(vm, tErr)
+			}
+			upd.TaskID = &t.ID
+		}
+
+		updated, err := s.questionSvc.UpdateQuestion(s.ctx, upd)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(s.questionMap(updated))
+	}))
+	_ = questionsObj.Set("answer", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.questions.answer"
+		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
+		ans := requireNonEmptyStringArg(vm, call, 1, op, "answer")
+		s.ensureQuestionsReady(vm, op)
+		q, err := s.resolveQuestion(ref)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		updated, err := s.questionSvc.AnswerQuestion(s.ctx, question.AnswerQuestionInput{
+			WorkspaceID: s.wsID,
+			QuestionID:  q.ID,
+			Answer:      ans,
+		})
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(s.questionMap(updated))
+	}))
+	_ = questionsObj.Set("reopen", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.questions.reopen"
+		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
+		note := optStrictStringArg(vm, call, 1, op, "note")
+		s.ensureQuestionsReady(vm, op)
+		q, err := s.resolveQuestion(ref)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		updated, err := s.questionSvc.ReopenQuestion(s.ctx, question.ReopenQuestionInput{
+			WorkspaceID: s.wsID,
+			QuestionID:  q.ID,
+			Note:        note,
+		})
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(s.questionMap(updated))
+	}))
+	_ = questionsObj.Set("dismiss", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.questions.dismiss"
+		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
+		reason := optStrictStringArg(vm, call, 1, op, "reason")
+		s.ensureQuestionsReady(vm, op)
+		q, err := s.resolveQuestion(ref)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		updated, err := s.questionSvc.DismissQuestion(s.ctx, question.DismissQuestionInput{
+			WorkspaceID: s.wsID,
+			QuestionID:  q.ID,
+			Reason:      reason,
+		})
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(s.questionMap(updated))
+	}))
+	_ = questionsObj.Set("delete", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.questions.delete"
+		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
+		s.ensureQuestionsReady(vm, op)
+		q, err := s.resolveQuestion(ref)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		if err := s.questionSvc.DeleteQuestion(s.ctx, s.wsID, q.ID); err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(map[string]any{
+			"id":         q.ID.String(),
+			"key":        q.Identifier,
+			"identifier": q.Identifier,
+			"deleted":    true,
+		})
+	}))
+
+	snapshotsObj := vm.NewObject()
+	_ = snapshotsObj.Set("create", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.snapshots.create"
+		label := optStrictStringArg(vm, call, 0, op, "label")
+		if label == "" {
+			label = "manual"
+		}
+		s.ensureSnapshotsReady(vm, op)
+		if s.dryRun {
+			s.mutations++
+			safeLabel := sanitizeDryRunSnapshotLabel(label)
+			now := time.Now().UTC()
+			simID := fmt.Sprintf("%s-%s-dryrun", now.Format("20060102T150405.000000000Z"), safeLabel)
+			return vm.ToValue(map[string]any{
+				"id":             simID,
+				"filename":       simID + ".db",
+				"label":          safeLabel,
+				"sizeBytes":      int64(0),
+				"checksumSha256": "",
+				"createdAt":      now.Format(time.RFC3339Nano),
+				"dryRun":         true,
+				"created":        false,
+			})
+		}
+		meta, err := s.snapshotMgr.CreateSnapshot(s.ctx, label)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(snapshotJSMap(meta))
+	}))
+	_ = snapshotsObj.Set("list", s.hostFn(func(_ goja.FunctionCall) goja.Value {
+		const op = "flowsk.snapshots.list"
+		s.ensureSnapshotsReady(vm, op)
+		items, err := s.snapshotMgr.ListSnapshots(s.ctx)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		out := make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			out = append(out, snapshotJSMap(item))
+		}
+		return vm.ToValue(out)
+	}))
+	_ = snapshotsObj.Set("verify", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.snapshots.verify"
+		snapID := requireNonEmptyStringArg(vm, call, 0, op, "snapshotId")
+		s.ensureSnapshotsReady(vm, op)
+		ver, err := s.snapshotMgr.VerifySnapshot(s.ctx, snapID)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		return vm.ToValue(snapshotVerifyJSMap(ver))
+	}))
+	_ = snapshotsObj.Set("restore", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.snapshots.restore"
+		snapID := requireNonEmptyStringArg(vm, call, 0, op, "snapshotId")
+		s.ensureSnapshotsReady(vm, op)
+		ver, err := s.snapshotMgr.VerifySnapshot(s.ctx, snapID)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		if !ver.Valid {
+			s.throwErr(vm, errs.Validation(op, fmt.Sprintf("snapshot %q failed verification (checksumMatch=%t, integrityOk=%t)", ver.ID, ver.ChecksumMatch, ver.IntegrityOK), errs.FieldViolation{
+				Field:       "snapshotId",
+				Description: "snapshot must pass SHA-256 checksum and SQLite integrity_check before restore",
+			}))
+		}
+		s.mutations++
+		if s.dryRun {
+			return vm.ToValue(map[string]any{
+				"restoredId": ver.ID,
+				"verified":   true,
+				"restored":   false,
+				"scheduled":  false,
+				"dryRun":     true,
+			})
+		}
+		s.pendingRestoreID = ver.ID
+		return vm.ToValue(map[string]any{
+			"restoredId": ver.ID,
+			"verified":   true,
+			"scheduled":  true,
+			"dryRun":     false,
+		})
+	}))
+	_ = snapshotsObj.Set("prune", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.snapshots.prune"
+		keepLatest := 10
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			keepLatest = parseNonNegativeJSIntValue(vm, call.Arguments[0].Export(), op, "keepLatest")
+		}
+		s.ensureSnapshotsReady(vm, op)
+		if s.dryRun {
+			items, err := s.snapshotMgr.ListSnapshots(s.ctx)
+			if err != nil {
+				s.throwErr(vm, err)
+			}
+			wouldRemove := max(0, len(items)-keepLatest)
+			if wouldRemove > 0 {
+				s.mutations++
+			}
+			return vm.ToValue(map[string]any{
+				"kept":    keepLatest,
+				"removed": wouldRemove,
+				"dryRun":  true,
+				"pruned":  false,
+			})
+		}
+		removed, err := s.snapshotMgr.PruneSnapshots(s.ctx, keepLatest)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		if removed > 0 {
+			s.mutations++
+		}
+		return vm.ToValue(map[string]any{
+			"kept":    keepLatest,
+			"removed": removed,
+			"dryRun":  false,
+		})
+	}))
+
 	root := vm.NewObject()
 	_ = root.Set("projects", projectsObj)
 	_ = root.Set("goals", goalsObj)
 	_ = root.Set("objectives", goalsObj)
 	_ = root.Set("tasks", tasksObj)
+	_ = root.Set("questions", questionsObj)
+	_ = root.Set("snapshots", snapshotsObj)
 	_ = root.Set("search", s.hostFn(func(call goja.FunctionCall) goja.Value {
 		raw := optArgString(call, 0)
 		q := language.ParseSearchQuery(raw)
@@ -1801,6 +2281,13 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 				}
 			}
 			res["goals"] = matchedGoals
+		}
+		if q.Scope == language.SearchScopeAll && s.questionSvc != nil {
+			matchedQuestions, qErr := s.searchProjectQuestions(p.ID, q)
+			if qErr != nil {
+				s.throwErr(vm, qErr)
+			}
+			res["questions"] = matchedQuestions
 		}
 		return vm.ToValue(res)
 	}))
@@ -1945,6 +2432,319 @@ func (s *scriptSession) resolveTaskWithContext(ctx context.Context, ref string) 
 		}
 	}
 	return s.taskSvc.GetTaskByKey(ctx, s.wsID, strings.ToUpper(trimmed))
+}
+
+func (s *scriptSession) resolveTaskQuietInProject(projID uuid.UUID, ref string) (task.Task, error) {
+	trimmed := strings.TrimSpace(ref)
+	ctx := authctx.WithSuppressTaskSignal(s.ctx)
+	if tid, err := uuid.Parse(trimmed); err == nil {
+		return s.taskSvc.GetTask(ctx, s.wsID, tid)
+	}
+	if t, err := s.taskSvc.GetTaskByKey(ctx, s.wsID, strings.ToUpper(trimmed)); err == nil {
+		return t, nil
+	}
+	if projID != uuid.Nil {
+		if t, extErr := s.taskSvc.GetTaskByExternalID(ctx, s.wsID, projID, trimmed); extErr == nil {
+			return t, nil
+		}
+	}
+	return s.resolveTaskQuiet(trimmed)
+}
+
+func (s *scriptSession) ensureQuestionsReady(vm *goja.Runtime, op string) {
+	if s.questionSvc == nil {
+		s.throwErr(vm, errs.New(errs.ErrPreconditionFailed, op, "question repository is not configured"))
+	}
+}
+
+func (s *scriptSession) ensureSnapshotsReady(vm *goja.Runtime, op string) {
+	if s.snapshotMgr == nil {
+		s.throwErr(vm, errs.Validation(op, "SQLite volume snapshots are unavailable in this runtime mode (requires file-backed SQLite)"))
+	}
+}
+
+func snapshotBasename(id, filePath string) string {
+	if trimmed := strings.TrimSpace(filePath); trimmed != "" {
+		return filepath.Base(trimmed)
+	}
+	return id + ".db"
+}
+
+func snapshotJSMap(m volume.SnapshotMetadata) map[string]any {
+	return map[string]any{
+		"id":             m.ID,
+		"filename":       snapshotBasename(m.ID, m.FilePath),
+		"sizeBytes":      m.SizeBytes,
+		"checksumSha256": m.ChecksumSHA256,
+		"createdAt":      m.CreatedAt.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+func snapshotVerifyJSMap(v volume.SnapshotVerification) map[string]any {
+	return map[string]any{
+		"id":             v.ID,
+		"filename":       snapshotBasename(v.ID, v.FilePath),
+		"sizeBytes":      v.SizeBytes,
+		"expectedSha256": v.ExpectedSHA256,
+		"actualSha256":   v.ActualSHA256,
+		"checksumMatch":  v.ChecksumMatch,
+		"integrityOk":    v.IntegrityOK,
+		"valid":          v.Valid,
+		"checkedAt":      v.CheckedAt.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+func sanitizeDryRunSnapshotLabel(raw string) string {
+	cleaned := slugNonAlnum.ReplaceAllString(strings.ToLower(strings.TrimSpace(raw)), "-")
+	cleaned = strings.Trim(cleaned, "-")
+	if cleaned == "" {
+		return "manual"
+	}
+	return cleaned
+}
+
+func (s *scriptSession) newAskQuestionFn(vm *goja.Runtime, op string) func(goja.FunctionCall) goja.Value {
+	return s.hostFn(func(call goja.FunctionCall) goja.Value {
+		obj, m := argPlainObject(vm, call, 0, op)
+
+		title, hasTitle := optObjStringProp(vm, obj, m, op, "title")
+		if !hasTitle || strings.TrimSpace(title) == "" {
+			panic(vm.NewTypeError(op + ": title must be a non-empty string"))
+		}
+		ctxBody, _ := optObjStringProp(vm, obj, m, op, "context")
+		projRef, _ := optObjStringProp(vm, obj, m, op, "project")
+		objRef, _ := optObjStringProp(vm, obj, m, op, "objective")
+		taskRef, _ := optObjStringProp(vm, obj, m, op, "task")
+
+		var prioPtr *int32
+		if v, present := jsObjProp(obj, m, "priority"); present && !goja.IsNull(v) {
+			pr := parseJSQuestionPriority(vm, op, v.Export())
+			prioPtr = &pr
+		}
+
+		s.ensureQuestionsReady(vm, op)
+		p, err := s.resolveProject(projRef)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+
+		var objID *uuid.UUID
+		if trimmedObj := strings.TrimSpace(objRef); trimmedObj != "" {
+			o, oErr := s.resolveObjective(p.ID, trimmedObj)
+			if oErr != nil {
+				s.throwErr(vm, oErr)
+			}
+			objID = &o.ID
+		}
+
+		var taskID *uuid.UUID
+		if trimmedTask := strings.TrimSpace(taskRef); trimmedTask != "" {
+			t, tErr := s.resolveTaskQuietInProject(p.ID, trimmedTask)
+			if tErr != nil {
+				s.throwErr(vm, tErr)
+			}
+			taskID = &t.ID
+		}
+
+		created, err := s.questionSvc.CreateQuestion(s.ctx, question.CreateQuestionInput{
+			WorkspaceID:  s.wsID,
+			ProjectID:    p.ID,
+			ObjectiveID:  objID,
+			TaskID:       taskID,
+			Title:        strings.TrimSpace(title),
+			Context:      ctxBody,
+			PriorityRank: prioPtr,
+		})
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(s.questionMap(created))
+	})
+}
+
+func (s *scriptSession) resolveQuestion(ref string) (question.Question, error) {
+	trimmed := strings.TrimSpace(ref)
+	if id, err := uuid.Parse(trimmed); err == nil {
+		return s.questionSvc.GetQuestion(s.ctx, s.wsID, id)
+	}
+	return s.questionSvc.GetQuestionByIdentifier(s.ctx, s.wsID, trimmed)
+}
+
+func (s *scriptSession) listAllQuestions(filter question.ListQuestionsFilter) ([]question.Question, error) {
+	return s.listQuestionsWithLimit(filter, 0)
+}
+
+func (s *scriptSession) listQuestionsWithLimit(filter question.ListQuestionsFilter, maxItems int) ([]question.Question, error) {
+	if s.questionSvc == nil {
+		return nil, nil
+	}
+	const pageLimit int32 = 200
+	var out []question.Question
+	offset := filter.Offset
+	for {
+		batchLimit := pageLimit
+		if maxItems > 0 {
+			remaining := maxItems - len(out)
+			if remaining <= 0 {
+				break
+			}
+			if int32(remaining) < batchLimit {
+				batchLimit = int32(remaining)
+			}
+		}
+		pageFilter := filter
+		pageFilter.Limit = batchLimit
+		pageFilter.Offset = offset
+		page, err := s.questionSvc.ListQuestions(s.ctx, pageFilter)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page...)
+		if len(page) < int(batchLimit) {
+			break
+		}
+		if maxItems > 0 && len(out) >= maxItems {
+			break
+		}
+		offset += int32(len(page))
+	}
+	return out, nil
+}
+
+func (s *scriptSession) searchProjectQuestions(projID uuid.UUID, q language.SearchQuery) ([]map[string]any, error) {
+	if len(q.Statuses) > 0 || len(q.Tags) > 0 || q.Blocked != nil || q.Claimed != nil || q.Parent != "" || q.ExternalID != "" || q.HasMarkdownDoc != nil || q.Actor != "" {
+		return []map[string]any{}, nil
+	}
+	filter := question.ListQuestionsFilter{
+		WorkspaceID: s.wsID,
+		ProjectID:   projID,
+	}
+	if q.Objective != "" {
+		o, err := s.resolveObjective(projID, q.Objective)
+		if err != nil {
+			if errors.Is(err, errs.ErrNotFound) {
+				return []map[string]any{}, nil
+			}
+			return nil, err
+		}
+		filter.ObjectiveID = &o.ID
+	}
+	items, err := s.listAllQuestions(filter)
+	if err != nil {
+		return nil, err
+	}
+	var matched []question.Question
+	for _, it := range items {
+		if q.Priority != nil && it.PriorityRank != int32(*q.Priority) {
+			continue
+		}
+		if !q.MatchesText(it.Identifier, it.Title, it.Context, it.Answer, string(it.Status)) {
+			continue
+		}
+		matched = append(matched, it)
+	}
+	return s.buildQuestionMaps(matched, nil, nil, nil), nil
+}
+
+func (s *scriptSession) questionMap(q question.Question) map[string]any {
+	return s.buildQuestionMaps([]question.Question{q}, nil, nil, nil)[0]
+}
+
+func (s *scriptSession) buildQuestionMaps(
+	items []question.Question,
+	projKeyCache map[uuid.UUID]string,
+	objSlugCache map[uuid.UUID]string,
+	taskKeyCache map[uuid.UUID]string,
+) []map[string]any {
+	if projKeyCache == nil {
+		projKeyCache = make(map[uuid.UUID]string)
+	}
+	if objSlugCache == nil {
+		objSlugCache = make(map[uuid.UUID]string)
+	}
+	if taskKeyCache == nil {
+		taskKeyCache = make(map[uuid.UUID]string)
+	}
+	quietCtx := authctx.WithSuppressTaskSignal(s.ctx)
+	out := make([]map[string]any, 0, len(items))
+	for _, q := range items {
+		projKey, hasProj := projKeyCache[q.ProjectID]
+		if !hasProj && q.ProjectID != uuid.Nil {
+			if p, err := s.projSvc.GetProject(s.ctx, s.wsID, q.ProjectID); err == nil {
+				projKey = p.KeyPrefix
+				projKeyCache[q.ProjectID] = projKey
+			}
+		}
+
+		objSlug := ""
+		var objID any
+		if q.ObjectiveID != nil && *q.ObjectiveID != uuid.Nil {
+			objID = q.ObjectiveID.String()
+			if cached, ok := objSlugCache[*q.ObjectiveID]; ok {
+				objSlug = cached
+			} else if o, err := s.objSvc.GetObjective(s.ctx, s.wsID, *q.ObjectiveID); err == nil {
+				objSlug = o.Slug
+				objSlugCache[*q.ObjectiveID] = objSlug
+			}
+		}
+
+		taskKey := ""
+		var taskID any
+		if q.TaskID != nil && *q.TaskID != uuid.Nil {
+			taskID = q.TaskID.String()
+			if cached, ok := taskKeyCache[*q.TaskID]; ok {
+				taskKey = cached
+			} else if t, err := s.taskSvc.GetTask(quietCtx, s.wsID, *q.TaskID); err == nil {
+				taskKey = t.Key
+				taskKeyCache[*q.TaskID] = taskKey
+			}
+		}
+
+		var askedBy string
+		if q.AskedByActorID != uuid.Nil {
+			askedBy = q.AskedByActorID.String()
+		}
+		var answeredBy any
+		if q.AnsweredByActorID != nil && *q.AnsweredByActorID != uuid.Nil {
+			answeredBy = q.AnsweredByActorID.String()
+		}
+		var answeredAt any
+		if q.AnsweredAt != nil && !q.AnsweredAt.IsZero() {
+			answeredAt = q.AnsweredAt.UTC().Format(time.RFC3339Nano)
+		}
+		var createdAt, updatedAt string
+		if !q.CreatedAt.IsZero() {
+			createdAt = q.CreatedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if !q.UpdatedAt.IsZero() {
+			updatedAt = q.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		}
+
+		out = append(out, map[string]any{
+			"id":                q.ID.String(),
+			"key":               q.Identifier,
+			"identifier":        q.Identifier,
+			"sequenceNumber":    q.SequenceNumber,
+			"project":           projKey,
+			"projectId":         q.ProjectID.String(),
+			"objective":         objSlug,
+			"objectiveId":       objID,
+			"task":              taskKey,
+			"taskId":            taskID,
+			"title":             q.Title,
+			"context":           q.Context,
+			"status":            string(q.Status),
+			"priority":          int(q.PriorityRank),
+			"answer":            q.Answer,
+			"askedByActorId":    askedBy,
+			"answeredByActorId": answeredBy,
+			"answeredAt":        answeredAt,
+			"createdAt":         createdAt,
+			"updatedAt":         updatedAt,
+		})
+	}
+	return out
 }
 
 func (s *scriptSession) resolveAssigneeInput(raw string) *uuid.UUID {
@@ -2107,8 +2907,28 @@ func (s *scriptSession) searchProjectTasks(projID uuid.UUID, q language.SearchQu
 	if err != nil {
 		return nil, err
 	}
+
+	var ftsRank map[uuid.UUID]int
+	if len(all) > 0 && len(q.Terms) > 0 {
+		if ftsSearcher, ok := s.taskRepo.(db.TaskFullTextSearcher); ok {
+			ftsMatches, ftsErr := ftsSearcher.SearchTasksFullText(s.ctx, s.wsID, &projID, q.Terms, 1000)
+			if ftsErr != nil {
+				return nil, ftsErr
+			}
+			if len(ftsMatches) > 0 {
+				ftsRank = make(map[uuid.UUID]int, len(ftsMatches))
+				for idx, m := range ftsMatches {
+					if _, exists := ftsRank[m.TaskID]; !exists {
+						ftsRank[m.TaskID] = idx
+					}
+				}
+			}
+		}
+	}
+
 	var prefetched map[uuid.UUID]task.Task
-	if len(all) > 1 && (q.Actor != "" || len(q.Terms) > 0) && s.taskRepo != nil {
+	needTextFallback := len(q.Terms) > 0 && ftsRank == nil
+	if len(all) > 1 && (q.Actor != "" || needTextFallback) && s.taskRepo != nil {
 		if wsTasks, lErr := s.taskRepo.ListByWorkspace(s.ctx, s.wsID); lErr == nil {
 			prefetched = make(map[uuid.UUID]task.Task, len(wsTasks))
 			for _, wt := range wsTasks {
@@ -2116,7 +2936,12 @@ func (s *scriptSession) searchProjectTasks(projID uuid.UUID, q language.SearchQu
 			}
 		}
 	}
-	out := make([]map[string]any, 0, len(all))
+
+	type rankedSummary struct {
+		rank int
+		row  map[string]any
+	}
+	ranked := make([]rankedSummary, 0, len(all))
 	for _, it := range all {
 		if len(q.Statuses) > 0 && !slices.Contains(q.Statuses, it.Status) {
 			continue
@@ -2163,26 +2988,44 @@ func (s *scriptSession) searchProjectTasks(projID uuid.UUID, q language.SearchQu
 				continue
 			}
 		}
+		rank := 0
 		if len(q.Terms) > 0 {
-			full, hasFull := s.lookupFullTask(it.ID, prefetched)
-			var commentText string
-			if cms, cErr := s.taskSvc.ListComments(s.ctx, s.wsID, it.ID, 20); cErr == nil {
-				var cb strings.Builder
-				for _, cm := range cms {
-					cb.WriteString(cm.Body)
-					cb.WriteByte('\n')
-				}
-				commentText = cb.String()
-			}
-			if hasFull {
-				if !q.MatchesText(it.Key, it.ExternalID, it.Title, full.Description, strings.Join(full.AcceptanceCriteriaCopy(), " "), strings.Join(it.Tags, " "), commentText) {
+			if ftsRank != nil {
+				r, matched := ftsRank[it.ID]
+				if !matched {
 					continue
 				}
-			} else if !q.MatchesText(it.Key, it.ExternalID, it.Title, strings.Join(it.Tags, " ")) {
-				continue
+				rank = r
+			} else {
+				full, hasFull := s.lookupFullTask(it.ID, prefetched)
+				var commentText string
+				if cms, cErr := s.taskSvc.ListComments(s.ctx, s.wsID, it.ID, 20); cErr == nil {
+					var cb strings.Builder
+					for _, cm := range cms {
+						cb.WriteString(cm.Body)
+						cb.WriteByte('\n')
+					}
+					commentText = cb.String()
+				}
+				if hasFull {
+					if !q.MatchesText(it.Key, it.ExternalID, it.Title, full.Description, strings.Join(full.AcceptanceCriteriaCopy(), " "), strings.Join(it.Tags, " "), commentText) {
+						continue
+					}
+				} else if !q.MatchesText(it.Key, it.ExternalID, it.Title, strings.Join(it.Tags, " ")) {
+					continue
+				}
 			}
 		}
-		out = append(out, summaryMap(it))
+		ranked = append(ranked, rankedSummary{rank: rank, row: summaryMap(it)})
+	}
+	if ftsRank != nil && len(ranked) > 1 {
+		slices.SortStableFunc(ranked, func(a, b rankedSummary) int {
+			return cmp.Compare(a.rank, b.rank)
+		})
+	}
+	out := make([]map[string]any, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.row
 	}
 	return out, nil
 }
@@ -2668,6 +3511,114 @@ func requireJSStringArg(vm *goja.Runtime, call goja.FunctionCall, idx int, fnNam
 		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string", fnName, paramName)))
 	}
 	return s
+}
+
+func requireNonEmptyStringArg(vm *goja.Runtime, call goja.FunctionCall, idx int, fnName, paramName string) string {
+	s := strings.TrimSpace(requireJSStringArg(vm, call, idx, fnName, paramName))
+	if s == "" {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must not be empty", fnName, paramName)))
+	}
+	return s
+}
+
+func optStrictStringArg(vm *goja.Runtime, call goja.FunctionCall, idx int, fnName, paramName string) string {
+	if idx < 0 || idx >= len(call.Arguments) || goja.IsUndefined(call.Arguments[idx]) || goja.IsNull(call.Arguments[idx]) {
+		return ""
+	}
+	s, ok := call.Arguments[idx].Export().(string)
+	if !ok {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string", fnName, paramName)))
+	}
+	return strings.TrimSpace(s)
+}
+
+func argPlainObject(vm *goja.Runtime, call goja.FunctionCall, idx int, fnName string) (*goja.Object, map[string]any) {
+	if idx < 0 || idx >= len(call.Arguments) || goja.IsUndefined(call.Arguments[idx]) || goja.IsNull(call.Arguments[idx]) {
+		panic(vm.NewTypeError(fnName + ": expected options object argument"))
+	}
+	m, ok := call.Arguments[idx].Export().(map[string]any)
+	if !ok {
+		panic(vm.NewTypeError(fnName + ": expected plain object argument"))
+	}
+	return call.Arguments[idx].ToObject(vm), m
+}
+
+func jsObjProp(obj *goja.Object, own map[string]any, key string) (goja.Value, bool) {
+	if obj == nil || own == nil {
+		return nil, false
+	}
+	if _, exists := own[key]; !exists {
+		return nil, false
+	}
+	v := obj.Get(key)
+	if v == nil || goja.IsUndefined(v) {
+		return nil, false
+	}
+	return v, true
+}
+
+func optObjStringProp(vm *goja.Runtime, obj *goja.Object, own map[string]any, fnName, key string) (string, bool) {
+	v, present := jsObjProp(obj, own, key)
+	if !present || goja.IsNull(v) {
+		return "", false
+	}
+	s, ok := v.Export().(string)
+	if !ok {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string", fnName, key)))
+	}
+	return s, true
+}
+
+func optObjIntProp(vm *goja.Runtime, obj *goja.Object, own map[string]any, fnName, key string) (int, bool) {
+	v, present := jsObjProp(obj, own, key)
+	if !present || goja.IsNull(v) {
+		return 0, false
+	}
+	return parseNonNegativeJSIntValue(vm, v.Export(), fnName, key), true
+}
+
+func parseNonNegativeJSIntValue(vm *goja.Runtime, raw any, fnName, key string) int {
+	switch n := raw.(type) {
+	case int64:
+		if n < 0 {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a non-negative integer", fnName, key)))
+		}
+		return int(n)
+	case int:
+		if n < 0 {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a non-negative integer", fnName, key)))
+		}
+		return n
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < 0 {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a non-negative integer", fnName, key)))
+		}
+		return int(n)
+	default:
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a non-negative integer", fnName, key)))
+	}
+}
+
+func parseJSQuestionPriority(vm *goja.Runtime, fnName string, raw any) int32 {
+	switch v := raw.(type) {
+	case string:
+		if p, ok := language.NormalizePriorityToken(v); ok {
+			return int32(p)
+		}
+	case int64:
+		if v >= 0 && v <= 4 {
+			return int32(v)
+		}
+	case int:
+		if v >= 0 && v <= 4 {
+			return int32(v)
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v && v >= 0 && v <= 4 {
+			return int32(v)
+		}
+	}
+	panic(vm.NewTypeError(fmt.Sprintf("%s: priority must be 0..4 or one of none, urgent, high, medium, low", fnName)))
 }
 
 func firstNonEmpty(vals ...string) string {

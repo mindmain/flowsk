@@ -6,8 +6,11 @@ package codemode_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,9 +19,11 @@ import (
 	"github.com/mindmain/flowsk/internal/adapter/codemode"
 	"github.com/mindmain/flowsk/internal/adapter/db/sqlite"
 	"github.com/mindmain/flowsk/internal/adapter/mdstore"
+	"github.com/mindmain/flowsk/internal/adapter/volume"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 )
@@ -82,6 +87,7 @@ func setupCodeModeTestEnv(t *testing.T) (*codemode.Engine, *sqlite.Adapter, cont
 		ProjectRepo:   adapter.ProjectRepository(),
 		ObjectiveRepo: adapter.ObjectiveRepository(),
 		TaskRepo:      adapter.TaskRepository(),
+		QuestionRepo:  adapter.QuestionRepository(),
 	})
 	return eng, adapter, authCtx, wsID, proj.ID
 }
@@ -262,6 +268,7 @@ func TestCodeModeEngine_MarkdownDocsAndGoalsLifecycle(t *testing.T) {
 		ProjectRepo:   adapter.ProjectRepository(),
 		ObjectiveRepo: adapter.ObjectiveRepository(),
 		TaskRepo:      adapter.TaskRepository(),
+		QuestionRepo:  adapter.QuestionRepository(),
 		MarkdownStore: store,
 	})
 
@@ -723,6 +730,7 @@ func TestCodeModeEngine_GoalAndProjectMarkdownBundles(t *testing.T) {
 		ProjectRepo:   adapter.ProjectRepository(),
 		ObjectiveRepo: adapter.ObjectiveRepository(),
 		TaskRepo:      adapter.TaskRepository(),
+		QuestionRepo:  adapter.QuestionRepository(),
 		MarkdownStore: store,
 	})
 
@@ -820,5 +828,754 @@ func TestCodeModeEngine_GoalAndProjectMarkdownBundles(t *testing.T) {
 	projMD, _ := m["projMD"].(string)
 	if !strings.Contains(projMD, "# Project Blueprint: CORE") || !strings.Contains(projMD, "Unscoped Project Tasks") || !strings.Contains(projMD, "Taskfile.yml") {
 		t.Fatalf("expected project bundle markdown to include goals and unscoped tasks, got:\n%s", projMD)
+	}
+}
+
+// TestCodeModeEngine_QuestionsLifecycleAndValidation verifies the full
+// `flowsk.questions` JavaScript SDK (`ask`, `create`, `get`, `list`, `update`,
+// `answer`, `reopen`, `dismiss`, `delete`), `DryRun` rollback, mid-script error
+// rollback, `TypeError` argument validation, multi-project resolution, and
+// `flowsk.search` integration.
+func TestCodeModeEngine_QuestionsLifecycleAndValidation(t *testing.T) {
+	t.Parallel()
+	eng, adapter, ctx, wsID, projID := setupCodeModeTestEnv(t)
+
+	// 1. Validate TypeError on missing or invalid arguments (both uncaught and JS instanceof TypeError).
+	badScripts := []string{
+		`return flowsk.questions.ask();`,
+		`return flowsk.questions.ask("not-an-object");`,
+		`return flowsk.questions.ask({});`,
+		`return flowsk.questions.ask({ title: "   " });`,
+		`return flowsk.questions.ask({ title: 123 });`,
+		`return flowsk.questions.ask({ title: "Valid", context: 42 });`,
+		`return flowsk.questions.ask({ title: "Valid", priority: "invalid" });`,
+		`return flowsk.questions.ask({ title: "Valid", priority: 9 });`,
+		`return flowsk.questions.get();`,
+		`return flowsk.questions.get("");`,
+		`return flowsk.questions.get(42);`,
+		`return flowsk.questions.list(123);`,
+		`return flowsk.questions.list("open");`,
+		`return flowsk.questions.list({ status: "bogus" });`,
+		`return flowsk.questions.list({ limit: -1 });`,
+		`return flowsk.questions.list({ limit: "2" });`,
+		`return flowsk.questions.update("CORE-Q1");`,
+		`return flowsk.questions.update("CORE-Q1", "bad");`,
+		`return flowsk.questions.update("CORE-Q1", { title: "" });`,
+		`return flowsk.questions.update("CORE-Q1", { priority: null });`,
+		`return flowsk.questions.update("CORE-Q1", { objective: 123 });`,
+		`return flowsk.questions.update("CORE-Q1", { task: 123 });`,
+		`return flowsk.questions.answer("CORE-Q1");`,
+		`return flowsk.questions.answer("CORE-Q1", "");`,
+		`return flowsk.questions.answer("CORE-Q1", 123);`,
+		`return flowsk.questions.reopen();`,
+		`return flowsk.questions.reopen("CORE-Q1", 123);`,
+		`return flowsk.questions.dismiss();`,
+		`return flowsk.questions.dismiss("CORE-Q1", 123);`,
+		`return flowsk.questions.delete();`,
+		`return flowsk.questions.delete("");`,
+		`return flowsk.questions.delete(123);`,
+	}
+	for _, s := range badScripts {
+		_, err := eng.Execute(ctx, codemode.ExecuteInput{
+			WorkspaceID:      wsID,
+			DefaultProjectID: &projID,
+			Script:           s,
+		})
+		if !errors.Is(err, errs.ErrValidation) || !strings.Contains(err.Error(), "TypeError") {
+			t.Fatalf("expected ErrValidation wrapping TypeError for %q, got: %v", s, err)
+		}
+
+		// Verify JS try/catch sees a genuine JavaScript TypeError instance.
+		jsCheck, jsErr := eng.Execute(ctx, codemode.ExecuteInput{
+			WorkspaceID:      wsID,
+			DefaultProjectID: &projID,
+			Script:           fmt.Sprintf(`try { %s } catch (e) { return e instanceof TypeError; } return false;`, s),
+		})
+		if jsErr != nil || jsCheck.Value != true {
+			t.Fatalf("expected JS instanceof TypeError for %q, got val=%v err=%v", s, jsCheck.Value, jsErr)
+		}
+	}
+
+	// 2. End-to-end committed lifecycle workflow.
+	res, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script: `
+			const g = flowsk.goals.create({
+				title: "Auth Hardening",
+				slug: "auth-hardening",
+				priority: "urgent"
+			});
+			const t1 = flowsk.tasks.create({
+				title: "Implement refresh rotation",
+				objective: g.slug,
+				priority: "high"
+			});
+			const q1 = flowsk.questions.ask({
+				title: "Clarify refresh token grace window",
+				context: "Should old refresh tokens expire immediately or after 60s?",
+				priority: "urgent",
+				objective: g.slug,
+				task: t1.key
+			});
+			const q2 = flowsk.questions.create({
+				title: "Support hardware WebAuthn keys?",
+				priority: 0,
+				objective: g.id
+			});
+			const q3 = flowsk.questions.ask({
+				title: "Temporary question to delete",
+				priority: "low",
+				task: t1.id
+			});
+
+			const gotByKey = flowsk.questions.get(q1.key.toLowerCase());
+			const gotByID = flowsk.questions.get(q1.id);
+
+			// Update title, context, priority; clear task via "" and objective via null while ignoring undefined.
+			const updatedQ1 = flowsk.questions.update(q1.key, {
+				title: "Clarify refresh token rotation grace window",
+				priority: "high",
+				objective: undefined,
+				task: ""
+			});
+			const reattachedQ1 = flowsk.questions.update(q1.key, {
+				task: t1.key,
+				objective: null
+			});
+			const finalLinkedQ1 = flowsk.questions.update(q1.key, {
+				objective: g.slug
+			});
+
+			const openBefore = flowsk.questions.list({ objective: g.slug, status: "open" });
+			const byTask = flowsk.questions.list({ task: t1.key });
+			const byQuery = flowsk.questions.list({ query: "grace window" });
+			const limited = flowsk.questions.list({ limit: 1 });
+			const zeroLimit = flowsk.questions.list({ limit: 0 });
+
+			const answeredQ1 = flowsk.questions.answer(q1.key, "Allow a 60s clock-skew grace window.");
+			const reopenedQ1 = flowsk.questions.reopen(q1.key, "Need mobile offline behavior too");
+			const reansweredQ1 = flowsk.questions.answer(q1.id, "60s online, force re-auth offline.");
+			const dismissedQ2 = flowsk.questions.dismiss(q2.key, "Deferred to v2 milestone");
+			const deletedQ3 = flowsk.questions.delete(q3.key);
+
+			let missingAfterDelete = false;
+			try {
+				flowsk.questions.get(q3.key);
+			} catch (ignored) {
+				missingAfterDelete = true;
+			}
+
+			const searchAll = flowsk.search("rotation");
+			const searchTaskOnly = flowsk.search("state:ready");
+
+			const webProj = flowsk.projects.create({ key: "WEB", name: "Web Console" });
+			const webQ = flowsk.questions.ask({
+				title: "SSR hydration boundary strategy",
+				project: "WEB",
+				priority: "medium"
+			});
+
+			return {
+				q1Key: q1.key,
+				q1Priority: q1.priority,
+				q2Priority: q2.priority,
+				gotKeyMatch: gotByKey.id === q1.id && gotByID.key === q1.key,
+				clearedTaskKeepObj: updatedQ1.task === "" && updatedQ1.objective === g.slug && updatedQ1.priority === 2,
+				clearedObjKeepTask: reattachedQ1.objective === "" && reattachedQ1.task === t1.key,
+				reattachedObj: finalLinkedQ1.objective === g.slug,
+				openBeforeCount: openBefore.length,
+				byTaskCount: byTask.length,
+				byQueryKey: byQuery.length === 1 ? byQuery[0].key : "",
+				limitedLen: limited.length,
+				zeroLimitLen: zeroLimit.length,
+				answeredStatus: answeredQ1.status,
+				answeredHasAt: answeredQ1.answeredAt !== null,
+				reopenedStatus: reopenedQ1.status,
+				reopenedHasNote: reopenedQ1.context.includes("Need mobile offline behavior too"),
+				reopenedClearedAnswer: reopenedQ1.answer === "" && reopenedQ1.answeredAt === null,
+				reansweredStatus: reansweredQ1.status,
+				dismissedStatus: dismissedQ2.status,
+				dismissedReason: dismissedQ2.answer,
+				deletedOk: deletedQ3.deleted === true && deletedQ3.key === q3.key,
+				missingAfterDelete,
+				searchQuestionsCount: (searchAll.questions || []).length,
+				searchTaskOnlyQuestionsCount: (searchTaskOnly.questions || []).length,
+				webQKey: webQ.key,
+				webQProj: webQ.project,
+				webProjID: webProj.id
+			};
+		`,
+	})
+	if err != nil {
+		t.Fatalf("Execute questions lifecycle failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	for _, boolField := range []string{
+		"gotKeyMatch", "clearedTaskKeepObj", "clearedObjKeepTask", "reattachedObj",
+		"answeredHasAt", "reopenedHasNote", "reopenedClearedAnswer",
+		"deletedOk", "missingAfterDelete",
+	} {
+		if m[boolField] != true {
+			t.Fatalf("expected %s=true, got %+v", boolField, m)
+		}
+	}
+	if m["q1Key"] != "CORE-Q1" || m["q1Priority"] != int64(1) || m["q2Priority"] != int64(0) {
+		t.Fatalf("unexpected created question fields: %+v", m)
+	}
+	if m["openBeforeCount"] != int64(2) || m["byTaskCount"] != int64(2) || m["byQueryKey"] != "CORE-Q1" ||
+		m["limitedLen"] != int64(1) || m["zeroLimitLen"] != int64(0) {
+		t.Fatalf("unexpected list/filter counts: %+v", m)
+	}
+	if m["answeredStatus"] != "answered" || m["reopenedStatus"] != "open" ||
+		m["reansweredStatus"] != "answered" || m["dismissedStatus"] != "dismissed" ||
+		m["dismissedReason"] != "Deferred to v2 milestone" {
+		t.Fatalf("unexpected transition statuses: %+v", m)
+	}
+	if m["searchQuestionsCount"] != int64(1) || m["searchTaskOnlyQuestionsCount"] != int64(0) {
+		t.Fatalf("unexpected flowsk.search question results: %+v", m)
+	}
+	if m["webQKey"] != "WEB-Q1" || m["webQProj"] != "WEB" {
+		t.Fatalf("unexpected multi-project question result: %+v", m)
+	}
+
+	// 3. Verify omitted project without DefaultProjectID errors when multiple projects exist.
+	_, multiProjErr := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID: wsID,
+		Script:      `return flowsk.questions.ask({ title: "Ambiguous project question" });`,
+	})
+	if !errors.Is(multiProjErr, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation when workspace has multiple projects and no defaultProjectID, got: %v", multiProjErr)
+	}
+
+	// 4. Verify DryRun rollback and mid-script throw rollback leave question state untouched.
+	qSvc := question.NewService(adapter.QuestionRepository(), adapter.TxManager())
+	beforeList, err := qSvc.ListQuestions(ctx, question.ListQuestionsFilter{WorkspaceID: wsID, ProjectID: projID, Limit: 100})
+	if err != nil {
+		t.Fatalf("ListQuestions before DryRun: %v", err)
+	}
+
+	dryRes, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		DryRun:           true,
+		Script: `
+			const dq = flowsk.questions.ask({ title: "DryRun question", priority: "urgent" });
+			flowsk.questions.answer(dq.key, "Simulated answer");
+			flowsk.questions.dismiss("CORE-Q1", "Simulated dismiss");
+			return dq.key;
+		`,
+	})
+	if err != nil {
+		t.Fatalf("DryRun failed: %v", err)
+	}
+	if dryRes.Committed || !dryRes.DryRun || dryRes.Mutations != 3 {
+		t.Fatalf("unexpected DryRun metadata: %+v", dryRes)
+	}
+
+	_, throwErr := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script: `
+			flowsk.questions.ask({ title: "Should roll back on throw" });
+			throw new Error("mid-script abort");
+		`,
+	})
+	if throwErr == nil {
+		t.Fatal("expected error from mid-script throw")
+	}
+
+	afterList, err := qSvc.ListQuestions(ctx, question.ListQuestionsFilter{WorkspaceID: wsID, ProjectID: projID, Limit: 100})
+	if err != nil {
+		t.Fatalf("ListQuestions after rollback: %v", err)
+	}
+	if len(afterList) != len(beforeList) {
+		t.Fatalf("expected question count %d after DryRun/error rollback, got %d", len(beforeList), len(afterList))
+	}
+	coreQ1, err := qSvc.GetQuestionByIdentifier(ctx, wsID, "CORE-Q1")
+	if err != nil || coreQ1.Status != question.StatusAnswered {
+		t.Fatalf("expected CORE-Q1 to remain StatusAnswered after DryRun dismiss rollback, got status=%v err=%v", coreQ1.Status, err)
+	}
+}
+
+// TestCodeModeEngine_BundlesIncludeAndExcludeQuestions verifies that
+// `flowsk.goals.bundle` and `flowsk.projects.bundle` include open and answered
+// questions by default (omitting dismissed questions from Markdown) and suppress
+// question sections when `{ includeQuestions: false }` is passed.
+func TestCodeModeEngine_BundlesIncludeAndExcludeQuestions(t *testing.T) {
+	t.Parallel()
+	eng, _, ctx, wsID, projID := setupCodeModeTestEnv(t)
+
+	res, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script: `
+			const g = flowsk.goals.create({
+				title: "Question Bundle Integration",
+				slug: "question-bundle-integration",
+				priority: 1
+			});
+			const t1 = flowsk.tasks.create({
+				title: "Add bundle sections",
+				objective: g.slug,
+				priority: 1
+			});
+			const qOpenGoal = flowsk.questions.ask({
+				title: "Should dismissed questions appear in summary?",
+				context: "Evaluating signal-to-noise in composed bundles.",
+				objective: g.slug,
+				task: t1.key,
+				priority: "urgent"
+			});
+			const qAnsGoal = flowsk.questions.ask({
+				title: "Where should Open Questions render?",
+				context: "Before or after Task Execution Map?",
+				objective: g.slug,
+				task: t1.key,
+				priority: "high"
+			});
+			flowsk.questions.answer(qAnsGoal.key, "Render before Task Execution Map so agents see decisions first.");
+
+			const qDismissedGoal = flowsk.questions.ask({
+				title: "Obsolete question on legacy API",
+				objective: g.slug
+			});
+			flowsk.questions.dismiss(qDismissedGoal.key, "Superseded");
+
+			const qProjectOpen = flowsk.questions.ask({
+				title: "Project-wide CI concurrency limit?",
+				context: "Not tied to a single goal.",
+				priority: "medium"
+			});
+
+			const goalDefault = flowsk.goals.bundle(g.slug);
+			const goalNoQ = flowsk.goals.bundle(g.slug, { includeQuestions: false });
+			const projDefault = flowsk.projects.bundle();
+			const projNoQ = flowsk.projects.bundle({ includeQuestions: false });
+
+			return {
+				goalDefaultQuestionsLen: goalDefault.questions.length,
+				goalDefaultOpenCount: goalDefault.openQuestionsCount,
+				goalDefaultMD: goalDefault.markdown,
+				goalNoQQuestionsLen: goalNoQ.questions.length,
+				goalNoQOpenCount: goalNoQ.openQuestionsCount,
+				goalNoQMD: goalNoQ.markdown,
+				projDefaultQuestionsLen: projDefault.questions.length,
+				projDefaultOpenCount: projDefault.openQuestionsCount,
+				projDefaultMD: projDefault.markdown,
+				projNoQQuestionsLen: projNoQ.questions.length,
+				projNoQOpenCount: projNoQ.openQuestionsCount,
+				projNoQMD: projNoQ.markdown,
+				openGoalKey: qOpenGoal.key,
+				ansGoalKey: qAnsGoal.key,
+				dismissedKey: qDismissedGoal.key,
+				projOpenKey: qProjectOpen.key
+			};
+		`,
+	})
+	if err != nil {
+		t.Fatalf("Execute bundle questions workflow failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	if m["goalDefaultQuestionsLen"] != int64(3) || m["goalDefaultOpenCount"] != int64(1) {
+		t.Fatalf("unexpected goal default question counts: %+v", m)
+	}
+	if m["goalNoQQuestionsLen"] != int64(0) || m["goalNoQOpenCount"] != int64(0) {
+		t.Fatalf("unexpected goal includeQuestions=false counts: %+v", m)
+	}
+	if m["projDefaultQuestionsLen"] != int64(4) || m["projDefaultOpenCount"] != int64(2) {
+		t.Fatalf("unexpected project default question counts: %+v", m)
+	}
+	if m["projNoQQuestionsLen"] != int64(0) || m["projNoQOpenCount"] != int64(0) {
+		t.Fatalf("unexpected project includeQuestions=false counts: %+v", m)
+	}
+
+	goalMD, _ := m["goalDefaultMD"].(string)
+	for _, want := range []string{
+		"## Open Questions",
+		"Should dismissed questions appear in summary?",
+		"Evaluating signal-to-noise in composed bundles.",
+		"## Answered Questions & Decisions",
+		"Where should Open Questions render?",
+		"Render before Task Execution Map so agents see decisions first.",
+	} {
+		if !strings.Contains(goalMD, want) {
+			t.Fatalf("expected %q in goalDefaultMD, got:\n%s", want, goalMD)
+		}
+	}
+	for _, unwanted := range []string{
+		"Obsolete question on legacy API",
+		"Project-wide CI concurrency limit?",
+	} {
+		if strings.Contains(goalMD, unwanted) {
+			t.Fatalf("did not expect %q in goalDefaultMD, got:\n%s", unwanted, goalMD)
+		}
+	}
+
+	goalNoQMD, _ := m["goalNoQMD"].(string)
+	if strings.Contains(goalNoQMD, "## Open Questions") || strings.Contains(goalNoQMD, "## Answered Questions & Decisions") {
+		t.Fatalf("expected includeQuestions=false to omit question sections from goal bundle, got:\n%s", goalNoQMD)
+	}
+
+	projMD, _ := m["projDefaultMD"].(string)
+	for _, want := range []string{
+		"## Open Questions",
+		"Should dismissed questions appear in summary?",
+		"Project-wide CI concurrency limit?",
+		"## Answered Questions & Decisions",
+		"Render before Task Execution Map so agents see decisions first.",
+	} {
+		if !strings.Contains(projMD, want) {
+			t.Fatalf("expected %q in projDefaultMD, got:\n%s", want, projMD)
+		}
+	}
+	if strings.Contains(projMD, "Obsolete question on legacy API") {
+		t.Fatalf("did not expect dismissed question in projDefaultMD, got:\n%s", projMD)
+	}
+
+	projNoQMD, _ := m["projNoQMD"].(string)
+	if strings.Contains(projNoQMD, "## Open Questions") || strings.Contains(projNoQMD, "## Answered Questions & Decisions") {
+		t.Fatalf("expected includeQuestions=false to omit question sections from project bundle, got:\n%s", projNoQMD)
+	}
+}
+
+type testSnapshotBridge struct {
+	vol           *volume.Adapter
+	beforeRestore func(context.Context) error
+}
+
+func (b *testSnapshotBridge) CreateSnapshot(ctx context.Context, label string) (volume.SnapshotMetadata, error) {
+	return b.vol.Snapshots().CreateSnapshot(ctx, label)
+}
+
+func (b *testSnapshotBridge) ListSnapshots(ctx context.Context) ([]volume.SnapshotMetadata, error) {
+	return b.vol.Snapshots().ListSnapshots(ctx)
+}
+
+func (b *testSnapshotBridge) VerifySnapshot(ctx context.Context, snapshotID string) (volume.SnapshotVerification, error) {
+	return b.vol.Snapshots().VerifySnapshot(ctx, snapshotID)
+}
+
+func (b *testSnapshotBridge) RestoreSnapshot(ctx context.Context, snapshotID string) (volume.SnapshotRestoreResult, error) {
+	return b.vol.Snapshots().RestoreSnapshot(ctx, snapshotID)
+}
+
+func (b *testSnapshotBridge) PruneSnapshots(ctx context.Context, keepLatest int) (int, error) {
+	return b.vol.Snapshots().PruneSnapshots(ctx, keepLatest)
+}
+
+func (b *testSnapshotBridge) BeforeRestore(ctx context.Context) error {
+	if b.beforeRestore != nil {
+		return b.beforeRestore(ctx)
+	}
+	return nil
+}
+
+// TestCodeModeEngine_SnapshotsCreateListVerifyRestorePruneAndDryRun verifies
+// `flowsk.snapshots.*` end-to-end against a real file-backed SQLite WAL DB,
+// DryRun non-mutation guarantees, BeforeRestore lifecycle ordering, ACID throw
+// safety, and zero host path leakage in JS outputs.
+func TestCodeModeEngine_SnapshotsCreateListVerifyRestorePruneAndDryRun(t *testing.T) {
+	t.Parallel()
+
+	// 1. Without SnapshotManager (in-memory DB), flowsk.snapshots.* rejects cleanly.
+	memEng, _, memCtx, memWS, memProj := setupCodeModeTestEnv(t)
+	if _, err := memEng.Execute(memCtx, codemode.ExecuteInput{
+		WorkspaceID:      memWS,
+		DefaultProjectID: &memProj,
+		Script:           `return flowsk.snapshots.list();`,
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation when SnapshotManager is nil, got %v", err)
+	}
+
+	// 2. Real file-backed SQLite + SharedVolumeAdapter setup.
+	volRoot := filepath.Join(t.TempDir(), "flowsk-vol")
+	dbPath := filepath.Join(volRoot, "flowsk.db")
+	adapter, err := sqlite.NewAdapter(sqlite.Config{
+		FilePath:    dbPath,
+		EnableWAL:   true,
+		ForeignKeys: true,
+		BusyTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("sqlite.NewAdapter: %v", err)
+	}
+	closedByTest := false
+	t.Cleanup(func() {
+		if !closedByTest {
+			_ = adapter.Close()
+		}
+	})
+
+	ctx := context.Background()
+	if _, err := adapter.Migrations().Up(ctx); err != nil {
+		t.Fatalf("migrations up: %v", err)
+	}
+
+	vol, err := volume.NewSharedVolumeAdapterWithDB(volRoot, dbPath)
+	if err != nil {
+		t.Fatalf("NewSharedVolumeAdapterWithDB: %v", err)
+	}
+	if _, err := vol.EnsureLayout(ctx); err != nil {
+		t.Fatalf("EnsureLayout: %v", err)
+	}
+
+	wsSvc := workspace.NewService(adapter.WorkspaceRepository(), adapter.TxManager())
+	projSvc := project.NewService(adapter.ProjectRepository(), adapter.TxManager())
+	actorID := uuid.New()
+	authCtx := authctx.WithIdentity(ctx, authctx.Identity{
+		WorkspaceID: uuid.New(),
+		ActorID:     actorID,
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "snap-agent",
+	})
+	ws, err := wsSvc.CreateWorkspace(authCtx, workspace.CreateWorkspaceInput{Slug: "default", Name: "Default"})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	authCtx = authctx.WithIdentity(ctx, authctx.Identity{
+		WorkspaceID: ws.ID,
+		ActorID:     actorID,
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "snap-agent",
+	})
+	proj, err := projSvc.CreateProject(authCtx, project.CreateProjectInput{
+		WorkspaceID: ws.ID,
+		Slug:        "core",
+		KeyPrefix:   "CORE",
+		Name:        "Core",
+	})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	beforeRestoreCalls := 0
+	bridge := &testSnapshotBridge{
+		vol: vol,
+		beforeRestore: func(context.Context) error {
+			beforeRestoreCalls++
+			closedByTest = true
+			return adapter.Close()
+		},
+	}
+
+	eng := codemode.NewEngine(codemode.Dependencies{
+		TxManager:       adapter.TxManager(),
+		ProjectRepo:     adapter.ProjectRepository(),
+		ObjectiveRepo:   adapter.ObjectiveRepository(),
+		TaskRepo:        adapter.TaskRepository(),
+		QuestionRepo:    adapter.QuestionRepository(),
+		SnapshotManager: bridge,
+	})
+
+	// Seed baseline task CORE-1.
+	if _, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script:           `return flowsk.tasks.create({ title: "Baseline Before Snapshot" }).key;`,
+	}); err != nil {
+		t.Fatalf("create baseline task: %v", err)
+	}
+
+	// Create 2 snapshots + verify + list via Code Mode.
+	snapRes, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script: `
+			const s1 = flowsk.snapshots.create("baseline");
+			const s2 = flowsk.snapshots.create("second");
+			const all = flowsk.snapshots.list();
+			const ver = flowsk.snapshots.verify(s1.id);
+			return { s1, s2, all, ver };
+		`,
+	})
+	if err != nil {
+		t.Fatalf("snapshot create/list/verify failed: %v", err)
+	}
+	rawJSON, err := json.Marshal(snapRes.Value)
+	if err != nil {
+		t.Fatalf("marshal snapRes.Value: %v", err)
+	}
+	if strings.Contains(string(rawJSON), volRoot) || strings.Contains(snapRes.Summary, volRoot) {
+		t.Fatalf("host filesystem path leaked in flowsk.snapshots output!\njson=%s\nsummary=%s", string(rawJSON), snapRes.Summary)
+	}
+
+	var parsed struct {
+		S1 struct {
+			ID             string `json:"id"`
+			Filename       string `json:"filename"`
+			SizeBytes      int64  `json:"sizeBytes"`
+			ChecksumSHA256 string `json:"checksumSha256"`
+		} `json:"s1"`
+		S2 struct {
+			ID string `json:"id"`
+		} `json:"s2"`
+		All []map[string]any `json:"all"`
+		Ver struct {
+			Valid         bool `json:"valid"`
+			ChecksumMatch bool `json:"checksumMatch"`
+			IntegrityOK   bool `json:"integrityOk"`
+		} `json:"ver"`
+	}
+	if err := json.Unmarshal(rawJSON, &parsed); err != nil {
+		t.Fatalf("unmarshal parsed snapshot result: %v", err)
+	}
+	if parsed.S1.ID == "" || !strings.HasSuffix(parsed.S1.Filename, ".db") || strings.ContainsAny(parsed.S1.Filename, `/\`) {
+		t.Fatalf("expected basename filename only, got %+v", parsed.S1)
+	}
+	if len(parsed.All) != 2 || !parsed.Ver.Valid || !parsed.Ver.ChecksumMatch || !parsed.Ver.IntegrityOK {
+		t.Fatalf("unexpected snapshot list/verify result: %+v", parsed)
+	}
+
+	// DryRun create/restore/prune must not mutate snapshots on disk or call BeforeRestore.
+	dryRes, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		DryRun:           true,
+		Script: fmt.Sprintf(`
+			const simCreate = flowsk.snapshots.create("sim");
+			const simRestore = flowsk.snapshots.restore(%q);
+			const simPrune = flowsk.snapshots.prune(1);
+			return { simCreate, simRestore, simPrune };
+		`, parsed.S1.ID),
+	})
+	if err != nil {
+		t.Fatalf("DryRun snapshots failed: %v", err)
+	}
+	dryJSON, _ := json.Marshal(dryRes.Value)
+	if strings.Contains(string(dryJSON), volRoot) || !strings.Contains(string(dryJSON), `"dryRun":true`) {
+		t.Fatalf("unexpected DryRun snapshot response: %s", string(dryJSON))
+	}
+	if beforeRestoreCalls != 0 {
+		t.Fatalf("DryRun must not invoke BeforeRestore, got %d calls", beforeRestoreCalls)
+	}
+	onDiskAfterDry, err := vol.Snapshots().ListSnapshots(ctx)
+	if err != nil || len(onDiskAfterDry) != 2 {
+		t.Fatalf("DryRun mutated disk snapshots: len=%d err=%v", len(onDiskAfterDry), err)
+	}
+
+	// Prune down to 1 snapshot (removes s2 or older; wait: create both fast so verify s1 survives or keep=1?
+	// Let's keep=1 -> note s1 and s2 were created close together; verify which survived before creating post-task).
+	pruneRes, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script:           `return flowsk.snapshots.prune(1);`,
+	})
+	if err != nil {
+		t.Fatalf("prune failed: %v", err)
+	}
+	pruneJSON, _ := json.Marshal(pruneRes.Value)
+	if !strings.Contains(string(pruneJSON), `"removed":1`) {
+		t.Fatalf("expected removed=1 from prune(1), got %s", string(pruneJSON))
+	}
+	surviving, err := vol.Snapshots().ListSnapshots(ctx)
+	if err != nil || len(surviving) != 1 {
+		t.Fatalf("expected 1 surviving snapshot, got %d err=%v", len(surviving), err)
+	}
+	snapID := surviving[0].ID
+
+	// Reject negative keepLatest cleanly.
+	if _, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script:           `return flowsk.snapshots.prune(-1);`,
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for negative prune keepLatest, got %v", err)
+	}
+
+	// Create post-snapshot task CORE-2.
+	if _, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script:           `return flowsk.tasks.create({ title: "After Snapshot Ephemeral" }).key;`,
+	}); err != nil {
+		t.Fatalf("create post-snapshot task: %v", err)
+	}
+
+	// If a script calls restore() and then throws, ACID rollback must abort restore!
+	if _, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script: fmt.Sprintf(`
+			flowsk.snapshots.restore(%q);
+			throw new Error("abort before restore");
+		`, snapID),
+	}); err == nil {
+		t.Fatal("expected error when JS script throws after restore")
+	}
+	if beforeRestoreCalls != 0 {
+		t.Fatalf("rolled-back script must not invoke BeforeRestore, got %d", beforeRestoreCalls)
+	}
+
+	// Corrupt a copy snapshot and confirm verify returns valid=false & restore throws ErrValidation.
+	corruptID := "corrupt-snap-test"
+	if err := os.WriteFile(filepath.Join(vol.Layout().SnapshotsDir, corruptID+".db"), []byte("corrupt-bytes"), 0o600); err != nil {
+		t.Fatalf("write corrupt snap: %v", err)
+	}
+	corruptRes, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script:           fmt.Sprintf(`return flowsk.snapshots.verify(%q);`, corruptID),
+	})
+	if err != nil {
+		t.Fatalf("verify corrupt snap failed unexpectedly: %v", err)
+	}
+	corruptJSON, _ := json.Marshal(corruptRes.Value)
+	if !strings.Contains(string(corruptJSON), `"valid":false`) || !strings.Contains(string(corruptJSON), `"integrityOk":false`) {
+		t.Fatalf("expected valid=false & integrityOk=false, got %s", string(corruptJSON))
+	}
+	if _, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script:           fmt.Sprintf(`return flowsk.snapshots.restore(%q);`, corruptID),
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected restore of corrupt snapshot to fail with ErrValidation, got %v", err)
+	}
+
+	// Live restore of valid snapID via Code Mode -> invokes BeforeRestore + RestoreSnapshot.
+	restoreOut, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script:           fmt.Sprintf(`return flowsk.snapshots.restore(%q);`, snapID),
+	})
+	if err != nil {
+		t.Fatalf("live restore via Code Mode failed: %v", err)
+	}
+	restoreJSON, _ := json.Marshal(restoreOut.Value)
+	if strings.Contains(string(restoreJSON), volRoot) || !strings.Contains(string(restoreJSON), `"scheduled":true`) {
+		t.Fatalf("unexpected live restore response: %s", string(restoreJSON))
+	}
+	if beforeRestoreCalls != 1 {
+		t.Fatalf("expected BeforeRestore called once, got %d", beforeRestoreCalls)
+	}
+
+	// Reopen DB on dbPath and verify CORE-1 exists and CORE-2 is gone!
+	reopened, err := sqlite.NewAdapter(sqlite.Config{
+		FilePath:    dbPath,
+		EnableWAL:   true,
+		ForeignKeys: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen restored sqlite: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	reopenedEng := codemode.NewEngine(codemode.Dependencies{
+		TxManager:     reopened.TxManager(),
+		ProjectRepo:   reopened.ProjectRepository(),
+		ObjectiveRepo: reopened.ObjectiveRepository(),
+		TaskRepo:      reopened.TaskRepository(),
+		QuestionRepo:  reopened.QuestionRepository(),
+	})
+	postRestoreCheck, err := reopenedEng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script:           `return flowsk.tasks.list().map(t => t.key);`,
+	})
+	if err != nil {
+		t.Fatalf("query restored tasks: %v", err)
+	}
+	if !strings.Contains(postRestoreCheck.Summary, "CORE-1") || strings.Contains(postRestoreCheck.Summary, "CORE-2") {
+		t.Fatalf("expected only CORE-1 after snapshot restore, got: %s", postRestoreCheck.Summary)
 	}
 }

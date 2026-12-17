@@ -104,6 +104,27 @@ type ProjectBinding struct {
 	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
+type Question struct {
+	ID                uuid.UUID  `json:"id"`
+	WorkspaceID       uuid.UUID  `json:"workspace_id"`
+	ProjectID         uuid.UUID  `json:"project_id"`
+	ObjectiveID       *uuid.UUID `json:"objective_id"`
+	TaskID            *uuid.UUID `json:"task_id"`
+	SequenceNumber    int64      `json:"sequence_number"`
+	Identifier        string     `json:"identifier"`
+	Title             string     `json:"title"`
+	Context           string     `json:"context"`
+	Status            string     `json:"status"`
+	PriorityRank      int32      `json:"priority_rank"`
+	Answer            string     `json:"answer"`
+	AskedByActorID    *uuid.UUID `json:"asked_by_actor_id"`
+	AnsweredByActorID *uuid.UUID `json:"answered_by_actor_id"`
+	AnsweredAt        *time.Time `json:"answered_at"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+	DeletedAt         *time.Time `json:"deleted_at"`
+}
+
 type Task struct {
 	ID                 uuid.UUID  `json:"id"`
 	WorkspaceID        uuid.UUID  `json:"workspace_id"`

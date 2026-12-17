@@ -165,67 +165,105 @@ message Label {
 service ProjectService {
   // CreateProject creates a new project inside a workspace and optionally seeds
   // standard Linear-style workflow states (Triage, Backlog, Todo, In Progress, Done, Canceled).
+  // Authorization: requires authenticated actor_id belonging to workspace_id; rejects host paths.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate slug/key_prefix).
   rpc CreateProject(CreateProjectRequest) returns (CreateProjectResponse);
 
   // GetProject fetches a project by UUID within the caller's workspace.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetProject(GetProjectRequest) returns (GetProjectResponse);
 
   // GetProjectBySlug fetches a project by its workspace-unique slug.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetProjectBySlug(GetProjectBySlugRequest) returns (GetProjectBySlugResponse);
 
   // ListProjects lists projects in a workspace with optional status filtering and pagination.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
   rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
 
   // UpdateProject modifies mutable project metadata (slug, name, description, status).
+  // Authorization: requires authenticated actor_id belonging to workspace_id; rejects host paths.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (slug collision).
   rpc UpdateProject(UpdateProjectRequest) returns (UpdateProjectResponse);
 
   // ArchiveProject transitions a project to PROJECT_STATUS_ARCHIVED without losing task history.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
   rpc ArchiveProject(ArchiveProjectRequest) returns (ArchiveProjectResponse);
 
   // DeleteProject permanently deletes a project and its dependent workflow states,
   // labels, objectives, and tasks within the workspace.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
   rpc DeleteProject(DeleteProjectRequest) returns (DeleteProjectResponse);
 
   // CreateWorkflowState adds a custom workflow state column to a project.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate state name).
   rpc CreateWorkflowState(CreateWorkflowStateRequest) returns (CreateWorkflowStateResponse);
 
   // ListWorkflowStates returns all workflow states configured for a project ordered by position.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc ListWorkflowStates(ListWorkflowStatesRequest) returns (ListWorkflowStatesResponse);
 
   // UpdateWorkflowState updates the name, category, color, ordering, or default flag of a state.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate state name).
   rpc UpdateWorkflowState(UpdateWorkflowStateRequest) returns (UpdateWorkflowStateResponse);
 
   // CreateLabel creates a new classification label within a project.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS (duplicate label name).
   rpc CreateLabel(CreateLabelRequest) returns (CreateLabelResponse);
 
   // ListLabels lists all classification labels defined for a project.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc ListLabels(ListLabelsRequest) returns (ListLabelsResponse);
 
   // DeleteLabel removes a label from a project and detaches it from associated tasks.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc DeleteLabel(DeleteLabelRequest) returns (DeleteLabelResponse);
 
   // BindSubproject links a child sub-project under a macro/parent project within
   // the multi-binding project DAG (rejecting cycles and host filesystem paths).
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT (self-binding or host path), UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (cycle detected).
   rpc BindSubproject(BindSubprojectRequest) returns (BindSubprojectResponse);
 
   // UnbindSubproject removes only the parent->child binding edge without deleting
   // either project or its tasks.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc UnbindSubproject(UnbindSubprojectRequest) returns (UnbindSubprojectResponse);
 
   // ListProjectBindings lists parent->child sub-project bindings in a workspace,
   // optionally filtered by parent_project_id or child_project_id.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
   rpc ListProjectBindings(ListProjectBindingsRequest) returns (ListProjectBindingsResponse);
 
   // GetProjectMarkdown retrieves the optional extended Markdown document (`<project_id>.md`)
   // associated with a project in Flowsk's global storage directory.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc GetProjectMarkdown(GetProjectMarkdownRequest) returns (GetProjectMarkdownResponse);
 
   // PutProjectMarkdown creates or updates the extended Markdown document (`<project_id>.md`)
   // associated with a project and marks has_markdown_doc true.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc PutProjectMarkdown(PutProjectMarkdownRequest) returns (PutProjectMarkdownResponse);
 
   // DeleteProjectMarkdown deletes the extended Markdown document (`<project_id>.md`)
   // associated with a project and marks has_markdown_doc false.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
   rpc DeleteProjectMarkdown(DeleteProjectMarkdownRequest) returns (DeleteProjectMarkdownResponse);
 }
 
@@ -555,8 +593,8 @@ message ProjectBinding {
   string child_project_id = 4 [(buf.validate.field).string.uuid = true];
   // Optional relative subpath inside the parent repository (e.g., "apps/web"); never an absolute host path.
   string scope_subpath = 5 [(buf.validate.field).string.max_len = 256];
-  // Optional actor UUID that created the binding.
-  string created_by_actor_id = 6;
+  // Optional actor UUID that created the binding (empty string or valid UUID).
+  string created_by_actor_id = 6 [(buf.validate.field).string.pattern = "^$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"];
   // UTC timestamp when the binding was created.
   google.protobuf.Timestamp created_at = 7;
   // UTC timestamp when the binding was last updated.

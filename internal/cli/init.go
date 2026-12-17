@@ -67,6 +67,14 @@ writing any files inside your repository:
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("init context canceled: %w", err)
 			}
+			explicitKey := ""
+			if len(args) == 1 {
+				rawKey := strings.TrimSpace(args[0])
+				if rawKey == "" || strings.Contains(rawKey, "/") || strings.Contains(rawKey, string(filepath.Separator)) {
+					return fmt.Errorf("invalid project key %q: must be a logical key, never a filesystem path", args[0])
+				}
+				explicitKey = deriveProjectKey(rawKey)
+			}
 			if client == nil || localPaths == nil {
 				return ErrNotImplemented
 			}
@@ -117,15 +125,6 @@ writing any files inside your repository:
 			projByKey := make(map[string]ProjectView, len(existingProjsRes.Items))
 			for _, p := range existingProjsRes.Items {
 				projByKey[strings.ToUpper(p.Key)] = p
-			}
-
-			explicitKey := ""
-			if len(args) == 1 {
-				rawKey := strings.TrimSpace(args[0])
-				if rawKey == "" || strings.Contains(rawKey, "/") || strings.Contains(rawKey, string(filepath.Separator)) {
-					return fmt.Errorf("invalid project key %q: must be a logical key, never a filesystem path", args[0])
-				}
-				explicitKey = deriveProjectKey(rawKey)
 			}
 
 			var (

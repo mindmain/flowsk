@@ -133,6 +133,20 @@ func TestCodeModeSDKCatalogAndSpecCompleteness(t *testing.T) {
 		"flowsk.tasks.getDoc",
 		"flowsk.tasks.setDoc",
 		"flowsk.tasks.deleteDoc",
+		"flowsk.questions.ask",
+		"flowsk.questions.create",
+		"flowsk.questions.get",
+		"flowsk.questions.list",
+		"flowsk.questions.update",
+		"flowsk.questions.answer",
+		"flowsk.questions.reopen",
+		"flowsk.questions.dismiss",
+		"flowsk.questions.delete",
+		"flowsk.snapshots.create",
+		"flowsk.snapshots.list",
+		"flowsk.snapshots.verify",
+		"flowsk.snapshots.restore",
+		"flowsk.snapshots.prune",
 	}
 
 	catalog := language.CodeModeSDKCatalog()
@@ -142,6 +156,11 @@ func TestCodeModeSDKCatalogAndSpecCompleteness(t *testing.T) {
 	}
 
 	tsSpec := language.CodeModeTypeScriptSpec()
+	for _, token := range []string{"questions: {", "includeQuestions?: boolean", "snapshots: {"} {
+		if !strings.Contains(tsSpec, token) {
+			t.Errorf("CodeModeTypeScriptSpec() missing token %q", token)
+		}
+	}
 	for _, m := range wantMethods {
 		if !catalogSet[m] {
 			t.Errorf("CodeModeSDKCatalog() missing method %q", m)
@@ -150,6 +169,68 @@ func TestCodeModeSDKCatalogAndSpecCompleteness(t *testing.T) {
 		shortMethod := parts[len(parts)-1] + "("
 		if !strings.Contains(tsSpec, shortMethod) {
 			t.Errorf("CodeModeTypeScriptSpec() missing method signature %q for %q", shortMethod, m)
+		}
+	}
+}
+
+// TestSearchCodeModeSDK_QuestionsDiscovery verifies that progressive SDK
+// discovery finds all flowsk.questions.* methods via free-text queries.
+func TestSearchCodeModeSDK_QuestionsDiscovery(t *testing.T) {
+	t.Parallel()
+
+	hits := language.SearchCodeModeSDK("questions")
+	hitNames := make(map[string]bool, len(hits))
+	for _, h := range hits {
+		hitNames[h.Name] = true
+	}
+	for _, want := range []string{
+		"flowsk.questions.ask",
+		"flowsk.questions.create",
+		"flowsk.questions.get",
+		"flowsk.questions.list",
+		"flowsk.questions.update",
+		"flowsk.questions.answer",
+		"flowsk.questions.reopen",
+		"flowsk.questions.dismiss",
+		"flowsk.questions.delete",
+	} {
+		if !hitNames[want] {
+			t.Errorf("SearchCodeModeSDK(\"questions\") missing %q", want)
+		}
+	}
+
+	reopenHits := language.SearchCodeModeSDK("reopen")
+	foundReopen := false
+	for _, h := range reopenHits {
+		if h.Name == "flowsk.questions.reopen" {
+			foundReopen = true
+			break
+		}
+	}
+	if !foundReopen {
+		t.Fatalf("expected flowsk.questions.reopen in SearchCodeModeSDK(\"reopen\"), got %+v", reopenHits)
+	}
+}
+
+// TestSearchCodeModeSDK_SnapshotsDiscovery verifies that progressive SDK
+// discovery finds all five flowsk.snapshots.* methods for "snapshot" queries.
+func TestSearchCodeModeSDK_SnapshotsDiscovery(t *testing.T) {
+	t.Parallel()
+
+	hits := language.SearchCodeModeSDK("snapshot")
+	hitNames := make(map[string]bool, len(hits))
+	for _, h := range hits {
+		hitNames[h.Name] = true
+	}
+	for _, want := range []string{
+		"flowsk.snapshots.create",
+		"flowsk.snapshots.list",
+		"flowsk.snapshots.verify",
+		"flowsk.snapshots.restore",
+		"flowsk.snapshots.prune",
+	} {
+		if !hitNames[want] {
+			t.Errorf("SearchCodeModeSDK(\"snapshot\") missing %q", want)
 		}
 	}
 }

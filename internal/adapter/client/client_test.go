@@ -15,6 +15,8 @@ import (
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
 
+	questionpb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
+	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	workspacepb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/client"
@@ -52,22 +54,61 @@ func (h *stubWorkspaceHandler) capturedHeaders() http.Header {
 	return h.lastHeaders.Clone()
 }
 
+type stubQuestionHandler struct {
+	flowsk_question_pbconnect.UnimplementedQuestionServiceHandler
+
+	mu          sync.Mutex
+	lastHeaders http.Header
+}
+
+func (h *stubQuestionHandler) GetQuestion(
+	_ context.Context,
+	req *connect.Request[questionpb.GetQuestionRequest],
+) (*connect.Response[questionpb.GetQuestionResponse], error) {
+	h.mu.Lock()
+	h.lastHeaders = req.Header().Clone()
+	h.mu.Unlock()
+
+	return connect.NewResponse(&questionpb.GetQuestionResponse{
+		Question: &questionpb.Question{
+			Id:             req.Msg.GetQuestionId(),
+			WorkspaceId:    req.Msg.GetWorkspaceId(),
+			Identifier:     "FLW-Q1",
+			SequenceNumber: 1,
+			Title:          "Should QuestionService route through ConnectRPC?",
+			Status:         questionpb.QuestionStatus_QUESTION_STATUS_OPEN,
+			PriorityRank:   1,
+			AskedByActorId: req.Msg.GetActorId(),
+		},
+	}), nil
+}
+
+func (h *stubQuestionHandler) capturedHeaders() http.Header {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lastHeaders.Clone()
+}
+
 // TestProvider_ClientsAndHeaderInjectionLiveRoundtrip verifies that NewProvider
-// initializes all 6 ConnectRPC service clients, injects configured X-Flowsk-* and
+// initializes all 7 ConnectRPC service clients, injects configured X-Flowsk-* and
 // Authorization Bearer headers, and executes live RPC roundtrips against httptest.NewServer.
 func TestProvider_ClientsAndHeaderInjectionLiveRoundtrip(t *testing.T) {
 	t.Parallel()
 
 	handler := &stubWorkspaceHandler{}
+	qHandler := &stubQuestionHandler{}
 	mux := http.NewServeMux()
 	path, h := flowsk_workspace_pbconnect.NewWorkspaceServiceHandler(handler)
 	mux.Handle(path, h)
+	qPath, qH := flowsk_question_pbconnect.NewQuestionServiceHandler(qHandler)
+	mux.Handle(qPath, qH)
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
 	wsID := uuid.New().String()
 	actorID := uuid.New().String()
+	questionID := uuid.New().String()
 
 	provider := client.NewProvider(client.Config{
 		BaseURL:     srv.URL + "/",
@@ -87,9 +128,16 @@ func TestProvider_ClientsAndHeaderInjectionLiveRoundtrip(t *testing.T) {
 		provider.ProjectClient() == nil ||
 		provider.ObjectiveClient() == nil ||
 		provider.TaskClient() == nil ||
+		provider.QuestionClient() == nil ||
 		provider.LanguageClient() == nil ||
 		provider.AuditClient() == nil {
-		t.Fatal("expected all 6 ConnectRPC service clients initialized non-nil")
+		t.Fatal("expected all 7 ConnectRPC service clients initialized non-nil")
+	}
+
+	var qp client.QuestionClientProvider = provider
+	var cp client.ClientProvider = provider
+	if qp.QuestionClient() == nil || cp.QuestionClient() == nil {
+		t.Fatal("expected QuestionClientProvider and ClientProvider to return non-nil QuestionClient")
 	}
 
 	resp, err := provider.WorkspaceClient().GetWorkspace(
@@ -103,39 +151,63 @@ func TestProvider_ClientsAndHeaderInjectionLiveRoundtrip(t *testing.T) {
 		t.Fatalf("unexpected workspace slug: %q", resp.Msg.GetWorkspace().GetSlug())
 	}
 
-	gotHeaders := handler.capturedHeaders()
-	if got := gotHeaders.Get(client.HeaderWorkspaceID); got != wsID {
-		t.Fatalf("expected %s=%q, got %q", client.HeaderWorkspaceID, wsID, got)
+	qResp, err := provider.QuestionClient().GetQuestion(
+		context.Background(),
+		connect.NewRequest(&questionpb.GetQuestionRequest{
+			WorkspaceId: wsID,
+			ActorId:     actorID,
+			QuestionId:  questionID,
+		}),
+	)
+	if err != nil {
+		t.Fatalf("live GetQuestion roundtrip failed: %v", err)
 	}
-	if got := gotHeaders.Get(client.HeaderActorID); got != actorID {
-		t.Fatalf("expected %s=%q, got %q", client.HeaderActorID, actorID, got)
+	if qResp.Msg.GetQuestion().GetIdentifier() != "FLW-Q1" {
+		t.Fatalf("unexpected question identifier: %q", qResp.Msg.GetQuestion().GetIdentifier())
 	}
-	if got := gotHeaders.Get(client.HeaderActorKind); got != "agent" {
-		t.Fatalf("expected %s=%q, got %q", client.HeaderActorKind, "agent", got)
-	}
-	if got := gotHeaders.Get(client.HeaderActorHandle); got != "agent-alpha" {
-		t.Fatalf("expected %s=%q, got %q", client.HeaderActorHandle, "agent-alpha", got)
-	}
-	if got := gotHeaders.Get(client.HeaderAuthorization); got != "Bearer secret-rpc-token-123" {
-		t.Fatalf("expected %s=%q, got %q", client.HeaderAuthorization, "Bearer secret-rpc-token-123", got)
+
+	for svc, gotHeaders := range map[string]http.Header{
+		"WorkspaceService": handler.capturedHeaders(),
+		"QuestionService":  qHandler.capturedHeaders(),
+	} {
+		if got := gotHeaders.Get(client.HeaderWorkspaceID); got != wsID {
+			t.Fatalf("%s: expected %s=%q, got %q", svc, client.HeaderWorkspaceID, wsID, got)
+		}
+		if got := gotHeaders.Get(client.HeaderActorID); got != actorID {
+			t.Fatalf("%s: expected %s=%q, got %q", svc, client.HeaderActorID, actorID, got)
+		}
+		if got := gotHeaders.Get(client.HeaderActorKind); got != "agent" {
+			t.Fatalf("%s: expected %s=%q, got %q", svc, client.HeaderActorKind, "agent", got)
+		}
+		if got := gotHeaders.Get(client.HeaderActorHandle); got != "agent-alpha" {
+			t.Fatalf("%s: expected %s=%q, got %q", svc, client.HeaderActorHandle, "agent-alpha", got)
+		}
+		if got := gotHeaders.Get(client.HeaderAuthorization); got != "Bearer secret-rpc-token-123" {
+			t.Fatalf("%s: expected %s=%q, got %q", svc, client.HeaderAuthorization, "Bearer secret-rpc-token-123", got)
+		}
 	}
 }
 
 // TestProvider_AuthCtxIdentityPropagation verifies that an authctx.Identity
-// bound on context.Context propagates X-Flowsk-* headers on outbound calls.
+// bound on context.Context propagates X-Flowsk-* headers on outbound calls
+// across both WorkspaceClient and QuestionClient.
 func TestProvider_AuthCtxIdentityPropagation(t *testing.T) {
 	t.Parallel()
 
 	handler := &stubWorkspaceHandler{}
+	qHandler := &stubQuestionHandler{}
 	mux := http.NewServeMux()
 	path, h := flowsk_workspace_pbconnect.NewWorkspaceServiceHandler(handler)
 	mux.Handle(path, h)
+	qPath, qH := flowsk_question_pbconnect.NewQuestionServiceHandler(qHandler)
+	mux.Handle(qPath, qH)
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
 	provider := client.NewProvider(client.Config{
 		BaseURL:    srv.URL,
+		AuthToken:  "Bearer ctx-token-abc",
 		HTTPClient: srv.Client(),
 	})
 
@@ -155,18 +227,37 @@ func TestProvider_AuthCtxIdentityPropagation(t *testing.T) {
 		t.Fatalf("GetWorkspace with authctx.Identity failed: %v", err)
 	}
 
-	gotHeaders := handler.capturedHeaders()
-	if got := gotHeaders.Get(client.HeaderWorkspaceID); got != id.WorkspaceID.String() {
-		t.Fatalf("expected context WorkspaceID %q, got %q", id.WorkspaceID, got)
+	_, err = provider.QuestionClient().GetQuestion(
+		ctx,
+		connect.NewRequest(&questionpb.GetQuestionRequest{
+			WorkspaceId: id.WorkspaceID.String(),
+			ActorId:     id.ActorID.String(),
+			QuestionId:  uuid.New().String(),
+		}),
+	)
+	if err != nil {
+		t.Fatalf("GetQuestion with authctx.Identity failed: %v", err)
 	}
-	if got := gotHeaders.Get(client.HeaderActorID); got != id.ActorID.String() {
-		t.Fatalf("expected context ActorID %q, got %q", id.ActorID, got)
-	}
-	if got := gotHeaders.Get(client.HeaderActorKind); got != "human" {
-		t.Fatalf("expected context ActorKind %q, got %q", "human", got)
-	}
-	if got := gotHeaders.Get(client.HeaderActorHandle); got != "mario" {
-		t.Fatalf("expected context ActorHandle %q, got %q", "mario", got)
+
+	for svc, gotHeaders := range map[string]http.Header{
+		"WorkspaceService": handler.capturedHeaders(),
+		"QuestionService":  qHandler.capturedHeaders(),
+	} {
+		if got := gotHeaders.Get(client.HeaderWorkspaceID); got != id.WorkspaceID.String() {
+			t.Fatalf("%s: expected context WorkspaceID %q, got %q", svc, id.WorkspaceID, got)
+		}
+		if got := gotHeaders.Get(client.HeaderActorID); got != id.ActorID.String() {
+			t.Fatalf("%s: expected context ActorID %q, got %q", svc, id.ActorID, got)
+		}
+		if got := gotHeaders.Get(client.HeaderActorKind); got != "human" {
+			t.Fatalf("%s: expected context ActorKind %q, got %q", svc, "human", got)
+		}
+		if got := gotHeaders.Get(client.HeaderActorHandle); got != "mario" {
+			t.Fatalf("%s: expected context ActorHandle %q, got %q", svc, "mario", got)
+		}
+		if got := gotHeaders.Get(client.HeaderAuthorization); got != "Bearer ctx-token-abc" {
+			t.Fatalf("%s: expected Authorization %q, got %q", svc, "Bearer ctx-token-abc", got)
+		}
 	}
 }
 
