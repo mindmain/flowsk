@@ -475,6 +475,9 @@ func TestUpgradeSnapshotRollbackAndPreservesPostgres(t *testing.T) {
 	var failPull atomic.Bool
 	execMock := &mockCommandExecutor{
 		runFn: func(_ context.Context, _ string, _ []string, _ string, args ...string) (string, string, error) {
+			if slices.Equal(args, []string{"compose", "ps", "-a", "--format", "json"}) {
+				return `{"Name":"flowsk-sqlstack-server","Service":"flowsk","State":"running","Health":"healthy","Image":"ghcr.io/mindmain/flowsk:v1.2.0"}` + "\n", "", nil
+			}
 			if len(args) >= 3 && args[0] == "compose" && args[1] == "exec" {
 				return "snapshot 20261217T100000Z-pre-upgrade size=8192 sha256=deadbeef1234 file=snap.db\n", "", nil
 			}
@@ -576,6 +579,260 @@ func TestUpgradeSnapshotRollbackAndPreservesPostgres(t *testing.T) {
 	if !strings.Contains(string(pgYAMLAfter), "ghcr.io/mindmain/flowsk:v1.3.0") || !strings.Contains(string(pgYAMLAfter), "postgres:17-alpine") {
 		t.Fatalf("expected flowsk updated and postgres:17-alpine preserved:\n%s", string(pgYAMLAfter))
 	}
+}
+
+func TestUpgradeAlreadyLatestForceAndStoppedSQLite(t *testing.T) {
+	ghcrSrv := newTestGHCRServer(t, []string{"v1.3.0", "v1.2.0"}, map[string]int{
+		"v1.2.0": http.StatusOK,
+		"v1.3.0": http.StatusOK,
+	})
+	defer ghcrSrv.Close()
+
+	appSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+		case "/api/ui-config":
+			_ = json.NewEncoder(w).Encode(map[string]string{"instanceId": "inst-up-force"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer appSrv.Close()
+	port := appSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	regClient := registry.NewClient(registry.Config{
+		HTTPClient:    ghcrSrv.Client(),
+		GHCRBase:      ghcrSrv.URL,
+		GHCRTokenBase: ghcrSrv.URL,
+	})
+
+	t.Run("alreadyLatest without Force short-circuits with zero docker commands", func(t *testing.T) {
+		flowskHome := filepath.Join(t.TempDir(), ".flowsk")
+		seedMgr := dockerctl.NewManager(dockerctl.Config{
+			FlowskHome:   flowskHome,
+			Executor:     &mockCommandExecutor{},
+			Registry:     regClient,
+			PortChecker:  mockPortChecker{},
+			HTTPClient:   appSrv.Client(),
+			PollTimeout:  2 * time.Second,
+			PollInterval: 10 * time.Millisecond,
+		})
+		if _, err := seedMgr.Install(context.Background(), dockerctl.InstallOptions{
+			Profile:  "latest",
+			Tag:      "v1.3.0",
+			Port:     port,
+			DBDriver: "sqlite",
+		}); err != nil {
+			t.Fatalf("seed latest: %v", err)
+		}
+
+		composeDir := filepath.Join(flowskHome, "docker", "latest")
+		composeBefore, err := os.ReadFile(filepath.Join(composeDir, "docker-compose.yml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		envBefore, err := os.ReadFile(filepath.Join(composeDir, ".env"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		upgradeExec := &mockCommandExecutor{}
+		mgr := dockerctl.NewManager(dockerctl.Config{
+			FlowskHome:   flowskHome,
+			Executor:     upgradeExec,
+			Registry:     regClient,
+			PortChecker:  mockPortChecker{},
+			HTTPClient:   appSrv.Client(),
+			PollTimeout:  2 * time.Second,
+			PollInterval: 10 * time.Millisecond,
+		})
+
+		res, err := mgr.Upgrade(context.Background(), dockerctl.UpgradeOptions{
+			Profile:                "latest",
+			ComposeDir:             composeDir,
+			TakePreUpgradeSnapshot: true,
+		})
+		if err != nil {
+			t.Fatalf("Upgrade(alreadyLatest): %v", err)
+		}
+		if !res.AlreadyLatest || res.PreviousTag != "v1.3.0" || res.NewTag != "v1.3.0" || res.SnapshotID != "" || res.DBDriver != "sqlite" {
+			t.Fatalf("unexpected UpgradeResult: %+v", res)
+		}
+		if len(upgradeExec.Calls()) != 0 {
+			t.Fatalf("expected zero docker commands on alreadyLatest without Force, got %+v", upgradeExec.Calls())
+		}
+
+		composeAfter, err := os.ReadFile(filepath.Join(composeDir, "docker-compose.yml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		envAfter, err := os.ReadFile(filepath.Join(composeDir, ".env"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(composeAfter) != string(composeBefore) || string(envAfter) != string(envBefore) {
+			t.Fatal("expected docker-compose.yml and .env to remain untouched on alreadyLatest short-circuit")
+		}
+	})
+
+	t.Run("alreadyLatest with Force executes full upgrade", func(t *testing.T) {
+		flowskHome := filepath.Join(t.TempDir(), ".flowsk")
+		seedMgr := dockerctl.NewManager(dockerctl.Config{
+			FlowskHome:   flowskHome,
+			Executor:     &mockCommandExecutor{},
+			Registry:     regClient,
+			PortChecker:  mockPortChecker{},
+			HTTPClient:   appSrv.Client(),
+			PollTimeout:  2 * time.Second,
+			PollInterval: 10 * time.Millisecond,
+		})
+		if _, err := seedMgr.Install(context.Background(), dockerctl.InstallOptions{
+			Profile:  "forced",
+			Tag:      "v1.3.0",
+			Port:     port,
+			DBDriver: "sqlite",
+		}); err != nil {
+			t.Fatalf("seed forced: %v", err)
+		}
+
+		upgradeExec := &mockCommandExecutor{
+			runFn: func(_ context.Context, _ string, _ []string, _ string, args ...string) (string, string, error) {
+				if slices.Equal(args, []string{"compose", "ps", "-a", "--format", "json"}) {
+					return `{"Name":"flowsk-forced-server","Service":"flowsk","State":"running","Health":"healthy","Image":"ghcr.io/mindmain/flowsk:v1.3.0"}` + "\n", "", nil
+				}
+				if len(args) >= 3 && args[0] == "compose" && args[1] == "exec" {
+					return "snapshot 20261217T100001Z-pre-upgrade size=4096 sha256=abcdef123456 file=snap.db\n", "", nil
+				}
+				return "", "", nil
+			},
+		}
+		mgr := dockerctl.NewManager(dockerctl.Config{
+			FlowskHome:   flowskHome,
+			Executor:     upgradeExec,
+			Registry:     regClient,
+			PortChecker:  mockPortChecker{},
+			HTTPClient:   appSrv.Client(),
+			PollTimeout:  2 * time.Second,
+			PollInterval: 10 * time.Millisecond,
+		})
+
+		composeDir := filepath.Join(flowskHome, "docker", "forced")
+		res, err := mgr.Upgrade(context.Background(), dockerctl.UpgradeOptions{
+			Profile:                "forced",
+			ComposeDir:             composeDir,
+			NewTag:                 "v1.3.0",
+			TakePreUpgradeSnapshot: true,
+			Force:                  true,
+		})
+		if err != nil {
+			t.Fatalf("Upgrade(Force): %v", err)
+		}
+		if !res.AlreadyLatest || res.NewTag != "v1.3.0" || res.SnapshotID != "20261217T100001Z-pre-upgrade" || res.InstanceID != "inst-up-force" {
+			t.Fatalf("unexpected forced UpgradeResult: %+v", res)
+		}
+
+		calls := upgradeExec.Calls()
+		var sawExec, sawPull, sawUp bool
+		for _, c := range calls {
+			if len(c.Args) >= 2 && c.Args[0] == "compose" && c.Args[1] == "exec" {
+				sawExec = true
+			}
+			if slices.Equal(c.Args, []string{"compose", "pull"}) {
+				sawPull = true
+			}
+			if slices.Equal(c.Args, []string{"compose", "up", "-d", "--wait"}) {
+				sawUp = true
+			}
+		}
+		if !sawExec || !sawPull || !sawUp {
+			t.Fatalf("expected compose exec, pull, and up calls under Force=true, got %+v", calls)
+		}
+	})
+
+	t.Run("stopped SQLite container skips pre-upgrade snapshot cleanly", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			psStdout string
+		}{
+			{
+				name:     "exited container",
+				psStdout: `{"Name":"flowsk-stopped-server","Service":"flowsk","State":"exited","Health":"","Image":"ghcr.io/mindmain/flowsk:v1.2.0"}` + "\n",
+			},
+			{
+				name:     "absent container",
+				psStdout: "",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				flowskHome := filepath.Join(t.TempDir(), ".flowsk")
+				seedMgr := dockerctl.NewManager(dockerctl.Config{
+					FlowskHome:   flowskHome,
+					Executor:     &mockCommandExecutor{},
+					Registry:     regClient,
+					PortChecker:  mockPortChecker{},
+					HTTPClient:   appSrv.Client(),
+					PollTimeout:  2 * time.Second,
+					PollInterval: 10 * time.Millisecond,
+				})
+				if _, err := seedMgr.Install(context.Background(), dockerctl.InstallOptions{
+					Profile:  "stopped",
+					Tag:      "v1.2.0",
+					Port:     port,
+					DBDriver: "sqlite",
+				}); err != nil {
+					t.Fatalf("seed stopped: %v", err)
+				}
+
+				upgradeExec := &mockCommandExecutor{
+					runFn: func(_ context.Context, _ string, _ []string, _ string, args ...string) (string, string, error) {
+						if slices.Equal(args, []string{"compose", "ps", "-a", "--format", "json"}) {
+							return tc.psStdout, "", nil
+						}
+						if len(args) >= 2 && args[0] == "compose" && args[1] == "exec" {
+							return "", "container is not running", errors.New("exit status 1")
+						}
+						return "", "", nil
+					},
+				}
+				mgr := dockerctl.NewManager(dockerctl.Config{
+					FlowskHome:   flowskHome,
+					Executor:     upgradeExec,
+					Registry:     regClient,
+					PortChecker:  mockPortChecker{},
+					HTTPClient:   appSrv.Client(),
+					PollTimeout:  2 * time.Second,
+					PollInterval: 10 * time.Millisecond,
+				})
+
+				composeDir := filepath.Join(flowskHome, "docker", "stopped")
+				res, err := mgr.Upgrade(context.Background(), dockerctl.UpgradeOptions{
+					Profile:                "stopped",
+					ComposeDir:             composeDir,
+					NewTag:                 "v1.3.0",
+					TakePreUpgradeSnapshot: true,
+				})
+				if err != nil {
+					t.Fatalf("Upgrade(stopped SQLite): %v", err)
+				}
+				if res.SnapshotID != "" || res.PreviousTag != "v1.2.0" || res.NewTag != "v1.3.0" {
+					t.Fatalf("unexpected UpgradeResult for stopped SQLite: %+v", res)
+				}
+				for _, c := range upgradeExec.Calls() {
+					if len(c.Args) >= 2 && c.Args[0] == "compose" && c.Args[1] == "exec" {
+						t.Fatalf("expected no docker compose exec on stopped container, got %+v", upgradeExec.Calls())
+					}
+				}
+				composeAfter, err := os.ReadFile(filepath.Join(composeDir, "docker-compose.yml"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(composeAfter), "ghcr.io/mindmain/flowsk:v1.3.0") {
+					t.Fatalf("expected compose file updated to v1.3.0, got:\n%s", string(composeAfter))
+				}
+			})
+		}
+	})
 }
 
 func TestStartStopStatusListImagesAndRemove(t *testing.T) {

@@ -249,6 +249,10 @@ type UpgradeOptions struct {
 	// prior to upgrading when DBDriver is "sqlite".
 	TakePreUpgradeSnapshot bool `json:"take_pre_upgrade_snapshot,omitempty"`
 
+	// Force runs the upgrade (snapshot, manifest rewrite, pull, recreate, and health probe)
+	// even when PreviousTag already matches the resolved target tag.
+	Force bool `json:"force,omitempty"`
+
 	// LocalImage skips GHCR registry verification and `docker compose pull` when true.
 	LocalImage bool `json:"local_image,omitempty"`
 
@@ -667,23 +671,42 @@ func (m *Manager) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResu
 		}, nil
 	}
 
+	if alreadyLatest && !opts.Force {
+		return UpgradeResult{
+			Profile:       profile,
+			ComposeDir:    composeDir,
+			Image:         currentImage,
+			PreviousTag:   previousTag,
+			NewTag:        targetTag,
+			DBDriver:      dbDriver,
+			ServerURL:     serverURL,
+			AlreadyLatest: true,
+		}, nil
+	}
+
 	if err := m.ensureDockerReady(ctx); err != nil {
 		return UpgradeResult{}, err
 	}
 
 	snapshotID := ""
 	if opts.TakePreUpgradeSnapshot && dbDriver == "sqlite" {
-		stdout, stderr, snapErr := m.exec.Run(
-			ctx,
-			composeDir,
-			nil,
-			"docker", "compose", "exec", "-T", "flowsk",
-			"flowsk", "db", "snapshot", "create", "--label", "pre-upgrade",
-		)
-		if snapErr != nil {
-			return UpgradeResult{}, fmt.Errorf("create pre-upgrade SQLite snapshot: %w%s", snapErr, formatStderrSuffix(stderr))
+		psEntry, ok, psErr := m.inspectComposePS(ctx, composeDir)
+		if psErr != nil {
+			return UpgradeResult{}, psErr
 		}
-		snapshotID = parseSnapshotIDFromOutput(stdout)
+		if ok && strings.EqualFold(strings.TrimSpace(psEntry.State), "running") {
+			stdout, stderr, snapErr := m.exec.Run(
+				ctx,
+				composeDir,
+				nil,
+				"docker", "compose", "exec", "-T", "flowsk",
+				"flowsk", "db", "snapshot", "create", "--label", "pre-upgrade",
+			)
+			if snapErr != nil {
+				return UpgradeResult{}, fmt.Errorf("create pre-upgrade SQLite snapshot: %w%s", snapErr, formatStderrSuffix(stderr))
+			}
+			snapshotID = parseSnapshotIDFromOutput(stdout)
+		}
 	}
 
 	updatedComposeBytes, err := updateFlowskImageTagInCompose(prevComposeBytes, currentImage, targetTag)
@@ -806,11 +829,9 @@ func (m *Manager) Status(ctx context.Context, profile, composeDir, serverURL, au
 			if err := m.ensureDockerReady(ctx); err != nil {
 				return ContainerStatus{}, err
 			}
-			stdout, stderr, psErr := m.exec.Run(ctx, cleanDir, nil, "docker", "compose", "ps", "-a", "--format", "json")
-			if psErr != nil {
-				return ContainerStatus{}, fmt.Errorf("docker compose ps failed: %w%s", psErr, formatStderrSuffix(stderr))
-			}
-			if psEntry, ok := parseComposePSJSON(stdout); ok {
+			if psEntry, ok, psErr := m.inspectComposePS(ctx, cleanDir); psErr != nil {
+				return ContainerStatus{}, psErr
+			} else if ok {
 				state := strings.ToLower(strings.TrimSpace(psEntry.State))
 				if state == "" {
 					state = "unknown"
@@ -1608,6 +1629,15 @@ func splitImageTag(raw string) (string, string) {
 		return trimmed[:lastColon], trimmed[lastColon+1:]
 	}
 	return trimmed, ""
+}
+
+func (m *Manager) inspectComposePS(ctx context.Context, composeDir string) (composePSEntry, bool, error) {
+	stdout, stderr, psErr := m.exec.Run(ctx, composeDir, nil, "docker", "compose", "ps", "-a", "--format", "json")
+	if psErr != nil {
+		return composePSEntry{}, false, fmt.Errorf("docker compose ps failed: %w%s", psErr, formatStderrSuffix(stderr))
+	}
+	entry, ok := parseComposePSJSON(stdout)
+	return entry, ok, nil
 }
 
 type composePSEntry struct {
