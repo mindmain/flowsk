@@ -1,39 +1,59 @@
 # Flowsk
 
-**Flowsk** (`github.com/mindmain/flowsk`) is a local-first, network-capable project, strategic goal, and multi-agent task coordination engine written in Go (`CGO_ENABLED=0`). A single static binary (`flowsk`) ships the terminal CLI, the embedded Angular Web UI (`flowsk ui`), the Buf Connect (`ConnectRPC`) server (`flowsk serve`), and the **Cloudflare Code Mode** Model Context Protocol (`MCP`) server (`flowsk mcp serve`).
+**Flowsk** (`github.com/mindmain/flowsk`) is a local-first, network-capable project, strategic goal, clarification question, and multi-agent task coordination engine written in Go (`CGO_ENABLED=0`). A single static binary (`flowsk`) ships the terminal CLI (including live `flowsk board --watch` and SQLite snapshot backup/restore), the embedded Angular Web UI (`flowsk ui`), the Buf Connect (`ConnectRPC` + SSE) server (`flowsk serve`), and the **Cloudflare Code Mode** Model Context Protocol (`MCP`) server (`flowsk mcp serve`).
 
-- **Self-Contained `~/.flowsk` Memory**: By default (`FLOWSK_SERVER_URL` unset), all state lives in `~/.flowsk/` (`flowsk.db`, `config.yaml`, `local_paths.json`, and per-project/per-task Markdown docs). Zero `.flowsk` files are ever created inside your Git repositories, and host filesystem paths are never transmitted over the network.
-- **Cloudflare Code Mode for AI Agents**: Instead of exposing dozens of chatty CRUD tools or a custom DSL, Flowsk's MCP server embeds a hermetic pure-Go ES6 JavaScript sandbox (`dop251/goja`) so agents query and mutate projects, goals, DAG dependencies, external tracker IDs (`externalId`), and exclusive `ClaimLease` locks inside **one atomic ACID transaction**.
+- **Self-Contained `~/.flowsk` Memory**: By default (`FLOWSK_SERVER_URL` unset), all state lives in `~/.flowsk/` (`flowsk.db`, `config.yaml`, `local_paths.json`, `snapshots/`, and per-project/per-task Markdown docs). Zero `.flowsk` files are ever created inside your Git repositories, and host filesystem paths are never transmitted over the network.
+- **SQLite FTS5 + BM25 & PostgreSQL Dual Engine**: Runs zero-setup pure-Go SQLite WAL (`modernc.org/sqlite`) with FTS5 full-text indexing & BM25 relevance ranking across tasks and comments out of the box, or switches seamlessly via `--db-driver postgres` (`jackc/pgx/v5` + GIN full-text indexes) for shared team deployments.
+- **Cloudflare Code Mode for AI Agents**: Instead of exposing dozens of chatty CRUD tools or a custom DSL, Flowsk's MCP server embeds a hermetic pure-Go ES6 JavaScript sandbox (`dop251/goja`) so agents inspect composed Markdown blueprints, raise/answer clarification questions, manage SQLite snapshots, and mutate projects, goals, DAG dependencies, external tracker IDs (`externalId`), and exclusive `ClaimLease` locks inside **one atomic ACID transaction**.
 
 ---
 
 ## Quickstart
 
 ```sh
-# Build the unified binary (embeds the Angular 21 Web UI + Goose SQL migrations + AI SKILL.md)
+# Build the unified binary (embeds the Angular 21 Web UI + Goose SQL migrations + 3 AI skills)
 task build
 
-# Install SKILL.md + MCP server (defaults to Universal ~/.agents; use 'flowsk uninstall' to remove)
+# Install flowsk-{plan,dev,review} skills + MCP server (defaults to Universal ~/.agents; use 'flowsk uninstall' to remove)
 ./bin/flowsk install
 
 # Bind the current Git repository/worktree to a logical project in ~/.flowsk
 ./bin/flowsk init CORE --name "Core Platform"
 
-# Inspect global or project status in the terminal, or open the embedded Kanban/Grid Web UI (http://127.0.0.1:1616)
+# Inspect status, watch the live TTY board (SIGWINCH + lease countdowns), or open the Web UI (http://127.0.0.1:1616)
 ./bin/flowsk status
+./bin/flowsk board --watch
 ./bin/flowsk ui
+
+# Compose full Goal or Project Markdown blueprints (charter, criteria, DAG, task .md specs, and questions)
+./bin/flowsk goal bundle <goal-slug>
+./bin/flowsk project bundle
+
+# Create, verify, and restore online SQLite WAL snapshots (~/.flowsk/snapshots)
+./bin/flowsk db snapshot create --label pre-release
+./bin/flowsk db snapshot list
 
 # Verify ~/.flowsk storage, DB migrations, orphan .md hygiene, MCP config, and skill SHA-256 hashes
 ./bin/flowsk doctor
+./bin/flowsk update
 ```
+
+---
+
+## Embedded Real-Time Web UI (`flowsk ui` / `flowsk serve --ui`)
+
+- **Real-Time SSE Board & Grid**: Drag-and-drop Kanban/Grid synchronized over `GET /api/events` (relaying in-process RPCs as well as cross-process CLI and `stdio` MCP SQLite WAL commits), with optional `HttpOnly; SameSite=Strict` cookie session unlock (`/api/ui-auth`) when `FLOWSK_AUTH_TOKEN` is set.
+- **Live Agent Signal Glow**: Tracks nullable `last_signal_at` across agent/CLI/MCP interactions and highlights active `Todo` / `In Progress` / `In Review` tasks with a 10-minute pulsing green glow (`is:glowing` filter), extinguishing immediately when tasks move to `Backlog`, `Blocked`, `Done`, `Canceled`, or `Archived`.
+- **Goals & Roadmap + Clarification Questions Inbox**: Dedicated **Goals & Roadmap** view (`achieved`/`dropped` closed phases hidden by default across the board/strip/selectors) and **Questions** inbox (`QuestionService`, Sidebar badge, `New Question` modal, and contextual `TaskDrawer` Questions tab).
+- **Zero-XSS Markdown Viewer**: Built-in **Preview / Edit Raw** GFM Markdown renderer for task `.md` specs, project charters, and question answers.
 
 ---
 
 ## MCP Server & Cloudflare Code Mode Examples
 
-### 1. Register the MCP Server
+### 1. Register the MCP Server & Operational Skills
 
-Run `flowsk install` to interactively register `flowsk` across your AI clients (or `flowsk mcp guide` to print copy-paste snippets for `.mcp.json`, `~/.claude.json`, `~/.gemini/settings.json`, `~/.gemini/config/mcp_config.json`, or `~/.codex/config.toml`):
+Run `flowsk install` to interactively install the embedded 3-skill workflow catalog (`flowsk-plan`, `flowsk-dev`, `flowsk-review`, automatically migrating away legacy single `flowsk` installs) and register the `flowsk` MCP server — defaulting to Universal `~/.agents` (`~/.agents/skills/flowsk-{plan,dev,review}/SKILL.md` and `~/.agents/mcp.json`) while supporting Claude, Codex, Gemini CLI, Cursor, and Antigravity (`~/.gemini/config/` plus isolated T3 Code Antigravity profile sync). Or run `flowsk mcp guide` to print copy-paste snippets:
 
 ```json
 {
@@ -50,9 +70,9 @@ Flowsk exposes **four token-frugal MCP tools** and one read-only Markdown specif
 
 | MCP Tool | Purpose |
 | :--- | :--- |
-| `flowsk_digest` | Low-token snapshot of task counts, active goals, live peer leases, ready queue, and blockers |
-| `flowsk_search` | GitHub/Linear-style search across tasks, goals, or `flowsk.*` JS SDK signatures (`scope: "sdk"`) |
-| `flowsk_execute` | Evaluates ES6 JavaScript against the global `flowsk` SDK in **one outer ACID transaction** |
+| `flowsk_digest` | Low-token snapshot of task counts, active goals, `open_questions`, live peer leases, ready queue, and blockers |
+| `flowsk_search` | GitHub/Linear-style + FTS5/BM25 search across tasks (`ext:`, `is:md`), goals, or `flowsk.*` JS SDK signatures (`scope: "sdk"`) |
+| `flowsk_execute` | Evaluates ES6 JavaScript against the global `flowsk` SDK (`tasks`, `goals`, `projects`, `questions`, `snapshots`) in **one outer ACID transaction** |
 | `flowsk_language_guide` | Returns the TypeScript `.d.ts` SDK declaration and runnable JavaScript recipes on demand |
 
 ### 2. Poll State & Search (`flowsk_digest` & `flowsk_search`)
@@ -67,10 +87,10 @@ Flowsk exposes **four token-frugal MCP tools** and one read-only Markdown specif
 ```
 
 ```json
-// Tool: flowsk_search — filter unclaimed ready tasks, external IDs, or inspect SDK signatures
+// Tool: flowsk_search — filter unclaimed ready tasks, external IDs, or FTS5-ranked keywords
 {
   "project_id": "CORE",
-  "query": "state:ready is:unclaimed #backend",
+  "query": "state:ready is:unclaimed #backend webhook",
   "scope": "tasks"
 }
 ```
@@ -78,7 +98,7 @@ Flowsk exposes **four token-frugal MCP tools** and one read-only Markdown specif
 ```json
 // Tool: flowsk_search — progressive SDK discovery for JavaScript methods
 {
-  "query": "upsertExternal",
+  "query": "snapshots",
   "scope": "sdk"
 }
 ```
@@ -88,29 +108,38 @@ Flowsk exposes **four token-frugal MCP tools** and one read-only Markdown specif
 All `flowsk.*` calls inside `flowsk_execute` (or `flowsk code -e '...'` in the CLI) run inside a single database transaction — if any statement throws or violates a domain invariant, every prior write rolls back automatically (`dry_run: true` simulates without committing):
 
 ```js
-// Example A — Create a strategic goal, decompose subtasks with DAG blockers, and claim the first task:
+// Example A — Plan a goal with task .md specs, DAG blockers, and clarification questions:
 const goal = flowsk.goals.create({
   title: "Ship Webhook Security v1",
+  slug: "webhook-security-v1",
   priority: "urgent",
   targetDate: "2026-12-31"
 });
 
 const t1 = flowsk.tasks.create({
   title: "Implement HMAC-SHA256 signature middleware",
-  objective: goal.key,
+  objective: goal.slug,
   priority: "urgent",
-  tags: ["security", "api"]
+  tags: ["security", "api"],
+  markdown: "# HMAC Middleware\n\n## Acceptance\n- Constant-time signature verification"
 });
 
 const t2 = flowsk.tasks.create({
   title: "Add replay-window integration tests",
-  objective: goal.key,
+  objective: goal.slug,
   priority: "high",
   dependsOn: [t1.key],
   tags: ["security", "test"]
 });
 
-return flowsk.tasks.claim(t1.key, 1800);
+flowsk.questions.ask({
+  title: "Confirm replay timestamp skew window",
+  objective: goal.slug,
+  task: t1.key,
+  priority: "high"
+});
+
+return flowsk.goals.bundle(goal.slug).markdown;
 ```
 
 ```js
@@ -125,13 +154,17 @@ const parent = flowsk.tasks.upsertExternal({
 flowsk.tasks.comment(parent.key, "All SQLC queries verified with workspace_id guards", "progress");
 flowsk.tasks.done(parent.key, "Verified with task verify");
 
-// Atomically claim the next highest-priority unblocked ready task:
-return flowsk.tasks.next({ claim: true, ttlSeconds: 1800 });
+// Atomically snapshot SQLite (zero host path exposure) and claim the next unblocked ready task:
+const snap = flowsk.snapshots.create("post-audit");
+const next = flowsk.tasks.next({ claim: true, ttlSeconds: 1800 });
+return { snapshotId: snap.id, nextTask: next };
 ```
 
 ---
 
-## Shared Network Server (Optional Docker Compose)
+## Shared Network Server & Containers (`Dockerfile`, `docker-compose.yml`)
+
+Flowsk ships a hardened 3-stage non-root [Dockerfile](./Dockerfile) (with [.dockerignore](./.dockerignore)) and [docker-compose.yml](./docker-compose.yml) exposing `/healthz`, ConnectRPC, SSE (`/api/events`), and the embedded Angular Web UI on `:8080`:
 
 ```sh
 # Option 1: Shared SQLite WAL volume (/data/flowsk)
@@ -140,16 +173,18 @@ docker compose up -d --build
 
 # Option 2: PostgreSQL 17 profile for multi-node / office deployments
 FLOWSK_DB_DRIVER=postgres \
-FLOWSK_POSTGRES_DSN="postgres://flowsk:flowsk@postgres:5432/flowsk?sslmode=disable" \
+FLOWSK_DB_DSN="postgres://flowsk:flowsk@postgres:5432/flowsk?sslmode=disable" \
 docker compose --profile postgres up -d --build
 
 # Point any workstation CLI or MCP server at the shared instance:
 FLOWSK_SERVER_URL="http://192.168.1.50:8080" flowsk status
 ```
 
+Set `FLOWSK_AUTH_TOKEN` in `.env` when exposing Flowsk beyond trusted localhost networks (enforced across ConnectRPC, HTTP MCP, SSE, and `/api/ui-auth`).
+
 ---
 
-## Developer Workflow (`Taskfile.yml`)
+## Developer Workflow, CI & Releases (`Taskfile.yml`, GoReleaser v2)
 
 | Command | Description |
 | :--- | :--- |
@@ -162,9 +197,12 @@ FLOWSK_SERVER_URL="http://192.168.1.50:8080" flowsk status
 | `task build` | Compile Web UI assets and static `bin/flowsk` binary (`CGO_ENABLED=0`) |
 | `task install` | Compile Web UI assets and install `flowsk` into `GOBIN` / `GOPATH/bin` |
 | `task test` | Run race-enabled Go test suite (`go test -race -count=1 ./...`) |
+| `task test:e2e:postgres` | Run isolated Docker Compose E2E suite against PostgreSQL 17 (`scripts/e2e-postgres.sh`) |
 | `task lint` | Run `golangci-lint` across all packages |
 | `task vuln` | Run `govulncheck` vulnerability scan |
 | `task verify` | Execute full pre-commit verification pipeline |
+
+- **Continuous Integration & Multi-Arch Releases**: [.github/workflows/ci.yml](./.github/workflows/ci.yml) runs `task verify`, static cross-compilation across `linux`/`darwin`/`windows` (`amd64` + `arm64`), and the live PostgreSQL 17 Docker Compose E2E suite (`scripts/e2e-postgres.sh`); tagging `v*` triggers [.github/workflows/release.yml](./.github/workflows/release.yml) with [.goreleaser.yaml](./.goreleaser.yaml) to publish static archives and SHA-256 checksums.
 
 ---
 
@@ -177,6 +215,6 @@ FLOWSK_SERVER_URL="http://192.168.1.50:8080" flowsk status
 - [internal/AGENTS.md](./internal/AGENTS.md) — Strict 3-layer internal package boundaries, English comment mandate, and dependency direction.
 - [internal/domain/AGENTS.md](./internal/domain/AGENTS.md) — Pure domain models, outbound `ToProto()` mappers, `tx`, and `authctx` invariants.
 - [internal/language/AGENTS.md](./internal/language/AGENTS.md) — GitHub/Linear search query parser and Cloudflare Code Mode JS SDK catalog/guide invariants.
-- [internal/adapter/AGENTS.md](./internal/adapter/AGENTS.md) — SQLite/PostgreSQL, `goja` Code Mode sandbox, `mdstore`, `webui`, `volume`, client-only `localpath`, `formatter`, and RPC `client` adapters.
-- [internal/transport/AGENTS.md](./internal/transport/AGENTS.md) — ConnectRPC handlers/interceptors and Cloudflare Code Mode MCP (`stdio`/`http`) server boundaries.
-- [internal/cli/AGENTS.md](./internal/cli/AGENTS.md) — Cobra + Viper + Charm TUI dual-mode CLI tree, `status`/`board`/`search`/`code`, and client-local path bindings.
+- [internal/adapter/AGENTS.md](./internal/adapter/AGENTS.md) — SQLite (WAL + FTS5/BM25) / PostgreSQL (GIN), `goja` Code Mode sandbox, `mdstore`, `webui`, `volume` (cross-platform advisory locks + snapshot verify/restore), client-only `localpath`, `formatter`, and RPC `client` adapters.
+- [internal/transport/AGENTS.md](./internal/transport/AGENTS.md) — ConnectRPC handlers/interceptors/SSE and Cloudflare Code Mode MCP (`stdio`/`http`) server boundaries.
+- [internal/cli/AGENTS.md](./internal/cli/AGENTS.md) — Cobra + Viper + Charm TUI dual-mode CLI tree, `status`/`board --watch`/`search`/`code`/`question`/`db snapshot`, and client-local path bindings.
