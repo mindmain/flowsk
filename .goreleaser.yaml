@@ -1,0 +1,58 @@
+# GoReleaser v2 configuration for Flowsk multi-arch static release binaries.
+version: 2
+
+project_name: flowsk
+
+before:
+  hooks:
+    - sh -c 'test -f internal/adapter/webui/dist/index.html || (pnpm --dir web install --frozen-lockfile && pnpm --dir web run build)'
+
+builds:
+  - id: flowsk
+    main: ./cmd/flowsk
+    binary: flowsk
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/mindmain/flowsk/internal/version.Version={{.Version}} -X github.com/mindmain/flowsk/internal/version.Commit={{.ShortCommit}} -X github.com/mindmain/flowsk/internal/version.BuildDate={{.Date}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - '^docs:'
+      - '^test:'
+      - '^chore:'
+
+release:
+  github:
+    owner: mindmain
+    name: flowsk

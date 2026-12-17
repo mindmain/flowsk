@@ -1,0 +1,34 @@
+# Version control and OS/editor files
+.git
+.DS_Store
+.idea/
+.vscode/
+
+# Local binaries and root GoReleaser output (keep internal/adapter/webui/dist/)
+/bin/
+/dist/
+!/internal/adapter/webui/dist/
+*.out
+*.test
+*.exe
+
+# Frontend dependencies and Angular CLI caches (Dockerfile builds web/ in Stage 1)
+web/node_modules/
+web/.angular/
+
+# Environment overrides and secrets
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases, journals, and shared-volume data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/data/
+
+# Local planning and prompt notes
+.prompts/
+**/.prompts/
