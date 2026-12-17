@@ -19,6 +19,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/objective/v1/flowsk_objective_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/project/v1/flowsk_project_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/domain/errs"
@@ -107,7 +108,7 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// HandlerSet aggregates the seven bounded-context ConnectRPC service handlers mounted
+// HandlerSet aggregates the bounded-context ConnectRPC service handlers mounted
 // onto the Flowsk HTTP multiplexer.
 type HandlerSet struct {
 	Workspace flowsk_workspace_pbconnect.WorkspaceServiceHandler
@@ -117,6 +118,7 @@ type HandlerSet struct {
 	Question  flowsk_question_pbconnect.QuestionServiceHandler
 	Language  flowsk_language_pbconnect.LanguageServiceHandler
 	Audit     flowsk_audit_pbconnect.AuditServiceHandler
+	Sync      flowsk_sync_pbconnect.SyncServiceHandler
 }
 
 // Validate checks that every bounded-context ConnectRPC service handler in the set
@@ -224,6 +226,10 @@ func NewMux(handlers HandlerSet, opts ...connect.HandlerOption) *http.ServeMux {
 	}
 	if handlers.Audit != nil {
 		path, handler := flowsk_audit_pbconnect.NewAuditServiceHandler(handlers.Audit, opts...)
+		mux.Handle(path, handler)
+	}
+	if handlers.Sync != nil {
+		path, handler := flowsk_sync_pbconnect.NewSyncServiceHandler(handlers.Sync, opts...)
 		mux.Handle(path, handler)
 	}
 

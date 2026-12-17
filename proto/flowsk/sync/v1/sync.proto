@@ -1,0 +1,605 @@
+// Package flowsk.sync.v1 defines peer-to-peer instance identity inspection,
+// deterministic SHA-256 drift fingerprinting, full-instance snapshot export,
+// and atomic full-mirror snapshot import contracts over Buf Connect.
+syntax = "proto3";
+
+package flowsk.sync.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/mindmain/flowsk/gen/go/flowsk/sync/v1;flowsk_sync_pb";
+
+// SyncService provides manual one-shot peer-to-peer replication operations
+// between any two Flowsk instances (SQLite or PostgreSQL) without imposing a
+// primary/secondary hierarchy.
+service SyncService {
+  // GetInstanceInfo returns the permanent immutable instance_id, latest peer
+  // sync provenance, and entity counts for the target Flowsk instance (or a
+  // single workspace when workspace_slug is specified).
+  // Authorization: guarded by the server bearer-token/identity interceptor.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, NOT_FOUND (unknown workspace_slug).
+  rpc GetInstanceInfo(GetInstanceInfoRequest) returns (GetInstanceInfoResponse);
+
+  // GetSyncFingerprint computes a deterministic cross-dialect SHA-256 digest
+  // and entity count summary over the normalized snapshot of the instance (or a
+  // single workspace when workspace_slug is specified).
+  // Authorization: guarded by the server bearer-token/identity interceptor.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, NOT_FOUND (unknown workspace_slug).
+  rpc GetSyncFingerprint(GetSyncFingerprintRequest) returns (GetSyncFingerprintResponse);
+
+  // ExportSnapshot exports a canonical full-instance (or single-workspace)
+  // snapshot across all 12 operational relational tables plus extended Markdown
+  // documents from mdstore, excluding local audit_logs, dsl_execution_batches,
+  // local_paths.json, and config.yaml.
+  // Authorization: guarded by the server bearer-token/identity interceptor.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, NOT_FOUND (unknown workspace_slug).
+  rpc ExportSnapshot(ExportSnapshotRequest) returns (ExportSnapshotResponse);
+
+  // ImportSnapshot atomically mirrors a source InstanceSnapshot into the target
+  // instance (creating missing rows, updating existing rows, and deleting rows
+  // absent from source inside one ACID transaction) and synchronizes mdstore
+  // Markdown files after commit, while preserving the target's permanent instance_id.
+  // Authorization: guarded by the server bearer-token/identity interceptor.
+  // Errors: INVALID_ARGUMENT (self-sync or malformed payload), UNAUTHENTICATED,
+  // NOT_FOUND (workspace_slug missing in source), FAILED_PRECONDITION.
+  rpc ImportSnapshot(ImportSnapshotRequest) returns (ImportSnapshotResponse);
+}
+
+// GetInstanceInfoRequest optionally scopes instance inspection to a single workspace slug.
+message GetInstanceInfoRequest {
+  // Optional workspace slug restricting entity counts to one workspace (empty means full instance).
+  string workspace_slug = 1 [(buf.validate.field).string.max_len = 64];
+}
+
+// GetInstanceInfoResponse returns the target node's immutable identity, sync
+// provenance, and current entity counts.
+message GetInstanceInfoResponse {
+  // Permanent immutable UUID identifying this Flowsk database instance.
+  string instance_id = 1 [(buf.validate.field).string.uuid = true];
+  // Optional UUID of the source peer instance from the most recent completed sync import.
+  optional string last_synced_from_instance_id = 2 [(buf.validate.field).string.uuid = true];
+  // Optional UTC timestamp recording when the most recent peer sync import completed.
+  google.protobuf.Timestamp last_synced_at = 3;
+  // UTC timestamp when the instance_id was first minted.
+  google.protobuf.Timestamp created_at = 4;
+  // UTC timestamp when the instance metadata row was last updated.
+  google.protobuf.Timestamp updated_at = 5;
+  // Entity counts across all 12 mirrored tables and extended Markdown documents.
+  InstanceEntityCounts counts = 6;
+  // Normalized Flowsk server version tag reported by the target node.
+  string server_version = 7;
+}
+
+// GetSyncFingerprintRequest optionally scopes fingerprint computation to a single workspace slug.
+message GetSyncFingerprintRequest {
+  // Optional workspace slug restricting the fingerprint to one workspace (empty means full instance).
+  string workspace_slug = 1 [(buf.validate.field).string.max_len = 64];
+}
+
+// GetSyncFingerprintResponse returns the deterministic cross-dialect SHA-256
+// fingerprint and entity counts for drift detection.
+message GetSyncFingerprintResponse {
+  // Permanent immutable UUID of the fingerprinted Flowsk instance.
+  string instance_id = 1 [(buf.validate.field).string.uuid = true];
+  // Optional workspace slug scope used when computing the fingerprint (empty for full instance).
+  string workspace_slug = 2;
+  // Deterministic lowercase hex SHA-256 digest of the canonicalized instance snapshot.
+  string fingerprint_sha256 = 3;
+  // Entity counts across all 12 mirrored tables and extended Markdown documents.
+  InstanceEntityCounts counts = 4;
+  // UTC timestamp when the fingerprint was computed.
+  google.protobuf.Timestamp generated_at = 5;
+}
+
+// ExportSnapshotRequest optionally restricts snapshot export to a single workspace slug.
+message ExportSnapshotRequest {
+  // Optional workspace slug restricting the exported snapshot to one workspace (empty means full instance).
+  string workspace_slug = 1 [(buf.validate.field).string.max_len = 64];
+}
+
+// ExportSnapshotResponse wraps the exported canonical InstanceSnapshot.
+message ExportSnapshotResponse {
+  // Canonical full-instance or single-workspace snapshot ready for comparison or import.
+  InstanceSnapshot snapshot = 1;
+}
+
+// ImportSnapshotRequest delivers a source snapshot to mirror onto the target instance.
+message ImportSnapshotRequest {
+  // Canonical source snapshot exported from a distinct peer Flowsk instance.
+  InstanceSnapshot snapshot = 1 [(buf.validate.field).required = true];
+  // Optional workspace slug restricting mirroring strictly to one workspace on both source and target.
+  string workspace_slug = 2 [(buf.validate.field).string.max_len = 64];
+  // When true, executes the full diff and SQL import inside a rolled-back transaction without modifying mdstore or persisting changes.
+  bool dry_run = 3;
+}
+
+// ImportSnapshotResponse summarizes the applied (or dry-run simulated) mirror sync outcome.
+message ImportSnapshotResponse {
+  // Permanent immutable instance_id of the target node (never modified by import).
+  string target_instance_id = 1;
+  // Permanent immutable instance_id of the source peer node.
+  string source_instance_id = 2;
+  // Canonical SHA-256 fingerprint of the normalized source snapshot.
+  string source_fingerprint_sha256 = 3;
+  // Canonical SHA-256 fingerprint of the target scope immediately before import.
+  string target_fingerprint_before_sha256 = 4;
+  // Canonical SHA-256 fingerprint of the target scope immediately after import (or projected state in dry-run).
+  string target_fingerprint_after_sha256 = 5;
+  // Detailed per-collection created, updated, and deleted entity counts.
+  SyncDiffSummary diff = 6;
+  // True when the import was executed as a rolled-back dry-run preview.
+  bool dry_run = 7;
+  // True when SQL and Markdown mirror changes were committed to disk.
+  bool applied = 8;
+  // UTC timestamp when the import completed or was simulated.
+  google.protobuf.Timestamp imported_at = 9;
+}
+
+// InstanceEntityCounts tracks row and Markdown document counts across all
+// 14 mirrored collections (12 operational tables plus project and task Markdown docs).
+message InstanceEntityCounts {
+  // Number of rows in workspaces.
+  int64 workspaces = 1;
+  // Number of rows in actors.
+  int64 actors = 2;
+  // Number of rows in projects.
+  int64 projects = 3;
+  // Number of rows in project_bindings.
+  int64 project_bindings = 4;
+  // Number of rows in workflow_states.
+  int64 workflow_states = 5;
+  // Number of rows in labels.
+  int64 labels = 6;
+  // Number of rows in objectives.
+  int64 objectives = 7;
+  // Number of rows in tasks.
+  int64 tasks = 8;
+  // Number of rows in task_labels.
+  int64 task_labels = 9;
+  // Number of rows in task_relations.
+  int64 task_relations = 10;
+  // Number of rows in task_comments.
+  int64 task_comments = 11;
+  // Number of rows in questions.
+  int64 questions = 12;
+  // Number of extended project Markdown documents in mdstore.
+  int64 project_docs = 13;
+  // Number of extended task Markdown documents in mdstore.
+  int64 task_docs = 14;
+}
+
+// SyncEntityDiffCounts captures created, updated, and deleted counts for one mirrored collection.
+message SyncEntityDiffCounts {
+  // Count of records present in source and absent in target.
+  int64 created = 1;
+  // Count of records present in both source and target whose canonical state differs.
+  int64 updated = 2;
+  // Count of records present in target scope and absent in source.
+  int64 deleted = 3;
+}
+
+// SyncDiffSummary aggregates total and per-collection mutation counts between a
+// source snapshot and a target instance.
+message SyncDiffSummary {
+  // Total records created across all 14 collections.
+  int64 created = 1;
+  // Total records updated across all 14 collections.
+  int64 updated = 2;
+  // Total records deleted across all 14 collections.
+  int64 deleted = 3;
+  // Per-collection diff counts for workspaces.
+  SyncEntityDiffCounts workspaces = 4;
+  // Per-collection diff counts for actors.
+  SyncEntityDiffCounts actors = 5;
+  // Per-collection diff counts for projects.
+  SyncEntityDiffCounts projects = 6;
+  // Per-collection diff counts for project_bindings.
+  SyncEntityDiffCounts project_bindings = 7;
+  // Per-collection diff counts for workflow_states.
+  SyncEntityDiffCounts workflow_states = 8;
+  // Per-collection diff counts for labels.
+  SyncEntityDiffCounts labels = 9;
+  // Per-collection diff counts for objectives.
+  SyncEntityDiffCounts objectives = 10;
+  // Per-collection diff counts for tasks.
+  SyncEntityDiffCounts tasks = 11;
+  // Per-collection diff counts for task_labels.
+  SyncEntityDiffCounts task_labels = 12;
+  // Per-collection diff counts for task_relations.
+  SyncEntityDiffCounts task_relations = 13;
+  // Per-collection diff counts for task_comments.
+  SyncEntityDiffCounts task_comments = 14;
+  // Per-collection diff counts for questions.
+  SyncEntityDiffCounts questions = 15;
+  // Per-collection diff counts for project Markdown docs.
+  SyncEntityDiffCounts project_docs = 16;
+  // Per-collection diff counts for task Markdown docs.
+  SyncEntityDiffCounts task_docs = 17;
+  // Bounded sample of affected entity identifiers/keys (up to 50 items, prefixed with +, ~, or -).
+  repeated string sample_keys = 18;
+}
+
+// MarkdownDocRecord represents one extended Markdown file stored in mdstore under
+// `<root>/<kind>/<workspace_id>/<entity_id>.md`.
+message MarkdownDocRecord {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning project or task UUID matching the `<entity_id>.md` filename stem.
+  string entity_id = 2 [(buf.validate.field).string.uuid = true];
+  // UTF-8 Markdown document contents.
+  string content = 3;
+  // Lowercase hex SHA-256 digest of content.
+  string sha256 = 4;
+}
+
+// SyncWorkspace represents one row from the `workspaces` table.
+message SyncWorkspace {
+  // Workspace primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Unique active workspace slug.
+  string slug = 2 [(buf.validate.field).string.min_len = 1];
+  // Human-readable workspace name.
+  string name = 3 [(buf.validate.field).string.min_len = 1];
+  // Lossless workspace description or encoded metadata envelope.
+  string description = 4;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 5;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 6;
+  // Optional UTC soft-deletion timestamp (unset when active).
+  google.protobuf.Timestamp deleted_at = 7;
+}
+
+// SyncActor represents one row from the `actors` table.
+message SyncActor {
+  // Actor row primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Workspace-scoped actor handle.
+  string handle = 3 [(buf.validate.field).string.min_len = 1];
+  // Human-readable actor display name.
+  string display_name = 4 [(buf.validate.field).string.min_len = 1];
+  // Actor classification (`human` or `agent`).
+  string kind = 5 [(buf.validate.field).string.min_len = 1];
+  // Optional execution harness hint (e.g., `claude-code`, `antigravity`).
+  string harness_hint = 6;
+  // Canonicalized JSON capabilities and role metadata.
+  string capabilities_json = 7;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 8;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 9;
+  // Optional UTC soft-deletion timestamp (unset when active).
+  google.protobuf.Timestamp deleted_at = 10;
+}
+
+// SyncProject represents one row from the `projects` table.
+message SyncProject {
+  // Project primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Short uppercase task prefix (e.g., `FLW`).
+  string key_prefix = 3 [(buf.validate.field).string.min_len = 1];
+  // Workspace-scoped URL/CLI slug.
+  string slug = 4 [(buf.validate.field).string.min_len = 1];
+  // Human-readable project name.
+  string name = 5 [(buf.validate.field).string.min_len = 1];
+  // Lossless project description or encoded metadata envelope.
+  string description = 6;
+  // Project lifecycle status (`planned`, `active`, `paused`, `completed`, `archived`, `canceled`).
+  string status = 7 [(buf.validate.field).string.min_len = 1];
+  // Monotonic task sequence counter.
+  int64 issue_counter = 8 [(buf.validate.field).int64.gte = 0];
+  // Optional creator actor row UUID.
+  optional string created_by_actor_id = 9 [(buf.validate.field).string.uuid = true];
+  // True when an extended `<project_id>.md` file exists in mdstore.
+  bool has_markdown_doc = 10;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 11;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 12;
+  // Optional UTC soft-deletion timestamp (unset when active).
+  google.protobuf.Timestamp deleted_at = 13;
+}
+
+// SyncProjectBinding represents one row from the `project_bindings` DAG table.
+message SyncProjectBinding {
+  // Binding edge primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Parent macro project UUID.
+  string parent_project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Child sub-project UUID.
+  string child_project_id = 4 [(buf.validate.field).string.uuid = true];
+  // Optional relative subpath inside the parent repository (never a host path).
+  string scope_subpath = 5;
+  // Optional actor row UUID that established the binding.
+  optional string created_by_actor_id = 6 [(buf.validate.field).string.uuid = true];
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 7;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 8;
+}
+
+// SyncWorkflowState represents one row from the `workflow_states` table.
+message SyncWorkflowState {
+  // Workflow state primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Owning project UUID.
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Column display name (e.g., `Todo`, `In Progress`, `Done`).
+  string name = 4 [(buf.validate.field).string.min_len = 1];
+  // Canonical category (`triage`, `backlog`, `unstarted`, `started`, `completed`, `canceled`).
+  string category = 5 [(buf.validate.field).string.min_len = 1];
+  // Deterministic board column order.
+  int32 position = 6;
+  // Hex color code for rendering state badges.
+  string color = 7;
+  // True if newly created tasks default to this state.
+  bool is_default = 8;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 9;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 10;
+  // Optional UTC soft-deletion timestamp (unset when active).
+  google.protobuf.Timestamp deleted_at = 11;
+}
+
+// SyncLabel represents one row from the `labels` table.
+message SyncLabel {
+  // Label primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Optional owning project UUID (unset for workspace-global labels).
+  optional string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Label display name.
+  string name = 4 [(buf.validate.field).string.min_len = 1];
+  // Hex color code for label chips.
+  string color = 5;
+  // Optional guidance describing label usage.
+  string description = 6;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 7;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 8;
+  // Optional UTC soft-deletion timestamp (unset when active).
+  google.protobuf.Timestamp deleted_at = 9;
+}
+
+// SyncObjective represents one row from the `objectives` table.
+message SyncObjective {
+  // Objective primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Owning project UUID.
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional parent objective UUID for hierarchical goal trees.
+  optional string parent_objective_id = 4 [(buf.validate.field).string.uuid = true];
+  // Concise objective headline.
+  string title = 5 [(buf.validate.field).string.min_len = 1];
+  // Lossless objective summary or encoded metadata envelope.
+  string description = 6;
+  // Objective classification (`milestone`, `cycle`, `goal`).
+  string kind = 7 [(buf.validate.field).string.min_len = 1];
+  // Operational status (`planned`, `active`, `at_risk`, `achieved`, `dropped`, `completed`, `canceled`).
+  string status = 8 [(buf.validate.field).string.min_len = 1];
+  // Optional scheduled start timestamp.
+  google.protobuf.Timestamp starts_at = 9;
+  // Optional target completion timestamp.
+  google.protobuf.Timestamp target_date = 10;
+  // Optional creator actor row UUID.
+  optional string created_by_actor_id = 11 [(buf.validate.field).string.uuid = true];
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 12;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 13;
+  // Optional UTC soft-deletion timestamp (unset when active).
+  google.protobuf.Timestamp deleted_at = 14;
+}
+
+// SyncTask represents one row from the `tasks` table.
+message SyncTask {
+  // Task primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Owning project UUID.
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional aligned objective UUID.
+  optional string objective_id = 4 [(buf.validate.field).string.uuid = true];
+  // Optional parent task UUID for subtasks.
+  optional string parent_task_id = 5 [(buf.validate.field).string.uuid = true];
+  // Current workflow state UUID.
+  string state_id = 6 [(buf.validate.field).string.uuid = true];
+  // Per-project 1-based monotonic sequence integer.
+  int64 sequence_number = 7 [(buf.validate.field).int64.gte = 1];
+  // Human- and agent-readable task key (e.g., `FLW-42`).
+  string identifier = 8 [(buf.validate.field).string.min_len = 1];
+  // Work item classification (`task`, `bug`, `feature`, `issue`, `epic`).
+  string kind = 9 [(buf.validate.field).string.min_len = 1];
+  // Unified priority level (`0` = none, `1` = urgent .. `4` = low).
+  int32 priority = 10 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 4
+  }];
+  // Concise task title.
+  string title = 11 [(buf.validate.field).string.min_len = 1];
+  // Lossless task description or encoded metadata envelope.
+  string description = 12;
+  // Encoded or plain acceptance criteria checklist.
+  string acceptance_criteria = 13;
+  // Optional complexity/story-point estimate.
+  optional int32 estimate_points = 14 [(buf.validate.field).int32.gte = 0];
+  // Optional reporter/creator actor row UUID.
+  optional string reporter_actor_id = 15 [(buf.validate.field).string.uuid = true];
+  // Optional assignee actor row UUID.
+  optional string assignee_actor_id = 16 [(buf.validate.field).string.uuid = true];
+  // Optional actor row UUID holding an active claim lease.
+  optional string claimed_by_actor_id = 17 [(buf.validate.field).string.uuid = true];
+  // Optional encoded optimistic lease token metadata.
+  optional string claim_token = 18;
+  // Optional UTC lease expiration timestamp.
+  google.protobuf.Timestamp claim_expires_at = 19;
+  // Optional UTC completion timestamp.
+  google.protobuf.Timestamp completed_at = 20;
+  // True when an extended `<task_id>.md` file exists in mdstore.
+  bool has_markdown_doc = 21;
+  // Optional external tracker identifier unique within active tasks of a project.
+  optional string external_id = 22;
+  // Optional UTC timestamp of the most recent agent/CLI/MCP activity signal.
+  google.protobuf.Timestamp last_signal_at = 23;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 24;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 25;
+  // Optional UTC soft-deletion timestamp (unset when active).
+  google.protobuf.Timestamp deleted_at = 26;
+}
+
+// SyncTaskLabel represents one row from the `task_labels` join table.
+message SyncTaskLabel {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target task UUID.
+  string task_id = 2 [(buf.validate.field).string.uuid = true];
+  // Attached label UUID.
+  string label_id = 3 [(buf.validate.field).string.uuid = true];
+  // UTC attachment timestamp.
+  google.protobuf.Timestamp created_at = 4;
+}
+
+// SyncTaskRelation represents one row from the `task_relations` edge table.
+message SyncTaskRelation {
+  // Relation edge primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Origin task UUID in the directed edge.
+  string source_task_id = 3 [(buf.validate.field).string.uuid = true];
+  // Destination task UUID in the directed edge.
+  string target_task_id = 4 [(buf.validate.field).string.uuid = true];
+  // Edge semantics (`blocks`, `duplicates`, `relates_to`).
+  string relation_type = 5 [(buf.validate.field).string.min_len = 1];
+  // Optional actor row UUID that established the edge.
+  optional string created_by_actor_id = 6 [(buf.validate.field).string.uuid = true];
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 7;
+}
+
+// SyncTaskComment represents one row from the `task_comments` table.
+message SyncTaskComment {
+  // Comment primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Parent task UUID.
+  string task_id = 3 [(buf.validate.field).string.uuid = true];
+  // Author actor row UUID.
+  string author_actor_id = 4 [(buf.validate.field).string.uuid = true];
+  // SQL comment category (`comment`, `blocker_report`, `handoff`, `resolution`).
+  string kind = 5 [(buf.validate.field).string.min_len = 1];
+  // Markdown comment body.
+  string body = 6 [(buf.validate.field).string.min_len = 1];
+  // Canonicalized JSON metadata payload.
+  string metadata_json = 7;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 8;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 9;
+  // Optional UTC soft-deletion timestamp (unset when active).
+  google.protobuf.Timestamp deleted_at = 10;
+}
+
+// SyncQuestion represents one row from the `questions` table.
+message SyncQuestion {
+  // Question primary key UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Owning project UUID.
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional linked objective UUID.
+  optional string objective_id = 4 [(buf.validate.field).string.uuid = true];
+  // Optional linked task UUID.
+  optional string task_id = 5 [(buf.validate.field).string.uuid = true];
+  // Per-project 1-based monotonic sequence integer.
+  int64 sequence_number = 6 [(buf.validate.field).int64.gte = 1];
+  // Immutable compact question key (e.g., `FLW-Q12`).
+  string identifier = 7 [(buf.validate.field).string.min_len = 1];
+  // Concise single-line question headline.
+  string title = 8 [(buf.validate.field).string.min_len = 1];
+  // Markdown background context and options.
+  string context = 9;
+  // Resolution lifecycle status (`open`, `answered`, `dismissed`).
+  string status = 10 [(buf.validate.field).string.min_len = 1];
+  // Urgency rank (`0` = none, `1` = urgent .. `4` = low).
+  int32 priority_rank = 11 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 4
+  }];
+  // Markdown answer or dismissal rationale.
+  string answer = 12;
+  // Optional actor row UUID that asked the question.
+  optional string asked_by_actor_id = 13 [(buf.validate.field).string.uuid = true];
+  // Optional actor row UUID that answered or dismissed the question.
+  optional string answered_by_actor_id = 14 [(buf.validate.field).string.uuid = true];
+  // Optional UTC resolution timestamp.
+  google.protobuf.Timestamp answered_at = 15;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 16;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 17;
+  // Optional UTC soft-deletion timestamp (unset when active).
+  google.protobuf.Timestamp deleted_at = 18;
+}
+
+// InstanceSnapshot captures the complete canonicalized state of a Flowsk instance
+// (or one workspace) across all 12 operational tables and mdstore Markdown files.
+message InstanceSnapshot {
+  // Permanent immutable instance_id of the node that exported this snapshot.
+  string instance_id = 1 [(buf.validate.field).string.uuid = true];
+  // Optional workspace slug scope (empty for full-instance snapshots).
+  string workspace_slug = 2;
+  // Deterministic SHA-256 hex digest computed over the canonicalized snapshot collections.
+  string fingerprint_sha256 = 3;
+  // UTC timestamp when this snapshot was exported.
+  google.protobuf.Timestamp exported_at = 4;
+  // Entity counts summarizing the snapshot contents.
+  InstanceEntityCounts counts = 5;
+  // Exported workspaces rows.
+  repeated SyncWorkspace workspaces = 6;
+  // Exported actors rows.
+  repeated SyncActor actors = 7;
+  // Exported projects rows.
+  repeated SyncProject projects = 8;
+  // Exported project_bindings rows.
+  repeated SyncProjectBinding project_bindings = 9;
+  // Exported workflow_states rows.
+  repeated SyncWorkflowState workflow_states = 10;
+  // Exported labels rows.
+  repeated SyncLabel labels = 11;
+  // Exported objectives rows.
+  repeated SyncObjective objectives = 12;
+  // Exported tasks rows.
+  repeated SyncTask tasks = 13;
+  // Exported task_labels rows.
+  repeated SyncTaskLabel task_labels = 14;
+  // Exported task_relations rows.
+  repeated SyncTaskRelation task_relations = 15;
+  // Exported task_comments rows.
+  repeated SyncTaskComment task_comments = 16;
+  // Exported questions rows.
+  repeated SyncQuestion questions = 17;
+  // Extended project Markdown documents from mdstore.
+  repeated MarkdownDocRecord project_docs = 18;
+  // Extended task Markdown documents from mdstore.
+  repeated MarkdownDocRecord task_docs = 19;
+}

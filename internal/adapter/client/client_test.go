@@ -17,6 +17,8 @@ import (
 
 	questionpb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
+	syncpb "github.com/mindmain/flowsk/gen/go/flowsk/sync/v1"
+	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	workspacepb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/client"
@@ -89,19 +91,56 @@ func (h *stubQuestionHandler) capturedHeaders() http.Header {
 	return h.lastHeaders.Clone()
 }
 
+type stubSyncHandler struct {
+	flowsk_sync_pbconnect.UnimplementedSyncServiceHandler
+
+	mu          sync.Mutex
+	instanceID  string
+	lastHeaders http.Header
+}
+
+func (h *stubSyncHandler) GetInstanceInfo(
+	_ context.Context,
+	req *connect.Request[syncpb.GetInstanceInfoRequest],
+) (*connect.Response[syncpb.GetInstanceInfoResponse], error) {
+	h.mu.Lock()
+	h.lastHeaders = req.Header().Clone()
+	instanceID := h.instanceID
+	h.mu.Unlock()
+
+	return connect.NewResponse(&syncpb.GetInstanceInfoResponse{
+		InstanceId:    instanceID,
+		ServerVersion: "v1.2.0-stub",
+		Counts: &syncpb.InstanceEntityCounts{
+			Workspaces: 1,
+			Projects:   2,
+		},
+	}), nil
+}
+
+func (h *stubSyncHandler) capturedHeaders() http.Header {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lastHeaders.Clone()
+}
+
 // TestProvider_ClientsAndHeaderInjectionLiveRoundtrip verifies that NewProvider
-// initializes all 7 ConnectRPC service clients, injects configured X-Flowsk-* and
+// initializes all 8 ConnectRPC service clients, injects configured X-Flowsk-* and
 // Authorization Bearer headers, and executes live RPC roundtrips against httptest.NewServer.
 func TestProvider_ClientsAndHeaderInjectionLiveRoundtrip(t *testing.T) {
 	t.Parallel()
 
 	handler := &stubWorkspaceHandler{}
 	qHandler := &stubQuestionHandler{}
+	syncInstanceID := uuid.New().String()
+	syncHandler := &stubSyncHandler{instanceID: syncInstanceID}
 	mux := http.NewServeMux()
 	path, h := flowsk_workspace_pbconnect.NewWorkspaceServiceHandler(handler)
 	mux.Handle(path, h)
 	qPath, qH := flowsk_question_pbconnect.NewQuestionServiceHandler(qHandler)
 	mux.Handle(qPath, qH)
+	sPath, sH := flowsk_sync_pbconnect.NewSyncServiceHandler(syncHandler)
+	mux.Handle(sPath, sH)
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -130,14 +169,19 @@ func TestProvider_ClientsAndHeaderInjectionLiveRoundtrip(t *testing.T) {
 		provider.TaskClient() == nil ||
 		provider.QuestionClient() == nil ||
 		provider.LanguageClient() == nil ||
-		provider.AuditClient() == nil {
-		t.Fatal("expected all 7 ConnectRPC service clients initialized non-nil")
+		provider.AuditClient() == nil ||
+		provider.SyncClient() == nil {
+		t.Fatal("expected all 8 ConnectRPC service clients initialized non-nil")
 	}
 
 	var qp client.QuestionClientProvider = provider
+	var sp client.SyncClientProvider = provider
 	var cp client.ClientProvider = provider
 	if qp.QuestionClient() == nil || cp.QuestionClient() == nil {
 		t.Fatal("expected QuestionClientProvider and ClientProvider to return non-nil QuestionClient")
+	}
+	if sp.SyncClient() == nil || cp.SyncClient() == nil {
+		t.Fatal("expected SyncClientProvider and ClientProvider to return non-nil SyncClient")
 	}
 
 	resp, err := provider.WorkspaceClient().GetWorkspace(
@@ -166,9 +210,21 @@ func TestProvider_ClientsAndHeaderInjectionLiveRoundtrip(t *testing.T) {
 		t.Fatalf("unexpected question identifier: %q", qResp.Msg.GetQuestion().GetIdentifier())
 	}
 
+	sResp, err := provider.SyncClient().GetInstanceInfo(
+		context.Background(),
+		connect.NewRequest(&syncpb.GetInstanceInfoRequest{}),
+	)
+	if err != nil {
+		t.Fatalf("live GetInstanceInfo roundtrip failed: %v", err)
+	}
+	if sResp.Msg.GetInstanceId() != syncInstanceID || sResp.Msg.GetCounts().GetProjects() != 2 {
+		t.Fatalf("unexpected SyncClient GetInstanceInfo response: %+v", sResp.Msg)
+	}
+
 	for svc, gotHeaders := range map[string]http.Header{
 		"WorkspaceService": handler.capturedHeaders(),
 		"QuestionService":  qHandler.capturedHeaders(),
+		"SyncService":      syncHandler.capturedHeaders(),
 	} {
 		if got := gotHeaders.Get(client.HeaderWorkspaceID); got != wsID {
 			t.Fatalf("%s: expected %s=%q, got %q", svc, client.HeaderWorkspaceID, wsID, got)
