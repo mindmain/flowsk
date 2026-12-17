@@ -20,6 +20,17 @@ import {
   TaskPriority,
   TaskRelationModel,
   TaskStatus,
+  TrackerConnectionModel,
+  TrackerExternalTeamModel,
+  TrackerHierarchyModel,
+  TrackerProjectBindingModel,
+  TrackerProvider,
+  TrackerStatusMappingModel,
+  TrackerSyncDirection,
+  TrackerSyncItemOutcomeModel,
+  TrackerSyncStatus,
+  TrackerSyncSummaryModel,
+  TrackerTestResultModel,
   UiProfileSelectResultModel,
   UiProfilesStateModel,
   UpdateStatusModel,
@@ -114,6 +125,13 @@ interface RawTaskDto {
   updatedAt?: string;
   completedAt?: string;
   lastSignalAt?: string;
+  externalProvider?: string;
+  externalUrl?: string;
+  externalStatus?: string;
+  externalUpdatedAt?: string;
+  lastSyncedAt?: string;
+  externalContentHash?: string;
+  externalUpstreamDrifted?: boolean;
 }
 
 export interface RawQuestionDto {
@@ -581,6 +599,10 @@ export class FlowskRpcService {
     priority?: TaskPriority;
     objectiveId?: string;
     clearObjective?: boolean;
+    externalProvider?: string;
+    externalUrl?: string;
+    externalStatus?: string;
+    acknowledgeExternalDrift?: boolean;
   }): Observable<TaskModel> {
     return this.http
       .post<{ task?: RawTaskDto }>('/flowsk.task.v1.TaskService/UpdateTask', params)
@@ -1020,6 +1042,248 @@ export class FlowskRpcService {
         .pipe(map((res) => res.deletedQuestionId ?? questionId)),
     );
   }
+
+  getTrackerConnection(
+    workspaceId: string,
+    provider: TrackerProvider = 'TRACKER_PROVIDER_CLICKUP',
+  ): Observable<TrackerConnectionModel | null> {
+    return defer(() =>
+      this.http
+        .post<{ connection?: RawTrackerConnectionDto }>('/flowsk.tracker.v1.TrackerService/GetConnection', {
+          workspaceId: requireUuid('workspaceId', workspaceId),
+          provider,
+        })
+        .pipe(map((res) => (res.connection ? mapTrackerConnection(res.connection) : null))),
+    );
+  }
+
+  listTrackerConnections(workspaceId: string): Observable<TrackerConnectionModel[]> {
+    return defer(() =>
+      this.http
+        .post<{ connections?: RawTrackerConnectionDto[] }>(
+          '/flowsk.tracker.v1.TrackerService/ListConnections',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+          },
+        )
+        .pipe(map((res) => (res.connections ?? []).map(mapTrackerConnection))),
+    );
+  }
+
+  upsertTrackerConnection(params: {
+    workspaceId: string;
+    provider?: TrackerProvider;
+    displayName: string;
+    apiToken?: string;
+    clearApiToken?: boolean;
+    apiBaseUrl?: string;
+    defaultTeamId?: string;
+    defaultTeamName?: string;
+    enabled: boolean;
+    pollIntervalSeconds: number;
+  }): Observable<TrackerConnectionModel> {
+    return defer(() =>
+      this.http
+        .post<{ connection?: RawTrackerConnectionDto }>(
+          '/flowsk.tracker.v1.TrackerService/UpsertConnection',
+          {
+            workspaceId: requireUuid('workspaceId', params.workspaceId),
+            provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+            displayName: params.displayName.trim(),
+            apiToken: params.apiToken ?? '',
+            clearApiToken: Boolean(params.clearApiToken),
+            apiBaseUrl: params.apiBaseUrl?.trim() ?? '',
+            defaultTeamId: params.defaultTeamId?.trim() ?? '',
+            defaultTeamName: params.defaultTeamName?.trim() ?? '',
+            enabled: Boolean(params.enabled),
+            pollIntervalSeconds: Number(params.pollIntervalSeconds ?? 0),
+          },
+        )
+        .pipe(map((res) => mapTrackerConnection(res.connection))),
+    );
+  }
+
+  deleteTrackerConnection(
+    workspaceId: string,
+    provider: TrackerProvider = 'TRACKER_PROVIDER_CLICKUP',
+  ): Observable<boolean> {
+    return defer(() =>
+      this.http
+        .post<{ deleted?: boolean }>('/flowsk.tracker.v1.TrackerService/DeleteConnection', {
+          workspaceId: requireUuid('workspaceId', workspaceId),
+          provider,
+        })
+        .pipe(map((res) => Boolean(res.deleted))),
+    );
+  }
+
+  testTrackerConnection(params: {
+    workspaceId: string;
+    provider?: TrackerProvider;
+    apiToken?: string;
+    apiBaseUrl?: string;
+  }): Observable<TrackerTestResultModel> {
+    return defer(() =>
+      this.http
+        .post<{
+          ok?: boolean;
+          user?: RawTrackerUserDto;
+          teams?: RawTrackerTeamDto[];
+          connection?: RawTrackerConnectionDto;
+        }>('/flowsk.tracker.v1.TrackerService/TestConnection', {
+          workspaceId: requireUuid('workspaceId', params.workspaceId),
+          provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+          apiToken: params.apiToken ?? '',
+          apiBaseUrl: params.apiBaseUrl?.trim() ?? '',
+        })
+        .pipe(
+          map((res) => ({
+            ok: Boolean(res.ok),
+            user: mapTrackerUser(res.user),
+            teams: (res.teams ?? []).map(mapTrackerTeam),
+            connection: res.connection ? mapTrackerConnection(res.connection) : undefined,
+          })),
+        ),
+    );
+  }
+
+  discoverTrackerHierarchy(
+    workspaceId: string,
+    provider: TrackerProvider = 'TRACKER_PROVIDER_CLICKUP',
+    teamId = '',
+  ): Observable<TrackerHierarchyModel> {
+    return defer(() =>
+      this.http
+        .post<{ hierarchy?: RawTrackerHierarchyDto }>(
+          '/flowsk.tracker.v1.TrackerService/DiscoverHierarchy',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            provider,
+            teamId: teamId.trim(),
+          },
+        )
+        .pipe(
+          map((res) => ({
+            user: mapTrackerUser(res.hierarchy?.user),
+            teams: (res.hierarchy?.teams ?? []).map(mapTrackerTeam),
+          })),
+        ),
+    );
+  }
+
+  listTrackerBindings(
+    workspaceId: string,
+    projectId?: string,
+  ): Observable<TrackerProjectBindingModel[]> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', workspaceId),
+      };
+      const pid = optionalUuid('projectId', projectId);
+      if (pid) {
+        body['projectId'] = pid;
+      }
+      return this.http
+        .post<{ bindings?: RawTrackerBindingDto[] }>(
+          '/flowsk.tracker.v1.TrackerService/ListProjectBindings',
+          body,
+        )
+        .pipe(map((res) => (res.bindings ?? []).map(mapTrackerBinding)));
+    });
+  }
+
+  upsertTrackerBinding(params: {
+    workspaceId: string;
+    bindingId?: string;
+    projectId: string;
+    provider?: TrackerProvider;
+    externalTeamId: string;
+    externalSpaceId: string;
+    externalSpaceName: string;
+    externalFolderId?: string;
+    externalFolderName?: string;
+    externalListId: string;
+    externalListName: string;
+    syncDirection: TrackerSyncDirection;
+    onlyAssignedToMe: boolean;
+    includeClosed: boolean;
+    statusMapping: TrackerStatusMappingModel;
+    enabled: boolean;
+  }): Observable<TrackerProjectBindingModel> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', params.workspaceId),
+        projectId: requireUuid('projectId', params.projectId),
+        provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+        externalTeamId: params.externalTeamId.trim(),
+        externalSpaceId: params.externalSpaceId.trim(),
+        externalSpaceName: params.externalSpaceName.trim(),
+        externalFolderId: params.externalFolderId?.trim() ?? '',
+        externalFolderName: params.externalFolderName?.trim() ?? '',
+        externalListId: params.externalListId.trim(),
+        externalListName: params.externalListName.trim(),
+        syncDirection: params.syncDirection,
+        onlyAssignedToMe: Boolean(params.onlyAssignedToMe),
+        includeClosed: Boolean(params.includeClosed),
+        statusMapping: {
+          pullMap: params.statusMapping.pullMap,
+          pushMap: params.statusMapping.pushMap,
+        },
+        enabled: Boolean(params.enabled),
+      };
+      const bid = optionalUuid('bindingId', params.bindingId);
+      if (bid) {
+        body['bindingId'] = bid;
+      }
+      return this.http
+        .post<{ binding?: RawTrackerBindingDto }>(
+          '/flowsk.tracker.v1.TrackerService/UpsertProjectBinding',
+          body,
+        )
+        .pipe(map((res) => mapTrackerBinding(res.binding)));
+    });
+  }
+
+  deleteTrackerBinding(workspaceId: string, bindingId: string): Observable<boolean> {
+    return defer(() =>
+      this.http
+        .post<{ deleted?: boolean }>('/flowsk.tracker.v1.TrackerService/DeleteProjectBinding', {
+          workspaceId: requireUuid('workspaceId', workspaceId),
+          bindingId: requireUuid('bindingId', bindingId),
+        })
+        .pipe(map((res) => Boolean(res.deleted))),
+    );
+  }
+
+  triggerTrackerSync(params: {
+    workspaceId: string;
+    provider?: TrackerProvider;
+    projectId?: string;
+    bindingId?: string;
+    dryRun?: boolean;
+  }): Observable<TrackerSyncSummaryModel> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', params.workspaceId),
+        provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+        dryRun: Boolean(params.dryRun),
+      };
+      const pid = optionalUuid('projectId', params.projectId);
+      if (pid) {
+        body['projectId'] = pid;
+      }
+      const bid = optionalUuid('bindingId', params.bindingId);
+      if (bid) {
+        body['bindingId'] = bid;
+      }
+      return this.http
+        .post<{ summary?: RawTrackerSyncSummaryDto }>(
+          '/flowsk.tracker.v1.TrackerService/TriggerSync',
+          body,
+        )
+        .pipe(map((res) => mapTrackerSyncSummary(res.summary)));
+    });
+  }
 }
 
 function mapWorkspace(raw?: RawWorkspaceDto): WorkspaceModel {
@@ -1196,6 +1460,13 @@ function mapTask(raw?: RawTaskDto): TaskModel {
     updatedAt: raw?.updatedAt ?? '',
     completedAt: raw?.completedAt,
     lastSignalAt: raw?.lastSignalAt,
+    externalProvider: raw?.externalProvider || undefined,
+    externalUrl: raw?.externalUrl || undefined,
+    externalStatus: raw?.externalStatus || undefined,
+    externalUpdatedAt: raw?.externalUpdatedAt || undefined,
+    lastSyncedAt: raw?.lastSyncedAt || undefined,
+    externalContentHash: raw?.externalContentHash || undefined,
+    externalUpstreamDrifted: Boolean(raw?.externalUpstreamDrifted),
   };
 }
 
@@ -1330,4 +1601,239 @@ function inferTaskStatus(nameOrStatus: string, category: string, explicitStatus:
   if (cat.includes('COMPLETED')) return 'done';
   if (cat.includes('CANCELED')) return 'cancelled';
   return 'ready';
+}
+
+interface RawTrackerConnectionDto {
+  id?: string;
+  workspaceId?: string;
+  provider?: TrackerProvider;
+  displayName?: string;
+  hasApiToken?: boolean;
+  apiTokenHint?: string;
+  apiBaseUrl?: string;
+  defaultTeamId?: string;
+  defaultTeamName?: string;
+  enabled?: boolean;
+  pollIntervalSeconds?: number;
+  lastTestedAt?: string;
+  lastError?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+interface RawTrackerSyncItemOutcomeDto {
+  taskKey?: string;
+  externalId?: string;
+  externalUrl?: string;
+  title?: string;
+  action?: string;
+  reason?: string;
+}
+
+interface RawTrackerSyncSummaryDto {
+  bindingId?: string;
+  projectId?: string;
+  provider?: TrackerProvider;
+  dryRun?: boolean;
+  fetched?: number;
+  created?: number;
+  updated?: number;
+  pushed?: number;
+  drifted?: number;
+  skipped?: number;
+  errors?: number;
+  startedAt?: string;
+  completedAt?: string;
+  items?: RawTrackerSyncItemOutcomeDto[];
+}
+
+interface RawTrackerBindingDto {
+  id?: string;
+  workspaceId?: string;
+  projectId?: string;
+  connectionId?: string;
+  provider?: TrackerProvider;
+  externalTeamId?: string;
+  externalSpaceId?: string;
+  externalSpaceName?: string;
+  externalFolderId?: string;
+  externalFolderName?: string;
+  externalListId?: string;
+  externalListName?: string;
+  syncDirection?: TrackerSyncDirection;
+  onlyAssignedToMe?: boolean;
+  includeClosed?: boolean;
+  statusMapping?: {
+    pullMap?: Record<string, string>;
+    pushMap?: Record<string, string>;
+  };
+  lastCursorMs?: string | number;
+  lastSyncedAt?: string;
+  lastSyncStatus?: TrackerSyncStatus;
+  lastSyncSummary?: RawTrackerSyncSummaryDto;
+  lastSyncError?: string;
+  enabled?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+interface RawTrackerUserDto {
+  id?: string;
+  username?: string;
+  email?: string;
+  color?: string;
+}
+
+interface RawTrackerListDto {
+  id?: string;
+  name?: string;
+  statuses?: Array<{
+    name?: string;
+    type?: string;
+    color?: string;
+    orderIndex?: number;
+  }>;
+}
+
+interface RawTrackerTeamDto {
+  id?: string;
+  name?: string;
+  color?: string;
+  spaces?: Array<{
+    id?: string;
+    name?: string;
+    folders?: Array<{
+      id?: string;
+      name?: string;
+      lists?: RawTrackerListDto[];
+    }>;
+    folderlessLists?: RawTrackerListDto[];
+  }>;
+}
+
+interface RawTrackerHierarchyDto {
+  user?: RawTrackerUserDto;
+  teams?: RawTrackerTeamDto[];
+}
+
+function mapTrackerConnection(raw?: RawTrackerConnectionDto): TrackerConnectionModel {
+  return {
+    id: raw?.id ?? '',
+    workspaceId: raw?.workspaceId ?? '',
+    provider: raw?.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+    displayName: raw?.displayName ?? 'ClickUp',
+    hasApiToken: Boolean(raw?.hasApiToken),
+    apiTokenHint: raw?.apiTokenHint ?? '',
+    apiBaseUrl: raw?.apiBaseUrl ?? '',
+    defaultTeamId: raw?.defaultTeamId ?? '',
+    defaultTeamName: raw?.defaultTeamName ?? '',
+    enabled: Boolean(raw?.enabled),
+    pollIntervalSeconds: Number(raw?.pollIntervalSeconds ?? 0),
+    lastTestedAt: raw?.lastTestedAt || undefined,
+    lastError: raw?.lastError ?? '',
+    createdAt: raw?.createdAt ?? '',
+    updatedAt: raw?.updatedAt ?? '',
+  };
+}
+
+function mapTrackerSyncOutcome(raw?: RawTrackerSyncItemOutcomeDto): TrackerSyncItemOutcomeModel {
+  return {
+    taskKey: raw?.taskKey ?? '',
+    externalId: raw?.externalId ?? '',
+    externalUrl: raw?.externalUrl ?? '',
+    title: raw?.title ?? '',
+    action: raw?.action ?? '',
+    reason: raw?.reason ?? '',
+  };
+}
+
+function mapTrackerSyncSummary(raw?: RawTrackerSyncSummaryDto): TrackerSyncSummaryModel {
+  return {
+    bindingId: raw?.bindingId ?? '',
+    projectId: raw?.projectId ?? '',
+    provider: raw?.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+    dryRun: Boolean(raw?.dryRun),
+    fetched: Number(raw?.fetched ?? 0),
+    created: Number(raw?.created ?? 0),
+    updated: Number(raw?.updated ?? 0),
+    pushed: Number(raw?.pushed ?? 0),
+    drifted: Number(raw?.drifted ?? 0),
+    skipped: Number(raw?.skipped ?? 0),
+    errors: Number(raw?.errors ?? 0),
+    startedAt: raw?.startedAt ?? '',
+    completedAt: raw?.completedAt ?? '',
+    items: (raw?.items ?? []).map(mapTrackerSyncOutcome),
+  };
+}
+
+function mapTrackerBinding(raw?: RawTrackerBindingDto): TrackerProjectBindingModel {
+  return {
+    id: raw?.id ?? '',
+    workspaceId: raw?.workspaceId ?? '',
+    projectId: raw?.projectId ?? '',
+    connectionId: raw?.connectionId ?? '',
+    provider: raw?.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+    externalTeamId: raw?.externalTeamId ?? '',
+    externalSpaceId: raw?.externalSpaceId ?? '',
+    externalSpaceName: raw?.externalSpaceName ?? '',
+    externalFolderId: raw?.externalFolderId ?? '',
+    externalFolderName: raw?.externalFolderName ?? '',
+    externalListId: raw?.externalListId ?? '',
+    externalListName: raw?.externalListName ?? '',
+    syncDirection: raw?.syncDirection ?? 'TRACKER_SYNC_DIRECTION_PULL_ONLY',
+    onlyAssignedToMe: Boolean(raw?.onlyAssignedToMe),
+    includeClosed: Boolean(raw?.includeClosed),
+    statusMapping: {
+      pullMap: { ...(raw?.statusMapping?.pullMap ?? {}) },
+      pushMap: { ...(raw?.statusMapping?.pushMap ?? {}) },
+    },
+    lastCursorMs: Number(raw?.lastCursorMs ?? 0),
+    lastSyncedAt: raw?.lastSyncedAt || undefined,
+    lastSyncStatus: raw?.lastSyncStatus ?? 'TRACKER_SYNC_STATUS_IDLE',
+    lastSyncSummary: raw?.lastSyncSummary ? mapTrackerSyncSummary(raw.lastSyncSummary) : undefined,
+    lastSyncError: raw?.lastSyncError ?? '',
+    enabled: Boolean(raw?.enabled),
+    createdAt: raw?.createdAt ?? '',
+    updatedAt: raw?.updatedAt ?? '',
+  };
+}
+
+function mapTrackerUser(raw?: RawTrackerUserDto) {
+  return {
+    id: raw?.id ?? '',
+    username: raw?.username ?? '',
+    email: raw?.email ?? '',
+    color: raw?.color ?? '',
+  };
+}
+
+function mapTrackerList(raw?: RawTrackerListDto) {
+  return {
+    id: raw?.id ?? '',
+    name: raw?.name ?? '',
+    statuses: (raw?.statuses ?? []).map((st) => ({
+      name: st.name ?? '',
+      type: st.type ?? '',
+      color: st.color ?? '',
+      orderIndex: Number(st.orderIndex ?? 0),
+    })),
+  };
+}
+
+function mapTrackerTeam(raw?: RawTrackerTeamDto): TrackerExternalTeamModel {
+  return {
+    id: raw?.id ?? '',
+    name: raw?.name ?? '',
+    color: raw?.color ?? '',
+    spaces: (raw?.spaces ?? []).map((sp) => ({
+      id: sp.id ?? '',
+      name: sp.name ?? '',
+      folders: (sp.folders ?? []).map((f) => ({
+        id: f.id ?? '',
+        name: f.name ?? '',
+        lists: (f.lists ?? []).map(mapTrackerList),
+      })),
+      folderlessLists: (sp.folderlessLists ?? []).map(mapTrackerList),
+    })),
+  };
 }

@@ -29,7 +29,7 @@ export type ObjectiveStatus = 'planned' | 'active' | 'at_risk' | 'achieved' | 'd
 
 export type ViewMode = 'kanban' | 'grid';
 
-export type ScopeTab = 'board' | 'goals' | 'questions' | 'backlog' | 'all' | 'archived';
+export type ScopeTab = 'board' | 'goals' | 'questions' | 'backlog' | 'all' | 'archived' | 'settings';
 
 export type QuestionStatus = 'open' | 'answered' | 'dismissed';
 
@@ -226,6 +226,13 @@ export interface TaskModel {
   readonly updatedAt: string;
   readonly completedAt?: string;
   readonly lastSignalAt?: string;
+  readonly externalProvider?: string;
+  readonly externalUrl?: string;
+  readonly externalStatus?: string;
+  readonly externalUpdatedAt?: string;
+  readonly lastSyncedAt?: string;
+  readonly externalContentHash?: string;
+  readonly externalUpstreamDrifted?: boolean;
 }
 
 export interface TaskRelationModel {
@@ -528,4 +535,156 @@ export function formatQuestionStatusLabel(status: QuestionStatus): string {
  */
 export function questionPrioritySortOrder(priorityRank: number): number {
   return priorityRank >= 1 && priorityRank <= 4 ? priorityRank : 5;
+}
+
+export type TrackerProvider = 'TRACKER_PROVIDER_CLICKUP';
+
+export type TrackerSyncDirection =
+  | 'TRACKER_SYNC_DIRECTION_PULL_ONLY'
+  | 'TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS';
+
+export type TrackerSyncStatus =
+  | 'TRACKER_SYNC_STATUS_IDLE'
+  | 'TRACKER_SYNC_STATUS_OK'
+  | 'TRACKER_SYNC_STATUS_ERROR';
+
+export interface TrackerStatusMappingModel {
+  readonly pullMap: Record<string, string>;
+  readonly pushMap: Record<string, string>;
+}
+
+export interface TrackerConnectionModel {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly provider: TrackerProvider;
+  readonly displayName: string;
+  readonly hasApiToken: boolean;
+  readonly apiTokenHint: string;
+  readonly apiBaseUrl: string;
+  readonly defaultTeamId: string;
+  readonly defaultTeamName: string;
+  readonly enabled: boolean;
+  readonly pollIntervalSeconds: number;
+  readonly lastTestedAt?: string;
+  readonly lastError: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TrackerSyncItemOutcomeModel {
+  readonly taskKey: string;
+  readonly externalId: string;
+  readonly externalUrl: string;
+  readonly title: string;
+  readonly action: string;
+  readonly reason: string;
+}
+
+export interface TrackerSyncSummaryModel {
+  readonly bindingId: string;
+  readonly projectId: string;
+  readonly provider: TrackerProvider;
+  readonly dryRun: boolean;
+  readonly fetched: number;
+  readonly created: number;
+  readonly updated: number;
+  readonly pushed: number;
+  readonly drifted: number;
+  readonly skipped: number;
+  readonly errors: number;
+  readonly startedAt: string;
+  readonly completedAt: string;
+  readonly items: readonly TrackerSyncItemOutcomeModel[];
+}
+
+export interface TrackerProjectBindingModel {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly connectionId: string;
+  readonly provider: TrackerProvider;
+  readonly externalTeamId: string;
+  readonly externalSpaceId: string;
+  readonly externalSpaceName: string;
+  readonly externalFolderId: string;
+  readonly externalFolderName: string;
+  readonly externalListId: string;
+  readonly externalListName: string;
+  readonly syncDirection: TrackerSyncDirection;
+  readonly onlyAssignedToMe: boolean;
+  readonly includeClosed: boolean;
+  readonly statusMapping: TrackerStatusMappingModel;
+  readonly lastCursorMs: number;
+  readonly lastSyncedAt?: string;
+  readonly lastSyncStatus: TrackerSyncStatus;
+  readonly lastSyncSummary?: TrackerSyncSummaryModel;
+  readonly lastSyncError: string;
+  readonly enabled: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TrackerExternalUserModel {
+  readonly id: string;
+  readonly username: string;
+  readonly email: string;
+  readonly color: string;
+}
+
+export interface TrackerExternalStatusOptionModel {
+  readonly name: string;
+  readonly type: string;
+  readonly color: string;
+  readonly orderIndex: number;
+}
+
+export interface TrackerExternalListModel {
+  readonly id: string;
+  readonly name: string;
+  readonly statuses: readonly TrackerExternalStatusOptionModel[];
+}
+
+export interface TrackerExternalFolderModel {
+  readonly id: string;
+  readonly name: string;
+  readonly lists: readonly TrackerExternalListModel[];
+}
+
+export interface TrackerExternalSpaceModel {
+  readonly id: string;
+  readonly name: string;
+  readonly folders: readonly TrackerExternalFolderModel[];
+  readonly folderlessLists: readonly TrackerExternalListModel[];
+}
+
+export interface TrackerExternalTeamModel {
+  readonly id: string;
+  readonly name: string;
+  readonly color: string;
+  readonly spaces: readonly TrackerExternalSpaceModel[];
+}
+
+export interface TrackerHierarchyModel {
+  readonly user: TrackerExternalUserModel;
+  readonly teams: readonly TrackerExternalTeamModel[];
+}
+
+export interface TrackerTestResultModel {
+  readonly ok: boolean;
+  readonly user: TrackerExternalUserModel;
+  readonly teams: readonly TrackerExternalTeamModel[];
+  readonly connection?: TrackerConnectionModel;
+}
+
+export function isSafeHttpUrl(raw?: string | null): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host.trim().length > 0;
+  } catch {
+    return false;
+  }
 }

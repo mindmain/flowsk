@@ -312,7 +312,7 @@ import { FlowskStore } from '../../core/store/flowsk.store';
             </button>
           }
 
-          @if (store.scopeTab() !== 'goals' && store.scopeTab() !== 'questions' && (store.activeProjectId() !== null || store.scopeTab() !== 'board')) {
+          @if (store.scopeTab() !== 'goals' && store.scopeTab() !== 'questions' && store.scopeTab() !== 'settings' && (store.activeProjectId() !== null || store.scopeTab() !== 'board')) {
             <div
               class="inline-flex p-0.5 rounded-md bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800"
             >
@@ -375,7 +375,7 @@ import { FlowskStore } from '../../core/store/flowsk.store';
       </div>
 
       <!-- Second Row: Instant Task Search & Structured Filters (shown on task board/backlog/all/archive) -->
-      @if (store.scopeTab() !== 'goals' && store.scopeTab() !== 'questions' && (store.activeProjectId() !== null || store.scopeTab() !== 'board')) {
+      @if (store.scopeTab() !== 'goals' && store.scopeTab() !== 'questions' && store.scopeTab() !== 'settings' && (store.activeProjectId() !== null || store.scopeTab() !== 'board')) {
         <div class="flex flex-wrap items-center gap-2">
           <div class="relative flex-1 min-w-[220px]">
             <input

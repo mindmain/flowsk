@@ -6,6 +6,7 @@ import { ActiveDialogType, DialogsComponent } from './components/modals/dialogs.
 import { ObjectivesStripComponent } from './components/objectives-strip/objectives-strip.component';
 import { ProjectsOverviewComponent } from './components/projects-overview/projects-overview.component';
 import { QuestionsViewComponent } from './components/questions-view/questions-view.component';
+import { SettingsViewComponent } from './components/settings-view/settings-view.component';
 import { SidebarComponent } from './components/sidebar/sidebar.component';
 import { TaskDrawerComponent } from './components/task-drawer/task-drawer.component';
 import { TaskGridComponent } from './components/task-grid/task-grid.component';
@@ -28,6 +29,7 @@ import { FlowskStore } from './core/store/flowsk.store';
     ProjectsOverviewComponent,
     GoalsViewComponent,
     QuestionsViewComponent,
+    SettingsViewComponent,
     KanbanBoardComponent,
     TaskGridComponent,
     TaskDrawerComponent,
@@ -61,7 +63,7 @@ import { FlowskStore } from './core/store/flowsk.store';
           </div>
         }
 
-        @if (store.activeProjectId() !== null && !store.authRequired()) {
+        @if (store.activeProjectId() !== null && !store.authRequired() && store.scopeTab() !== 'settings') {
           <app-objectives-strip (openNewObjective)="openNewObjectiveModal()" />
         }
 
@@ -123,6 +125,8 @@ import { FlowskStore } from './core/store/flowsk.store';
             <div class="h-full flex items-center justify-center text-xs text-zinc-400">
               Loading Flowsk workspace...
             </div>
+          } @else if (store.scopeTab() === 'settings' && Boolean(store.workspaceId())) {
+            <app-settings-view />
           } @else if (store.projects().length === 0 && Boolean(store.workspaceId()) && !store.authRequired()) {
             <div class="h-full flex flex-col items-center justify-center gap-3 p-6 text-center">
               <div class="text-sm font-medium text-zinc-800 dark:text-zinc-200">No projects in this workspace yet</div>

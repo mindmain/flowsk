@@ -18,6 +18,14 @@ import {
   ProjectHierarchyNode,
   ProjectModel,
   ProjectTaskCounts,
+  TrackerConnectionModel,
+  TrackerHierarchyModel,
+  TrackerProjectBindingModel,
+  TrackerProvider,
+  TrackerStatusMappingModel,
+  TrackerSyncDirection,
+  TrackerSyncSummaryModel,
+  TrackerTestResultModel,
   PruneResourcesResult,
   PurgeArchivedResult,
   QuestionModel,
@@ -115,6 +123,18 @@ export interface FlowskState {
   readonly activeProjectMarkdownLoading: boolean;
   readonly orphanReport: OrphanResourcesReport;
   readonly lastPruneResult: PruneResourcesResult | null;
+
+  readonly trackerConnection: TrackerConnectionModel | null;
+  readonly trackerBindings: readonly TrackerProjectBindingModel[];
+  readonly trackerHierarchy: TrackerHierarchyModel | null;
+  readonly trackerLoading: boolean;
+  readonly trackerSaving: boolean;
+  readonly trackerTesting: boolean;
+  readonly trackerDiscovering: boolean;
+  readonly trackerSyncing: boolean;
+  readonly trackerTestResult: TrackerTestResultModel | null;
+  readonly lastTrackerSyncResult: TrackerSyncSummaryModel | null;
+  readonly trackerError: string | null;
 }
 
 const EMPTY_ORPHAN_REPORT: OrphanResourcesReport = {
@@ -186,7 +206,22 @@ const INITIAL_STATE: FlowskState = {
   activeProjectMarkdownLoading: false,
   orphanReport: EMPTY_ORPHAN_REPORT,
   lastPruneResult: null,
+  trackerConnection: null,
+  trackerBindings: [],
+  trackerHierarchy: null,
+  trackerLoading: false,
+  trackerSaving: false,
+  trackerTesting: false,
+  trackerDiscovering: false,
+  trackerSyncing: false,
+  trackerTestResult: null,
+  lastTrackerSyncResult: null,
+  trackerError: null,
 };
+
+function isUnauthorizedError(err: unknown): boolean {
+  return err instanceof SanitizedApiError && err.statusCode === 401;
+}
 
 function extractErrorMessage(err: unknown): string {
   if (err instanceof SanitizedApiError) {
@@ -826,12 +861,35 @@ export const FlowskStore = signalStore(
     const listQuestionsSafely = (wsId: string, actorId: string) =>
       rpc.listQuestions(wsId, actorId).pipe(
         catchError((err: unknown) => {
-          if (err instanceof SanitizedApiError && err.statusCode === 401) {
+          if (isUnauthorizedError(err)) {
             return throwError(() => err);
           }
           return of([] as QuestionModel[]);
         }),
       );
+
+    const authLockResetState = (): Partial<FlowskState> => ({
+      streamStatus: 'paused',
+      updateStatus: null,
+      instanceId: '',
+      serverVersion: '',
+      uiProfiles: [],
+      activeProfileName: '',
+      profileSwitchingEnabled: false,
+      questions: [],
+      questionObjectiveFilterId: 'all',
+      trackerConnection: null,
+      trackerBindings: [],
+      trackerHierarchy: null,
+      trackerTestResult: null,
+      lastTrackerSyncResult: null,
+      trackerError: null,
+      trackerLoading: false,
+      trackerSaving: false,
+      trackerTesting: false,
+      trackerDiscovering: false,
+      trackerSyncing: false,
+    });
 
     const connectLiveStream = rxMethod<{ workspaceId: string; actorHandle: string; enabled: boolean }>(
       pipe(
@@ -850,15 +908,7 @@ export const FlowskStore = signalStore(
                     saving: false,
                     authRequired: true,
                     authError: 'Session authentication required. Enter your Flowsk token to continue.',
-                    streamStatus: 'paused',
-                    updateStatus: null,
-                    instanceId: '',
-                    serverVersion: '',
-                    uiProfiles: [],
-                    activeProfileName: '',
-                    profileSwitchingEnabled: false,
-                    questions: [],
-                    questionObjectiveFilterId: 'all',
+                    ...authLockResetState(),
                   });
                   return;
                 }
@@ -885,7 +935,7 @@ export const FlowskStore = signalStore(
     );
 
     const handlePotentialAuthError = (err: unknown): boolean => {
-      if (err instanceof SanitizedApiError && err.statusCode === 401) {
+      if (isUnauthorizedError(err)) {
         pendingStreamSync = false;
         pendingStreamEvent = null;
         patchState(store, {
@@ -894,15 +944,7 @@ export const FlowskStore = signalStore(
           saving: false,
           authRequired: true,
           authError: 'Authentication required. Enter your Flowsk server token to continue.',
-          streamStatus: 'paused',
-          updateStatus: null,
-          instanceId: '',
-          serverVersion: '',
-          uiProfiles: [],
-          activeProfileName: '',
-          profileSwitchingEnabled: false,
-          questions: [],
-          questionObjectiveFilterId: 'all',
+          ...authLockResetState(),
         });
         connectLiveStream({ workspaceId: '', actorHandle: '', enabled: false });
         return true;
@@ -984,6 +1026,9 @@ export const FlowskStore = signalStore(
                   workflowStates: bundle.states,
                   ...inspectorPatch,
                 });
+                if (store.scopeTab() === 'settings') {
+                  loadTrackerSettings({ preserveError: true });
+                }
               },
               error: (err: unknown) => {
                 handlePotentialAuthError(err);
@@ -1091,15 +1136,7 @@ export const FlowskStore = signalStore(
                   authError: null,
                   workspaceSlug: wsSlug,
                   actorHandle: handle,
-                  streamStatus: 'paused',
-                  updateStatus: null,
-                  instanceId: '',
-                  serverVersion: '',
-                  uiProfiles: [],
-                  activeProfileName: '',
-                  profileSwitchingEnabled: false,
-                  questions: [],
-                  questionObjectiveFilterId: 'all',
+                  ...authLockResetState(),
                 });
                 connectLiveStream({ workspaceId: '', actorHandle: '', enabled: false });
                 return EMPTY;
@@ -1222,6 +1259,7 @@ export const FlowskStore = signalStore(
                 });
                 loadUpdateStatus();
                 loadUiProfiles();
+                loadTrackerSettings();
               },
               error: (err: unknown) => {
                 if (!handlePotentialAuthError(err)) {
@@ -1333,6 +1371,12 @@ export const FlowskStore = signalStore(
                   updateStatus: null,
                   orphanReport: EMPTY_ORPHAN_REPORT,
                   lastPruneResult: null,
+                  trackerConnection: null,
+                  trackerBindings: [],
+                  trackerHierarchy: null,
+                  trackerTestResult: null,
+                  lastTrackerSyncResult: null,
+                  trackerError: null,
                   objectiveFilterId: 'all',
                   questionObjectiveFilterId: 'all',
                   toastMessage: res.persisted
@@ -2561,8 +2605,397 @@ export const FlowskStore = signalStore(
       ),
     );
 
+    const loadTrackerSettings = rxMethod<void | { preserveError?: boolean }>(
+      pipe(
+        switchMap((opts) => {
+          const preserveError = opts?.preserveError ?? false;
+          const wsId = store.workspaceId();
+          if (!wsId || store.authRequired()) {
+            return EMPTY;
+          }
+          patchState(store, {
+            trackerLoading: true,
+            ...(preserveError ? {} : { trackerError: null }),
+          });
+          let loadErr: string | null = null;
+          return forkJoin({
+            connections: rpc.listTrackerConnections(wsId).pipe(
+              catchError((err: unknown) => {
+                if (isUnauthorizedError(err)) {
+                  return throwError(() => err);
+                }
+                loadErr ??= extractErrorMessage(err);
+                return of(null);
+              }),
+            ),
+            bindings: rpc.listTrackerBindings(wsId).pipe(
+              catchError((err: unknown) => {
+                if (isUnauthorizedError(err)) {
+                  return throwError(() => err);
+                }
+                loadErr ??= extractErrorMessage(err);
+                return of(null);
+              }),
+            ),
+          }).pipe(
+            tapResponse({
+              next: ({ connections, bindings }) => {
+                const nextConn =
+                  connections !== null
+                    ? (connections.find((c) => c.provider === 'TRACKER_PROVIDER_CLICKUP') ?? connections[0] ?? null)
+                    : undefined;
+                patchState(store, {
+                  trackerLoading: false,
+                  ...(nextConn !== undefined ? { trackerConnection: nextConn } : {}),
+                  ...(bindings !== null ? { trackerBindings: bindings } : {}),
+                  ...(loadErr !== null && !(preserveError && store.trackerError())
+                    ? { trackerError: loadErr }
+                    : {}),
+                });
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  patchState(store, {
+                    trackerLoading: false,
+                    ...(preserveError && store.trackerError()
+                      ? {}
+                      : { trackerError: extractErrorMessage(err) }),
+                  });
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const saveTrackerConnection = rxMethod<
+      UiActionPayload<
+        {
+          provider?: TrackerProvider;
+          displayName: string;
+          apiToken?: string;
+          clearApiToken?: boolean;
+          apiBaseUrl?: string;
+          defaultTeamId?: string;
+          defaultTeamName?: string;
+          enabled: boolean;
+          pollIntervalSeconds: number;
+        },
+        TrackerConnectionModel
+      >
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          patchState(store, { trackerSaving: true, trackerError: null });
+          return rpc
+            .upsertTrackerConnection({
+              workspaceId: store.workspaceId(),
+              ...payload,
+            })
+            .pipe(
+              tapResponse({
+                next: (conn) => {
+                  patchState(store, {
+                    trackerSaving: false,
+                    trackerConnection: conn,
+                    toastMessage: 'ClickUp integration settings saved',
+                  });
+                  onSuccess?.(conn);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, { trackerSaving: false, trackerError: msg });
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
+    const deleteTrackerConnection = rxMethod<UiActionPayload<{ provider?: TrackerProvider }, boolean>>(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          patchState(store, { trackerSaving: true, trackerError: null });
+          return rpc.deleteTrackerConnection(store.workspaceId(), payload.provider ?? 'TRACKER_PROVIDER_CLICKUP').pipe(
+            tapResponse({
+              next: (deleted) => {
+                patchState(store, {
+                  trackerSaving: false,
+                  trackerConnection: null,
+                  trackerBindings: [],
+                  trackerHierarchy: null,
+                  trackerTestResult: null,
+                  toastMessage: 'ClickUp integration disconnected',
+                });
+                onSuccess?.(deleted);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { trackerSaving: false, trackerError: msg });
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const testTrackerConnection = rxMethod<
+      UiActionPayload<{ provider?: TrackerProvider; apiToken?: string; apiBaseUrl?: string }, TrackerTestResultModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          patchState(store, { trackerTesting: true, trackerTestResult: null, trackerError: null });
+          return rpc
+            .testTrackerConnection({
+              workspaceId: store.workspaceId(),
+              provider: payload.provider,
+              apiToken: payload.apiToken,
+              apiBaseUrl: payload.apiBaseUrl,
+            })
+            .pipe(
+              tapResponse({
+                next: (res) => {
+                  patchState(store, {
+                    trackerTesting: false,
+                    trackerTestResult: res,
+                    ...(res.connection ? { trackerConnection: res.connection } : {}),
+                    toastMessage: `Connected to ClickUp as ${res.user.username || res.user.id}`,
+                  });
+                  onSuccess?.(res);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, { trackerTesting: false, trackerTestResult: null, trackerError: msg });
+                    loadTrackerSettings({ preserveError: true });
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
+    const discoverTrackerHierarchy = rxMethod<UiActionPayload<{ teamId?: string }, TrackerHierarchyModel>>(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          patchState(store, { trackerDiscovering: true, trackerError: null });
+          return rpc
+            .discoverTrackerHierarchy(store.workspaceId(), 'TRACKER_PROVIDER_CLICKUP', payload.teamId ?? '')
+            .pipe(
+              tapResponse({
+                next: (hierarchy) => {
+                  patchState(store, {
+                    trackerDiscovering: false,
+                    trackerHierarchy: hierarchy,
+                    toastMessage: `Discovered ${hierarchy.teams.length} ClickUp workspace(s)`,
+                  });
+                  onSuccess?.(hierarchy);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, { trackerDiscovering: false, trackerError: msg });
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
+    const saveTrackerBinding = rxMethod<
+      UiActionPayload<
+        {
+          bindingId?: string;
+          projectId: string;
+          externalTeamId: string;
+          externalSpaceId: string;
+          externalSpaceName: string;
+          externalFolderId?: string;
+          externalFolderName?: string;
+          externalListId: string;
+          externalListName: string;
+          syncDirection: TrackerSyncDirection;
+          onlyAssignedToMe: boolean;
+          includeClosed: boolean;
+          statusMapping: TrackerStatusMappingModel;
+          enabled: boolean;
+        },
+        TrackerProjectBindingModel
+      >
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          patchState(store, { trackerSaving: true, trackerError: null });
+          return rpc
+            .upsertTrackerBinding({
+              workspaceId: store.workspaceId(),
+              ...payload,
+            })
+            .pipe(
+              switchMap((binding) =>
+                rpc.listTrackerBindings(store.workspaceId()).pipe(
+                  switchMap((bindings) => of({ binding, bindings })),
+                ),
+              ),
+              tapResponse({
+                next: ({ binding, bindings }) => {
+                  patchState(store, {
+                    trackerSaving: false,
+                    trackerBindings: bindings,
+                    toastMessage: `Bound list "${binding.externalListName || binding.externalListId}"`,
+                  });
+                  onSuccess?.(binding);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, { trackerSaving: false, trackerError: msg });
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
+    const deleteTrackerBinding = rxMethod<UiActionPayload<{ bindingId: string }, boolean>>(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          patchState(store, { trackerSaving: true, trackerError: null });
+          return rpc.deleteTrackerBinding(store.workspaceId(), payload.bindingId).pipe(
+            tapResponse({
+              next: (deleted) => {
+                patchState(store, {
+                  trackerSaving: false,
+                  trackerBindings: store.trackerBindings().filter((b) => b.id !== payload.bindingId),
+                  toastMessage: 'Project sync binding removed',
+                });
+                onSuccess?.(deleted);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { trackerSaving: false, trackerError: msg });
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const triggerTrackerSync = rxMethod<
+      UiActionPayload<{ projectId?: string; bindingId?: string; dryRun?: boolean }, TrackerSyncSummaryModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          patchState(store, { trackerSyncing: true, trackerError: null });
+          return rpc
+            .triggerTrackerSync({
+              workspaceId: store.workspaceId(),
+              provider: 'TRACKER_PROVIDER_CLICKUP',
+              projectId: payload.projectId,
+              bindingId: payload.bindingId,
+              dryRun: payload.dryRun,
+            })
+            .pipe(
+              switchMap((summary) =>
+                forkJoin({
+                  summary: of(summary),
+                  bindings: rpc
+                    .listTrackerBindings(store.workspaceId())
+                    .pipe(catchError(() => of([...store.trackerBindings()]))),
+                  tasks:
+                    !summary.dryRun && (summary.created > 0 || summary.updated > 0 || summary.pushed > 0 || summary.drifted > 0)
+                      ? rpc.listTasks(store.workspaceId(), store.actorId()).pipe(catchError(() => of(null)))
+                      : of(null),
+                }),
+              ),
+              tapResponse({
+                next: ({ summary, bindings, tasks }) => {
+                  patchState(store, {
+                    trackerSyncing: false,
+                    trackerBindings: bindings,
+                    lastTrackerSyncResult: summary,
+                    ...(tasks ? { workspaceTasks: tasks } : {}),
+                    toastMessage: summary.dryRun
+                      ? `Dry run: ${summary.created} create · ${summary.updated} update · ${summary.pushed} push · ${summary.drifted} drift`
+                      : `Synced: ${summary.created} created · ${summary.updated} updated · ${summary.pushed} pushed`,
+                  });
+                  onSuccess?.(summary);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, { trackerSyncing: false, trackerError: msg });
+                    loadTrackerSettings({ preserveError: true });
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
+    const acknowledgeTaskExternalDrift = rxMethod<{ taskId: string; onSuccess?: (t: TaskModel) => void }>(
+      pipe(
+        concatMap(({ taskId, onSuccess }) => {
+          patchState(store, { saving: true, errorBanner: null });
+          return rpc
+            .updateTask({
+              workspaceId: store.workspaceId(),
+              actorId: store.actorId(),
+              taskId,
+              acknowledgeExternalDrift: true,
+            })
+            .pipe(
+              tapResponse({
+                next: (updated) => {
+                  patchState(store, {
+                    saving: false,
+                    workspaceTasks: store.workspaceTasks().map((t) => (t.id === updated.id ? updated : t)),
+                    toastMessage: `Acknowledged upstream drift on ${updated.identifier}`,
+                  });
+                  flushPendingStreamSync();
+                  onSuccess?.(updated);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    patchState(store, { saving: false, errorBanner: extractErrorMessage(err) });
+                    flushPendingStreamSync();
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
     return {
       bootstrap,
+      loadTrackerSettings,
+      saveTrackerConnection,
+      deleteTrackerConnection,
+      testTrackerConnection,
+      discoverTrackerHierarchy,
+      saveTrackerBinding,
+      deleteTrackerBinding,
+      triggerTrackerSync,
+      acknowledgeTaskExternalDrift,
       loadUpdateStatus,
       loadUiProfiles,
       switchUiProfile,
@@ -2656,6 +3089,9 @@ export const FlowskStore = signalStore(
 
       setScopeTab(scopeTab: ScopeTab): void {
         patchState(store, { scopeTab, statusFilter: 'all' });
+        if (scopeTab === 'settings') {
+          loadTrackerSettings();
+        }
       },
 
       setSearchQuery(searchQuery: string): void {

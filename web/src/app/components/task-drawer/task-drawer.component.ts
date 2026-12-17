@@ -20,6 +20,7 @@ import {
   TaskStatus,
   formatStatusLabel,
   isObjectiveOpen,
+  isSafeHttpUrl,
   questionPrioritySortOrder,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
@@ -62,6 +63,23 @@ interface ResolvedTaskRelationView {
               <span class="font-mono text-xs px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300">
                 {{ task.identifier }}
               </span>
+              @if (task.externalId) {
+                @if (isSafeHttpUrl(task.externalUrl)) {
+                  <a
+                    [href]="task.externalUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    [title]="'Open in ' + (task.externalProvider || 'external tracker')"
+                    class="text-[11px] font-mono px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/20 transition-colors"
+                  >
+                    {{ task.externalId }} ↗
+                  </a>
+                } @else {
+                  <span class="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400">
+                    {{ task.externalId }}
+                  </span>
+                }
+              }
               @if (task.hasMarkdownDoc) {
                 <button
                   type="button"
@@ -224,6 +242,38 @@ interface ResolvedTaskRelationView {
           <!-- Drawer Body -->
           <div class="p-5 flex-1 overflow-y-auto space-y-4">
             @if (activeTab() === 'details') {
+              @if (task.externalUpstreamDrifted) {
+                <div class="p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3">
+                  <div class="space-y-0.5 min-w-0">
+                    <div class="font-medium">
+                      Upstream {{ task.externalProvider || 'ClickUp' }} description/title changed since import — local Flowsk spec preserved
+                    </div>
+                    <div class="text-[11px] opacity-85 flex flex-wrap items-center gap-2">
+                      @if (task.externalStatus) {
+                        <span>Upstream status: <span class="font-mono">{{ task.externalStatus }}</span></span>
+                      }
+                      @if (isSafeHttpUrl(task.externalUrl)) {
+                        <a
+                          [href]="task.externalUrl"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="underline font-mono"
+                        >
+                          View in {{ task.externalProvider || 'ClickUp' }} ↗
+                        </a>
+                      }
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    (click)="store.acknowledgeTaskExternalDrift({ taskId: task.id })"
+                    [disabled]="store.saving()"
+                    class="px-2.5 py-1 rounded-md border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-medium disabled:opacity-50 shrink-0"
+                  >
+                    Acknowledge
+                  </button>
+                </div>
+              }
               <div>
                 <label class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">Title</label>
                 <input
@@ -292,6 +342,17 @@ interface ResolvedTaskRelationView {
                   </select>
                 </div>
               </div>
+
+              @if (task.externalStatus || task.lastSyncedAt) {
+                <div class="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 flex flex-wrap items-center gap-3">
+                  @if (task.externalStatus) {
+                    <span>External status: <span class="text-zinc-700 dark:text-zinc-300">{{ task.externalStatus }}</span></span>
+                  }
+                  @if (task.lastSyncedAt) {
+                    <span>Synced: <span class="text-zinc-700 dark:text-zinc-300">{{ formatTimestamp(task.lastSyncedAt) }}</span></span>
+                  }
+                </div>
+              }
 
               @if (task.lastSignalAt) {
                 <div class="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 flex items-center gap-2">
@@ -629,6 +690,7 @@ export class TaskDrawerComponent {
   readonly store = inject(FlowskStore);
   private readonly platformId = inject(PLATFORM_ID);
   protected readonly isObjectiveOpen = isObjectiveOpen;
+  protected readonly isSafeHttpUrl = isSafeHttpUrl;
   readonly statusColumns = CANONICAL_STATUS_COLUMNS;
   readonly activeTab = signal<'details' | 'markdown' | 'comments' | 'questions'>('details');
   readonly markdownViewMode = signal<'preview' | 'edit'>('preview');

@@ -132,6 +132,28 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           </span>
           <span class="text-[11px] tabular-nums opacity-70">{{ store.workspaceArchivedCount() }}</span>
         </button>
+
+        <button
+          type="button"
+          (click)="selectTab('settings')"
+          class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
+          [class]="tabClass('settings')"
+        >
+          <span class="flex items-center gap-2">
+            <span
+              class="w-1.5 h-1.5 rounded-full"
+              [class]="
+                store.trackerConnection()?.hasApiToken && store.trackerConnection()?.enabled
+                  ? 'bg-emerald-500'
+                  : 'bg-zinc-400'
+              "
+            ></span>
+            <span>Settings</span>
+          </span>
+          @if (store.trackerBindings().length > 0) {
+            <span class="text-[11px] tabular-nums opacity-70">{{ store.trackerBindings().length }}</span>
+          }
+        </button>
       </div>
 
       <!-- Projects Section -->
