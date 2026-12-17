@@ -21,6 +21,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1/flowsk_tracker_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/domain/errs"
 )
@@ -119,10 +120,14 @@ type HandlerSet struct {
 	Language  flowsk_language_pbconnect.LanguageServiceHandler
 	Audit     flowsk_audit_pbconnect.AuditServiceHandler
 	Sync      flowsk_sync_pbconnect.SyncServiceHandler
+	Tracker   flowsk_tracker_pbconnect.TrackerServiceHandler
 }
 
-// Validate checks that every bounded-context ConnectRPC service handler in the set
-// is non-nil prior to starting a production server.
+// Validate checks that every required core bounded-context ConnectRPC service handler
+// (`Workspace`, `Project`, `Objective`, `Task`, `Question`, `Language`, `Audit`) in the
+// set is non-nil prior to starting a server. `Sync` and `Tracker` remain optional so
+// standalone or lightweight test servers without peer sync or external tracker adapters
+// continue passing validation cleanly.
 func (h HandlerSet) Validate() error {
 	const op = "connectrpc.HandlerSet.Validate"
 	var violations []errs.FieldViolation
@@ -190,7 +195,7 @@ type Server interface {
 	Shutdown(ctx context.Context) error
 }
 
-// NewMux constructs a standard `*http.ServeMux` and mounts all seven generated Flowsk
+// NewMux constructs a standard `*http.ServeMux` and mounts all nine generated Flowsk
 // `flowsk_<domain>_pbconnect.New<Domain>ServiceHandler(...)` service prefixes along
 // with `/healthz`.
 //
@@ -232,6 +237,10 @@ func NewMux(handlers HandlerSet, opts ...connect.HandlerOption) *http.ServeMux {
 		path, handler := flowsk_sync_pbconnect.NewSyncServiceHandler(handlers.Sync, opts...)
 		mux.Handle(path, handler)
 	}
+	if handlers.Tracker != nil {
+		path, handler := flowsk_tracker_pbconnect.NewTrackerServiceHandler(handlers.Tracker, opts...)
+		mux.Handle(path, handler)
+	}
 
 	mux.HandleFunc(HealthzPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -262,7 +271,7 @@ type HTTPServer struct {
 // Compile-time check ensuring *HTTPServer satisfies Server.
 var _ Server = (*HTTPServer)(nil)
 
-// NewServer validates handlers, mounts all seven ConnectRPC routes via `NewMux`, and
+// NewServer validates handlers, mounts all nine ConnectRPC routes via `NewMux`, and
 // configures a hardened `*http.Server` ready to serve HTTP/1.1 and optional H2C traffic.
 func NewServer(cfg Config, handlers HandlerSet, opts ...connect.HandlerOption) (*HTTPServer, error) {
 	if err := handlers.Validate(); err != nil {

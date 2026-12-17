@@ -27,6 +27,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 )
@@ -2346,5 +2347,332 @@ func TestInstanceMetadataMigrationIdempotencyAndSyncImmutability(t *testing.T) {
 	}
 	if reopenedMeta.LastSyncedFromInstanceID == nil || *reopenedMeta.LastSyncedFromInstanceID != peerID {
 		t.Fatalf("reopened LastSyncedFromInstanceID = %v, want %s", reopenedMeta.LastSyncedFromInstanceID, peerID)
+	}
+}
+
+// TestExternalTrackerMigrationUpDownUpAndTaskMetadata verifies:
+//   - Reversible Goose migration Up -> Down -> Up for `20261217150000_external_tracker_integrations`.
+//   - Persistence, update, and `ListByExternalProvider` queries across all 7 external task columns.
+func TestExternalTrackerMigrationUpDownUpAndTaskMetadata(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "tracker-mig", "flowsk.db")
+	adapter, err := sqlite.NewAdapter(sqlite.Config{
+		FilePath:    dbPath,
+		EnableWAL:   true,
+		ForeignKeys: true,
+		BusyTimeout: 5 * time.Second,
+		Synchronous: sqlite.SynchronousNormal,
+	})
+	if err != nil {
+		t.Fatalf("NewAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+
+	const trackerMigVer int64 = 20261217150000
+	verUp, err := adapter.Migrations().Up(ctx)
+	if err != nil {
+		t.Fatalf("Migrations().Up: %v", err)
+	}
+	if verUp < trackerMigVer {
+		t.Fatalf("expected migration version >= %d, got %d", trackerMigVer, verUp)
+	}
+
+	tableExists := func(name string) bool {
+		t.Helper()
+		var cnt int
+		if sErr := adapter.SQLCBridge().ReadDBTX().QueryRowContext(
+			ctx,
+			"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+			name,
+		).Scan(&cnt); sErr != nil {
+			t.Fatalf("query sqlite_master for %s: %v", name, sErr)
+		}
+		return cnt == 1
+	}
+	indexExists := func(name string) bool {
+		t.Helper()
+		var cnt int
+		if sErr := adapter.SQLCBridge().ReadDBTX().QueryRowContext(
+			ctx,
+			"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+			name,
+		).Scan(&cnt); sErr != nil {
+			t.Fatalf("query sqlite_master index %s: %v", name, sErr)
+		}
+		return cnt == 1
+	}
+	taskColumns := func() map[string]bool {
+		t.Helper()
+		rows, qErr := adapter.SQLCBridge().ReadDBTX().QueryContext(ctx, "PRAGMA table_info(tasks)")
+		if qErr != nil {
+			t.Fatalf("PRAGMA table_info(tasks): %v", qErr)
+		}
+		defer func() { _ = rows.Close() }()
+		cols := make(map[string]bool)
+		for rows.Next() {
+			var cid int
+			var name, colType string
+			var notnull int
+			var dflt *string
+			var pk int
+			if sErr := rows.Scan(&cid, &name, &colType, &notnull, &dflt, &pk); sErr != nil {
+				t.Fatalf("scan PRAGMA table_info: %v", sErr)
+			}
+			cols[name] = true
+		}
+		if rErr := rows.Err(); rErr != nil {
+			t.Fatalf("rows.Err PRAGMA table_info: %v", rErr)
+		}
+		return cols
+	}
+	externalTaskCols := []string{
+		"external_provider",
+		"external_url",
+		"external_status",
+		"external_updated_at",
+		"last_synced_at",
+		"external_content_hash",
+		"external_upstream_drifted",
+	}
+
+	if !tableExists("tracker_connections") || !tableExists("tracker_project_bindings") {
+		t.Fatal("expected tracker_connections and tracker_project_bindings after Up")
+	}
+	if !indexExists("idx_tasks_project_external_provider") {
+		t.Fatal("expected idx_tasks_project_external_provider after Up")
+	}
+	colsUp := taskColumns()
+	for _, col := range externalTaskCols {
+		if !colsUp[col] {
+			t.Fatalf("expected tasks column %q after Up", col)
+		}
+	}
+
+	verDown := verUp
+	for verDown >= trackerMigVer {
+		verDown, err = adapter.Migrations().Down(ctx)
+		if err != nil {
+			t.Fatalf("Migrations().Down(external_tracker): %v", err)
+		}
+	}
+	if tableExists("tracker_connections") || tableExists("tracker_project_bindings") {
+		t.Fatal("expected tracker tables dropped after Down")
+	}
+	if indexExists("idx_tasks_project_external_provider") {
+		t.Fatal("expected idx_tasks_project_external_provider dropped after Down")
+	}
+	colsDown := taskColumns()
+	for _, col := range externalTaskCols {
+		if colsDown[col] {
+			t.Fatalf("expected tasks column %q removed after Down", col)
+		}
+	}
+
+	if reUpVer, err := adapter.Migrations().Up(ctx); err != nil || reUpVer != verUp {
+		t.Fatalf("Migrations().Up (re-apply): ver=%d want=%d err=%v", reUpVer, verUp, err)
+	}
+	if !tableExists("tracker_connections") || !tableExists("tracker_project_bindings") {
+		t.Fatal("expected tracker tables restored after re-Up")
+	}
+	if !indexExists("idx_tasks_project_external_provider") {
+		t.Fatal("expected idx_tasks_project_external_provider restored after re-Up")
+	}
+	colsReUp := taskColumns()
+	for _, col := range externalTaskCols {
+		if !colsReUp[col] {
+			t.Fatalf("expected tasks column %q restored after re-Up", col)
+		}
+	}
+
+	ws := workspace.Workspace{ID: uuid.New(), Slug: "trk-ws", Name: "Tracker WS"}
+	actorID := uuid.New()
+	proj := project.Project{
+		ID:          uuid.New(),
+		WorkspaceID: ws.ID,
+		Slug:        "trk-proj",
+		KeyPrefix:   "TRK",
+		Name:        "Tracker Project",
+		Status:      project.StatusActive,
+		CreatedBy:   actorID,
+	}
+	extUpd := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Millisecond)
+	syncedAt := time.Now().UTC().Truncate(time.Millisecond)
+	tsk := task.Task{
+		ID:                      uuid.New(),
+		WorkspaceID:             ws.ID,
+		ProjectID:               proj.ID,
+		Key:                     "TRK-1",
+		ExternalID:              "CU-86xyz",
+		ExternalProvider:        "clickup",
+		ExternalURL:             "https://app.clickup.com/t/86xyz",
+		ExternalStatus:          "in progress",
+		ExternalUpdatedAt:       &extUpd,
+		LastSyncedAt:            &syncedAt,
+		ExternalContentHash:     "0123456789abcdef",
+		ExternalUpstreamDrifted: true,
+		Kind:                    task.KindFeature,
+		Title:                   "ClickUp Task",
+		Status:                  task.StatusInProgress,
+		CreatedBy:               actorID,
+	}
+
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		wRepo := adapter.WorkspaceRepository().WithScope(scope)
+		if err := wRepo.Create(txCtx, ws); err != nil {
+			return err
+		}
+		if err := wRepo.UpsertMember(txCtx, workspace.WorkspaceMember{
+			WorkspaceID: ws.ID,
+			ActorID:     actorID,
+			Kind:        authctx.ActorKindHuman,
+			Handle:      "trk-op",
+			DisplayName: "Tracker Op",
+			Role:        workspace.MemberRoleOwner,
+		}); err != nil {
+			return err
+		}
+		if err := adapter.ProjectRepository().WithScope(scope).Create(txCtx, proj); err != nil {
+			return err
+		}
+		return adapter.TaskRepository().WithScope(scope).Create(txCtx, tsk)
+	}); err != nil {
+		t.Fatalf("seed tracker task: %v", err)
+	}
+
+	got, err := adapter.TaskRepository().GetByID(ctx, ws.ID, tsk.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if got.ExternalProvider != "clickup" || got.ExternalURL != "https://app.clickup.com/t/86xyz" ||
+		got.ExternalStatus != "in progress" || !got.ExternalUpstreamDrifted ||
+		got.ExternalContentHash != "0123456789abcdef" ||
+		got.ExternalUpdatedAt == nil || !got.ExternalUpdatedAt.Equal(extUpd) ||
+		got.LastSyncedAt == nil || !got.LastSyncedAt.Equal(syncedAt) {
+		t.Fatalf("unexpected GetByID external fields: %+v", got)
+	}
+
+	listed, err := adapter.TaskRepository().ListByExternalProvider(ctx, ws.ID, proj.ID, "clickup")
+	if err != nil || len(listed) != 1 || listed[0].ID != tsk.ID {
+		t.Fatalf("ListByExternalProvider = %+v (err=%v)", listed, err)
+	}
+
+	got.ExternalUpstreamDrifted = false
+	got.ExternalStatus = "complete"
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		return adapter.TaskRepository().WithScope(scope).Update(txCtx, got, nil)
+	}); err != nil {
+		t.Fatalf("Update external metadata: %v", err)
+	}
+	after, err := adapter.TaskRepository().GetByID(ctx, ws.ID, tsk.ID)
+	if err != nil {
+		t.Fatalf("GetByID after update: %v", err)
+	}
+	if after.ExternalUpstreamDrifted || after.ExternalStatus != "complete" {
+		t.Fatalf("expected updated drift/status, got %+v", after)
+	}
+
+	// Verify UpdateExternalSyncMetadata updates external columns + DB LastSyncedAt without bumping UpdatedAt.
+	time.Sleep(5 * time.Millisecond)
+	nextStatus := "in review"
+	nextHash := "fedcba9876543210"
+	driftOn := true
+	var syncedTask task.Task
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		var uErr error
+		syncedTask, uErr = adapter.TaskRepository().WithScope(scope).UpdateExternalSyncMetadata(txCtx, ws.ID, tsk.ID, task.ExternalSyncMetadataPatch{
+			ExternalStatus:          &nextStatus,
+			ExternalContentHash:     &nextHash,
+			ExternalUpstreamDrifted: &driftOn,
+		})
+		return uErr
+	}); err != nil {
+		t.Fatalf("UpdateExternalSyncMetadata: %v", err)
+	}
+	if !syncedTask.UpdatedAt.Equal(after.UpdatedAt) {
+		t.Fatalf("expected UpdateExternalSyncMetadata to preserve UpdatedAt (%v), got %v", after.UpdatedAt, syncedTask.UpdatedAt)
+	}
+	if syncedTask.LastSyncedAt == nil || !syncedTask.LastSyncedAt.After(after.UpdatedAt) {
+		t.Fatalf("expected DB-stamped LastSyncedAt > %v, got %v", after.UpdatedAt, syncedTask.LastSyncedAt)
+	}
+	if syncedTask.ExternalStatus != "in review" || syncedTask.ExternalContentHash != nextHash || !syncedTask.ExternalUpstreamDrifted {
+		t.Fatalf("unexpected synced task external fields: %+v", syncedTask)
+	}
+
+	// Verify default SyncDirectionTwoWayStatus and ProjectRepository.SoftDelete cascading to tracker_project_bindings.
+	conn := tracker.Connection{
+		ID:                  uuid.New(),
+		WorkspaceID:         ws.ID,
+		Provider:            tracker.ProviderClickUp,
+		DisplayName:         "ClickUp WS",
+		APIToken:            "pk_test_1234567890",
+		Enabled:             true,
+		PollIntervalSeconds: 60,
+	}
+	binding := tracker.ProjectBinding{
+		ID:               uuid.New(),
+		WorkspaceID:      ws.ID,
+		ProjectID:        proj.ID,
+		ConnectionID:     conn.ID,
+		Provider:         tracker.ProviderClickUp,
+		ExternalListID:   "list-123",
+		ExternalListName: "Backlog",
+		Enabled:          true,
+	}
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		tRepo := adapter.TrackerRepository().WithScope(scope)
+		if cErr := tRepo.CreateConnection(txCtx, conn); cErr != nil {
+			return cErr
+		}
+		return tRepo.CreateBinding(txCtx, binding)
+	}); err != nil {
+		t.Fatalf("CreateConnection/CreateBinding: %v", err)
+	}
+	gotBinding, err := adapter.TrackerRepository().GetBindingByID(ctx, ws.ID, binding.ID)
+	if err != nil {
+		t.Fatalf("GetBindingByID: %v", err)
+	}
+	if gotBinding.SyncDirection != tracker.SyncDirectionTwoWayStatus {
+		t.Fatalf("expected default SyncDirection two_way_status, got %q", gotBinding.SyncDirection)
+	}
+
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		return adapter.ProjectRepository().WithScope(scope).SoftDelete(txCtx, ws.ID, proj.ID)
+	}); err != nil {
+		t.Fatalf("ProjectRepository.SoftDelete cascade: %v", err)
+	}
+	if _, err := adapter.TrackerRepository().GetBindingByID(ctx, ws.ID, binding.ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for binding after Project.SoftDelete cascade, got %v", err)
+	}
+	var deletedAt *string
+	if qErr := adapter.SQLCBridge().ReadDBTX().QueryRowContext(
+		ctx,
+		"SELECT deleted_at FROM tracker_project_bindings WHERE id = ?",
+		binding.ID.String(),
+	).Scan(&deletedAt); qErr != nil {
+		t.Fatalf("query binding deleted_at: %v", qErr)
+	}
+	if deletedAt == nil || *deletedAt == "" {
+		t.Fatal("expected tracker_project_bindings.deleted_at to be stamped after Project.SoftDelete")
+	}
+
+	// Verify ListPollableConnections excludes soft-deleted workspaces.
+	if pollable, err := adapter.TrackerRepository().ListPollableConnections(ctx); err != nil || len(pollable) == 0 {
+		t.Fatalf("expected pollable connection before workspace soft-delete, got %d (err=%v)", len(pollable), err)
+	}
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		return adapter.WorkspaceRepository().WithScope(scope).SoftDelete(txCtx, ws.ID)
+	}); err != nil {
+		t.Fatalf("WorkspaceRepository.SoftDelete: %v", err)
+	}
+	if pollable, err := adapter.TrackerRepository().ListPollableConnections(ctx); err != nil {
+		t.Fatalf("ListPollableConnections after workspace soft-delete: %v", err)
+	} else {
+		for _, c := range pollable {
+			if c.ID == conn.ID {
+				t.Fatal("expected pollable connections to exclude soft-deleted workspace")
+			}
+		}
 	}
 }

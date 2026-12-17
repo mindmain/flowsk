@@ -42,6 +42,7 @@ var errGenericInternal = errors.New("internal server error")
 //   - `errs.ErrConflict` -> `connect.CodeAlreadyExists`
 //   - `errs.ErrLeaseHeld` -> `connect.CodeFailedPrecondition`
 //   - `errs.ErrPreconditionFailed` -> `connect.CodeFailedPrecondition`
+//   - `errs.ErrUnavailable` -> `connect.CodeUnavailable`
 //   - Any other error -> `connect.CodeInternal` with generic `"internal server error"`
 //     (never exposing `DomainError.Cause`, SQL constraint names, DSNs, or driver strings).
 func MapDomainError(err error) *connect.Error {
@@ -75,6 +76,8 @@ func MapDomainError(err error) *connect.Error {
 		return connect.NewError(connect.CodeFailedPrecondition, safeClientError(err, errs.ErrLeaseHeld.Error()))
 	case errors.Is(err, errs.ErrPreconditionFailed):
 		return connect.NewError(connect.CodeFailedPrecondition, safeClientError(err, errs.ErrPreconditionFailed.Error()))
+	case errors.Is(err, errs.ErrUnavailable):
+		return connect.NewError(connect.CodeUnavailable, safeClientError(err, errs.ErrUnavailable.Error()))
 	default:
 		return connect.NewError(connect.CodeInternal, errGenericInternal)
 	}

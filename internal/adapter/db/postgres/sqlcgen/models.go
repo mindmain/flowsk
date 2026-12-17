@@ -135,32 +135,39 @@ type Question struct {
 }
 
 type Task struct {
-	ID                 uuid.UUID  `json:"id"`
-	WorkspaceID        uuid.UUID  `json:"workspace_id"`
-	ProjectID          uuid.UUID  `json:"project_id"`
-	ObjectiveID        *uuid.UUID `json:"objective_id"`
-	ParentTaskID       *uuid.UUID `json:"parent_task_id"`
-	StateID            uuid.UUID  `json:"state_id"`
-	SequenceNumber     int64      `json:"sequence_number"`
-	Identifier         string     `json:"identifier"`
-	Kind               string     `json:"kind"`
-	Priority           int32      `json:"priority"`
-	Title              string     `json:"title"`
-	Description        string     `json:"description"`
-	AcceptanceCriteria string     `json:"acceptance_criteria"`
-	EstimatePoints     *int32     `json:"estimate_points"`
-	ReporterActorID    *uuid.UUID `json:"reporter_actor_id"`
-	AssigneeActorID    *uuid.UUID `json:"assignee_actor_id"`
-	ClaimedByActorID   *uuid.UUID `json:"claimed_by_actor_id"`
-	ClaimToken         *string    `json:"claim_token"`
-	ClaimExpiresAt     *time.Time `json:"claim_expires_at"`
-	CompletedAt        *time.Time `json:"completed_at"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
-	DeletedAt          *time.Time `json:"deleted_at"`
-	HasMarkdownDoc     bool       `json:"has_markdown_doc"`
-	ExternalID         *string    `json:"external_id"`
-	LastSignalAt       *time.Time `json:"last_signal_at"`
+	ID                      uuid.UUID  `json:"id"`
+	WorkspaceID             uuid.UUID  `json:"workspace_id"`
+	ProjectID               uuid.UUID  `json:"project_id"`
+	ObjectiveID             *uuid.UUID `json:"objective_id"`
+	ParentTaskID            *uuid.UUID `json:"parent_task_id"`
+	StateID                 uuid.UUID  `json:"state_id"`
+	SequenceNumber          int64      `json:"sequence_number"`
+	Identifier              string     `json:"identifier"`
+	Kind                    string     `json:"kind"`
+	Priority                int32      `json:"priority"`
+	Title                   string     `json:"title"`
+	Description             string     `json:"description"`
+	AcceptanceCriteria      string     `json:"acceptance_criteria"`
+	EstimatePoints          *int32     `json:"estimate_points"`
+	ReporterActorID         *uuid.UUID `json:"reporter_actor_id"`
+	AssigneeActorID         *uuid.UUID `json:"assignee_actor_id"`
+	ClaimedByActorID        *uuid.UUID `json:"claimed_by_actor_id"`
+	ClaimToken              *string    `json:"claim_token"`
+	ClaimExpiresAt          *time.Time `json:"claim_expires_at"`
+	CompletedAt             *time.Time `json:"completed_at"`
+	CreatedAt               time.Time  `json:"created_at"`
+	UpdatedAt               time.Time  `json:"updated_at"`
+	DeletedAt               *time.Time `json:"deleted_at"`
+	HasMarkdownDoc          bool       `json:"has_markdown_doc"`
+	ExternalID              *string    `json:"external_id"`
+	LastSignalAt            *time.Time `json:"last_signal_at"`
+	ExternalProvider        *string    `json:"external_provider"`
+	ExternalUrl             *string    `json:"external_url"`
+	ExternalStatus          *string    `json:"external_status"`
+	ExternalUpdatedAt       *time.Time `json:"external_updated_at"`
+	LastSyncedAt            *time.Time `json:"last_synced_at"`
+	ExternalContentHash     *string    `json:"external_content_hash"`
+	ExternalUpstreamDrifted bool       `json:"external_upstream_drifted"`
 }
 
 type TaskComment struct {
@@ -191,6 +198,52 @@ type TaskRelation struct {
 	RelationType     string     `json:"relation_type"`
 	CreatedByActorID *uuid.UUID `json:"created_by_actor_id"`
 	CreatedAt        time.Time  `json:"created_at"`
+}
+
+type TrackerConnection struct {
+	ID                  uuid.UUID  `json:"id"`
+	WorkspaceID         uuid.UUID  `json:"workspace_id"`
+	Provider            string     `json:"provider"`
+	DisplayName         string     `json:"display_name"`
+	ApiToken            string     `json:"api_token"`
+	ApiBaseUrl          string     `json:"api_base_url"`
+	DefaultTeamID       string     `json:"default_team_id"`
+	DefaultTeamName     string     `json:"default_team_name"`
+	Enabled             bool       `json:"enabled"`
+	PollIntervalSeconds int32      `json:"poll_interval_seconds"`
+	LastTestedAt        *time.Time `json:"last_tested_at"`
+	LastError           string     `json:"last_error"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	DeletedAt           *time.Time `json:"deleted_at"`
+}
+
+type TrackerProjectBinding struct {
+	ID                  uuid.UUID  `json:"id"`
+	WorkspaceID         uuid.UUID  `json:"workspace_id"`
+	ProjectID           uuid.UUID  `json:"project_id"`
+	ConnectionID        uuid.UUID  `json:"connection_id"`
+	Provider            string     `json:"provider"`
+	ExternalTeamID      string     `json:"external_team_id"`
+	ExternalSpaceID     string     `json:"external_space_id"`
+	ExternalSpaceName   string     `json:"external_space_name"`
+	ExternalFolderID    string     `json:"external_folder_id"`
+	ExternalFolderName  string     `json:"external_folder_name"`
+	ExternalListID      string     `json:"external_list_id"`
+	ExternalListName    string     `json:"external_list_name"`
+	SyncDirection       string     `json:"sync_direction"`
+	OnlyAssignedToMe    bool       `json:"only_assigned_to_me"`
+	IncludeClosed       bool       `json:"include_closed"`
+	StatusMapJson       string     `json:"status_map_json"`
+	LastCursorMs        int64      `json:"last_cursor_ms"`
+	LastSyncedAt        *time.Time `json:"last_synced_at"`
+	LastSyncStatus      string     `json:"last_sync_status"`
+	LastSyncSummaryJson string     `json:"last_sync_summary_json"`
+	LastSyncError       string     `json:"last_sync_error"`
+	Enabled             bool       `json:"enabled"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	DeletedAt           *time.Time `json:"deleted_at"`
 }
 
 type WorkflowState struct {

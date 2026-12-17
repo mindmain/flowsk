@@ -7,8 +7,10 @@ package sqlite_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -702,5 +704,144 @@ func TestSyncRepository_WorkspaceScopedIsolation(t *testing.T) {
 	}
 	if _, err := dst.svc.GetInstanceInfo(ctx, "extra"); !errors.Is(err, errs.ErrNotFound) {
 		t.Fatalf("expected source 'extra' workspace not imported in scoped sync, got err=%v", err)
+	}
+}
+
+func TestSyncRepository_ExternalMetadataMirroredAndSecretsExcluded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	src := openSyncNode(t, "ext-src")
+	dst := openSyncNode(t, "ext-dst")
+
+	ws := workspace.Workspace{ID: uuid.New(), Slug: "default", Name: "Shared Workspace"}
+	actorID := uuid.New()
+	proj := project.Project{
+		ID:          uuid.New(),
+		WorkspaceID: ws.ID,
+		Slug:        "core",
+		KeyPrefix:   "CORE",
+		Name:        "Core",
+		Status:      project.StatusActive,
+		CreatedBy:   actorID,
+	}
+	extUpd := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Millisecond)
+	syncedAt := time.Now().UTC().Add(-1 * time.Minute).Truncate(time.Millisecond)
+	srcTask := task.Task{
+		ID:                      uuid.New(),
+		WorkspaceID:             ws.ID,
+		ProjectID:               proj.ID,
+		Key:                     "CORE-1",
+		ExternalID:              "CU-999",
+		ExternalProvider:        "clickup",
+		ExternalURL:             "https://app.clickup.com/t/999",
+		ExternalStatus:          "in review",
+		ExternalUpdatedAt:       &extUpd,
+		LastSyncedAt:            &syncedAt,
+		ExternalContentHash:     "abcdef0123456789",
+		ExternalUpstreamDrifted: true,
+		Kind:                    task.KindFeature,
+		Title:                   "Mirrored External Task",
+		Status:                  task.StatusInReview,
+		CreatedBy:               actorID,
+	}
+
+	seedBase := func(node syncNode, tokenVal string) {
+		t.Helper()
+		if err := node.adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+			wTx := node.adapter.WorkspaceRepository().WithScope(scope)
+			if err := wTx.Create(txCtx, ws); err != nil {
+				return err
+			}
+			if err := wTx.UpsertMember(txCtx, workspace.WorkspaceMember{
+				WorkspaceID: ws.ID,
+				ActorID:     actorID,
+				Kind:        authctx.ActorKindHuman,
+				Handle:      "op",
+				DisplayName: "Operator",
+				Role:        workspace.MemberRoleOwner,
+			}); err != nil {
+				return err
+			}
+			if err := node.adapter.ProjectRepository().WithScope(scope).Create(txCtx, proj); err != nil {
+				return err
+			}
+			connID := uuid.New()
+			sqlTx := scope.TxHandle().(sqlite.TxHandle).SQLTx
+			if _, err := sqlTx.ExecContext(txCtx, `
+				INSERT INTO tracker_connections (id, workspace_id, provider, display_name, api_token)
+				VALUES (?, ?, 'clickup', 'ClickUp', ?)
+			`, connID.String(), ws.ID.String(), tokenVal); err != nil {
+				return err
+			}
+			if _, err := sqlTx.ExecContext(txCtx, `
+				INSERT INTO tracker_project_bindings (id, workspace_id, project_id, connection_id, provider, external_list_id)
+				VALUES (?, ?, ?, ?, 'clickup', 'list-123')
+			`, uuid.New().String(), ws.ID.String(), proj.ID.String(), connID.String()); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seedBase: %v", err)
+		}
+	}
+
+	seedBase(src, "pk_src_secret_DO_NOT_EXPORT")
+	seedBase(dst, "pk_dst_local_secret_KEEP")
+	if err := src.adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		return src.adapter.TaskRepository().WithScope(scope).Create(txCtx, srcTask)
+	}); err != nil {
+		t.Fatalf("create srcTask: %v", err)
+	}
+
+	snap, err := src.svc.ExportSnapshot(ctx, "")
+	if err != nil {
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	rawJSON, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("json.Marshal snapshot: %v", err)
+	}
+	if strings.Contains(string(rawJSON), "pk_src_secret_DO_NOT_EXPORT") || strings.Contains(string(rawJSON), "list-123") {
+		t.Fatalf("expected snapshot JSON to exclude tracker_connections secrets and bindings, got: %s", string(rawJSON))
+	}
+
+	res, err := dst.svc.ImportSnapshot(ctx, snap, domainsync.ImportOptions{})
+	if err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
+	}
+	if !res.Applied {
+		t.Fatal("expected Applied=true")
+	}
+
+	dstGot, err := dst.adapter.TaskRepository().GetByID(ctx, ws.ID, srcTask.ID)
+	if err != nil {
+		t.Fatalf("dst GetByID: %v", err)
+	}
+	if dstGot.ExternalProvider != "clickup" || dstGot.ExternalURL != "https://app.clickup.com/t/999" ||
+		dstGot.ExternalStatus != "in review" || !dstGot.ExternalUpstreamDrifted ||
+		dstGot.ExternalContentHash != "abcdef0123456789" ||
+		dstGot.ExternalUpdatedAt == nil || !dstGot.ExternalUpdatedAt.Equal(extUpd) ||
+		dstGot.LastSyncedAt == nil || !dstGot.LastSyncedAt.Equal(syncedAt) {
+		t.Fatalf("mirrored task external fields mismatch on target: %+v", dstGot)
+	}
+
+	// Verify target's own tracker_connections AND tracker_project_bindings survived intact (no FK cascade delete!)
+	// and source secret never arrived on target.
+	var dstTok string
+	var dstBindingList string
+	if err := dst.adapter.SQLCBridge().ReadDBTX().QueryRowContext(
+		ctx,
+		`SELECT api_token FROM tracker_connections WHERE workspace_id = ? AND provider = 'clickup'`,
+		ws.ID.String(),
+	).Scan(&dstTok); err != nil || dstTok != "pk_dst_local_secret_KEEP" {
+		t.Fatalf("expected target local tracker connection token preserved, got %q (err=%v)", dstTok, err)
+	}
+	if err := dst.adapter.SQLCBridge().ReadDBTX().QueryRowContext(
+		ctx,
+		`SELECT external_list_id FROM tracker_project_bindings WHERE workspace_id = ? AND project_id = ?`,
+		ws.ID.String(), proj.ID.String(),
+	).Scan(&dstBindingList); err != nil || dstBindingList != "list-123" {
+		t.Fatalf("expected target local tracker_project_bindings preserved across kept project upsert, got %q (err=%v)", dstBindingList, err)
 	}
 }

@@ -169,12 +169,12 @@ func (r *SyncRepository) ImportSnapshot(
 		return domainsync.RepoImportOutcome{}, err
 	}
 
-	keptWSIDs, keptActorIDs, err := computePostgresKeptIDs(ctx, op, pgxTx, targetScopeWSIDs, source)
+	keptWSIDs, keptActorIDs, keptProjectIDs, err := computePostgresKeptIDs(ctx, op, pgxTx, targetScopeWSIDs, source)
 	if err != nil {
 		return domainsync.RepoImportOutcome{}, err
 	}
 
-	if err := deletePostgresScopeData(ctx, op, pgxTx, slug == "", targetScopeWSIDs, keptWSIDs, keptActorIDs); err != nil {
+	if err := deletePostgresScopeData(ctx, op, pgxTx, slug == "", targetScopeWSIDs, keptWSIDs, keptActorIDs, keptProjectIDs); err != nil {
 		return domainsync.RepoImportOutcome{}, err
 	}
 
@@ -508,7 +508,7 @@ func exportPostgresSnapshotFiltered(
 	}
 
 	// 8. tasks
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at FROM tasks`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted FROM tasks`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
@@ -520,6 +520,8 @@ func exportPostgresSnapshotFiltered(
 			&r.AcceptanceCriteria, &r.EstimatePoints, &r.ReporterActorID, &r.AssigneeActorID,
 			&r.ClaimedByActorID, &r.ClaimToken, &r.ClaimExpiresAt, &r.CompletedAt,
 			&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt, &r.HasMarkdownDoc, &r.ExternalID, &r.LastSignalAt,
+			&r.ExternalProvider, &r.ExternalURL, &r.ExternalStatus, &r.ExternalUpdatedAt,
+			&r.LastSyncedAt, &r.ExternalContentHash, &r.ExternalUpstreamDrifted,
 		); sErr != nil {
 			rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan task: %w", op, sErr)
@@ -717,9 +719,9 @@ func computePostgresKeptIDs(
 	pgxTx pgx.Tx,
 	targetScopeWSIDs []uuid.UUID,
 	source domainsync.InstanceSnapshot,
-) (keptWS []uuid.UUID, keptActors []uuid.UUID, err error) {
+) (keptWS []uuid.UUID, keptActors []uuid.UUID, keptProjects []uuid.UUID, err error) {
 	if len(targetScopeWSIDs) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	tgtWSSet := make(map[uuid.UUID]struct{}, len(targetScopeWSIDs))
@@ -734,26 +736,48 @@ func computePostgresKeptIDs(
 
 	rows, err := pgxTx.Query(ctx, `SELECT id FROM actors WHERE workspace_id = ANY($1::uuid[])`, targetScopeWSIDs)
 	if err != nil {
-		return nil, nil, db.MapSQLDriverError(op, err)
+		return nil, nil, nil, db.MapSQLDriverError(op, err)
 	}
 	tgtActorSet := make(map[uuid.UUID]struct{})
 	for rows.Next() {
 		var id uuid.UUID
 		if sErr := rows.Scan(&id); sErr != nil {
 			rows.Close()
-			return nil, nil, sErr
+			return nil, nil, nil, sErr
 		}
 		tgtActorSet[id] = struct{}{}
 	}
 	if err := finishPgxRows(op, rows); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for _, a := range source.Actors {
 		if _, ok := tgtActorSet[a.ID]; ok {
 			keptActors = append(keptActors, a.ID)
 		}
 	}
-	return keptWS, keptActors, nil
+
+	projRows, err := pgxTx.Query(ctx, `SELECT id FROM projects WHERE workspace_id = ANY($1::uuid[])`, targetScopeWSIDs)
+	if err != nil {
+		return nil, nil, nil, db.MapSQLDriverError(op, err)
+	}
+	tgtProjSet := make(map[uuid.UUID]struct{})
+	for projRows.Next() {
+		var id uuid.UUID
+		if sErr := projRows.Scan(&id); sErr != nil {
+			projRows.Close()
+			return nil, nil, nil, sErr
+		}
+		tgtProjSet[id] = struct{}{}
+	}
+	if err := finishPgxRows(op, projRows); err != nil {
+		return nil, nil, nil, err
+	}
+	for _, p := range source.Projects {
+		if _, ok := tgtProjSet[p.ID]; ok {
+			keptProjects = append(keptProjects, p.ID)
+		}
+	}
+	return keptWS, keptActors, keptProjects, nil
 }
 
 func deletePostgresScopeData(
@@ -764,6 +788,7 @@ func deletePostgresScopeData(
 	targetScopeWSIDs []uuid.UUID,
 	keptWSIDs []uuid.UUID,
 	keptActorIDs []uuid.UUID,
+	keptProjectIDs []uuid.UUID,
 ) error {
 	if !fullInstance && len(targetScopeWSIDs) == 0 {
 		return nil
@@ -833,11 +858,37 @@ func deletePostgresScopeData(
 		{`DELETE FROM labels`, ` WHERE workspace_id = ANY($1::uuid[])`},
 		{`DELETE FROM workflow_states`, ` WHERE workspace_id = ANY($1::uuid[])`},
 		{`DELETE FROM project_bindings`, ` WHERE workspace_id = ANY($1::uuid[])`},
-		{`DELETE FROM projects`, ` WHERE workspace_id = ANY($1::uuid[])`},
 	}
 	for _, st := range stmts {
 		if err := execScoped(st.base, st.scoped); err != nil {
 			return err
+		}
+	}
+
+	// Preserve kept projects across sync so local non-exported FKs (such as tracker_project_bindings)
+	// are not cascade-deleted, and detach stale created_by_actor_id references prior to actor cleanup.
+	if err := execScoped(`UPDATE projects SET created_by_actor_id = NULL`, ` WHERE workspace_id = ANY($1::uuid[])`); err != nil {
+		return err
+	}
+	if fullInstance {
+		if len(keptProjectIDs) > 0 {
+			if _, err := pgxTx.Exec(ctx, `DELETE FROM projects WHERE NOT (id = ANY($1::uuid[]))`, keptProjectIDs); err != nil {
+				return db.MapSQLDriverError(op, err)
+			}
+		} else {
+			if _, err := pgxTx.Exec(ctx, `DELETE FROM projects`); err != nil {
+				return db.MapSQLDriverError(op, err)
+			}
+		}
+	} else {
+		if len(keptProjectIDs) > 0 {
+			if _, err := pgxTx.Exec(ctx, `DELETE FROM projects WHERE workspace_id = ANY($1::uuid[]) AND NOT (id = ANY($2::uuid[]))`, targetScopeWSIDs, keptProjectIDs); err != nil {
+				return db.MapSQLDriverError(op, err)
+			}
+		} else {
+			if _, err := pgxTx.Exec(ctx, `DELETE FROM projects WHERE workspace_id = ANY($1::uuid[])`, targetScopeWSIDs); err != nil {
+				return db.MapSQLDriverError(op, err)
+			}
 		}
 	}
 
@@ -882,9 +933,14 @@ func deletePostgresScopeData(
 		}
 	}
 
-	// 4. Temporarily de-conflict kept workspace slugs & actor handles before upsert.
+	// 4. Temporarily de-conflict kept workspace slugs, project slugs/prefixes, & actor handles before upsert.
 	if len(keptWSIDs) > 0 {
 		if _, err := pgxTx.Exec(ctx, `UPDATE workspaces SET slug = '__sync_tmp_' || id::text WHERE id = ANY($1::uuid[])`, keptWSIDs); err != nil {
+			return db.MapSQLDriverError(op, err)
+		}
+	}
+	if len(keptProjectIDs) > 0 {
+		if _, err := pgxTx.Exec(ctx, `UPDATE projects SET slug = '__sync_tmp_' || id::text, key_prefix = '__sync_tmp_' || id::text WHERE id = ANY($1::uuid[])`, keptProjectIDs); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}
 	}
@@ -946,6 +1002,19 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 		if _, err := pgxTx.Exec(ctx, `
 			INSERT INTO projects (id, workspace_id, key_prefix, slug, name, description, status, issue_counter, created_by_actor_id, created_at, updated_at, deleted_at, has_markdown_doc)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			ON CONFLICT (id) DO UPDATE SET
+				workspace_id = EXCLUDED.workspace_id,
+				key_prefix = EXCLUDED.key_prefix,
+				slug = EXCLUDED.slug,
+				name = EXCLUDED.name,
+				description = EXCLUDED.description,
+				status = EXCLUDED.status,
+				issue_counter = EXCLUDED.issue_counter,
+				created_by_actor_id = EXCLUDED.created_by_actor_id,
+				created_at = EXCLUDED.created_at,
+				updated_at = EXCLUDED.updated_at,
+				deleted_at = EXCLUDED.deleted_at,
+				has_markdown_doc = EXCLUDED.has_markdown_doc
 		`,
 			r.ID, r.WorkspaceID, r.KeyPrefix, r.Slug, r.Name, r.Description,
 			r.Status, r.IssueCounter, r.CreatedByActorID,
@@ -1026,8 +1095,10 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 				sequence_number, identifier, kind, priority, title, description,
 				acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id,
 				claimed_by_actor_id, claim_token, claim_expires_at, completed_at,
-				created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at
-			) VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+				created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at,
+				external_provider, external_url, external_status, external_updated_at,
+				last_synced_at, external_content_hash, external_upstream_drifted
+			) VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
 		`,
 			r.ID, r.WorkspaceID, r.ProjectID, r.ObjectiveID, r.StateID,
 			r.SequenceNumber, r.Identifier, r.Kind, r.Priority, r.Title, r.Description,
@@ -1036,6 +1107,8 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 			domainsync.CanonicalizeTimePtr(r.ClaimExpiresAt), domainsync.CanonicalizeTimePtr(r.CompletedAt),
 			pgTimestampReq(r.CreatedAt), pgTimestampReq(r.UpdatedAt), domainsync.CanonicalizeTimePtr(r.DeletedAt),
 			r.HasMarkdownDoc, r.ExternalID, domainsync.CanonicalizeTimePtr(r.LastSignalAt),
+			r.ExternalProvider, r.ExternalURL, r.ExternalStatus, domainsync.CanonicalizeTimePtr(r.ExternalUpdatedAt),
+			domainsync.CanonicalizeTimePtr(r.LastSyncedAt), r.ExternalContentHash, r.ExternalUpstreamDrifted,
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}

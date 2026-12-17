@@ -26,7 +26,14 @@ INSERT INTO tasks (
     claim_token,
     claim_expires_at,
     completed_at,
-    last_signal_at
+    last_signal_at,
+    external_provider,
+    external_url,
+    external_status,
+    external_updated_at,
+    last_synced_at,
+    external_content_hash,
+    external_upstream_drifted
 ) VALUES (
     sqlc.arg('id'),
     sqlc.arg('workspace_id'),
@@ -49,7 +56,14 @@ INSERT INTO tasks (
     sqlc.narg('claim_token'),
     sqlc.narg('claim_expires_at'),
     sqlc.narg('completed_at'),
-    sqlc.narg('last_signal_at')
+    sqlc.narg('last_signal_at'),
+    sqlc.narg('external_provider'),
+    sqlc.narg('external_url'),
+    sqlc.narg('external_status'),
+    sqlc.narg('external_updated_at'),
+    sqlc.narg('last_synced_at'),
+    sqlc.narg('external_content_hash'),
+    sqlc.arg('external_upstream_drifted')
 )
 RETURNING *;
 
@@ -192,6 +206,13 @@ SET
     estimate_points = sqlc.narg('estimate_points'),
     assignee_actor_id = sqlc.narg('assignee_actor_id'),
     last_signal_at = sqlc.narg('last_signal_at'),
+    external_provider = sqlc.narg('external_provider'),
+    external_url = sqlc.narg('external_url'),
+    external_status = sqlc.narg('external_status'),
+    external_updated_at = sqlc.narg('external_updated_at'),
+    last_synced_at = sqlc.narg('last_synced_at'),
+    external_content_hash = sqlc.narg('external_content_hash'),
+    external_upstream_drifted = sqlc.arg('external_upstream_drifted'),
     updated_at = NOW()
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND id = sqlc.arg('id')
@@ -203,6 +224,22 @@ RETURNING *;
 UPDATE tasks
 SET
     last_signal_at = sqlc.narg('last_signal_at')
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND id = sqlc.arg('id')
+  AND deleted_at IS NULL
+RETURNING *;
+
+-- UpdateTaskExternalSyncMetadata updates ONLY the 7 external tracker sync metadata columns on an active task without mutating updated_at.
+-- name: UpdateTaskExternalSyncMetadata :one
+UPDATE tasks
+SET
+    external_provider = sqlc.narg('external_provider'),
+    external_url = sqlc.narg('external_url'),
+    external_status = sqlc.narg('external_status'),
+    external_updated_at = sqlc.narg('external_updated_at'),
+    last_synced_at = COALESCE(sqlc.narg('last_synced_at'), NOW()),
+    external_content_hash = sqlc.narg('external_content_hash'),
+    external_upstream_drifted = sqlc.arg('external_upstream_drifted')
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND id = sqlc.arg('id')
   AND deleted_at IS NULL
@@ -462,3 +499,13 @@ SELECT EXISTS (
           OR identifier = sqlc.arg('identifier')
       )
 );
+
+-- ListTasksByExternalProvider returns all active non-deleted tasks linked to a specific external tracker provider in a project.
+-- name: ListTasksByExternalProvider :many
+SELECT *
+FROM tasks
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND project_id = sqlc.arg('project_id')
+  AND external_provider = sqlc.arg('external_provider')
+  AND deleted_at IS NULL
+ORDER BY sequence_number ASC;

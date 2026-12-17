@@ -60,6 +60,11 @@ var (
 	// different actor and has not yet expired.
 	// Transport layers map this sentinel to CodeResourceExhausted or CodeFailedPrecondition.
 	ErrLeaseHeld = errors.New("claim lease already held by another actor")
+
+	// ErrUnavailable indicates that an upstream dependency or external service is
+	// temporarily unreachable or rate-limited (for example, external tracker HTTP 429 or 5xx).
+	// Transport layers map this sentinel to CodeUnavailable / HTTP 503.
+	ErrUnavailable = errors.New("service unavailable")
 )
 
 // FieldViolation describes a single field-level validation or invariant failure

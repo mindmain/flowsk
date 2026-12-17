@@ -647,7 +647,7 @@ func (r *ProjectRepository) NextTaskSequence(ctx context.Context, workspaceID, p
 }
 
 // SoftDelete marks (workspaceID, projectID) as soft-deleted after cascading soft-deletes
-// to its tasks (releasing active leases), objectives, and questions inside the enclosing transaction.
+// to its tasks (releasing active leases), objectives, questions, and tracker bindings inside the enclosing transaction.
 func (r *ProjectRepository) SoftDelete(ctx context.Context, workspaceID, projectID uuid.UUID) error {
 	const op = "postgres.ProjectRepository.SoftDelete"
 	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
@@ -673,6 +673,12 @@ func (r *ProjectRepository) SoftDelete(ctx context.Context, workspaceID, project
 		return db.MapSQLDriverError(op, err)
 	}
 	if err := q.SoftDeleteQuestionsByProject(ctx, sqlcgen.SoftDeleteQuestionsByProjectParams{
+		WorkspaceID: workspaceID,
+		ProjectID:   projectID,
+	}); err != nil {
+		return db.MapSQLDriverError(op, err)
+	}
+	if _, err := q.SoftDeleteTrackerBindingsByProject(ctx, sqlcgen.SoftDeleteTrackerBindingsByProjectParams{
 		WorkspaceID: workspaceID,
 		ProjectID:   projectID,
 	}); err != nil {
@@ -1625,8 +1631,15 @@ func mapPostgresTaskRow(
 		CreatedAt:              row.CreatedAt.UTC(),
 		UpdatedAt:              row.UpdatedAt.UTC(),
 		CompletedAt:            completedAt,
-		LastSignalAt:           lastSignalAt,
-		DeletedAt:              deletedAt,
+		LastSignalAt:            lastSignalAt,
+		ExternalProvider:        db.DerefTrimmedString(row.ExternalProvider),
+		ExternalURL:             db.DerefTrimmedString(row.ExternalUrl),
+		ExternalStatus:          db.DerefTrimmedString(row.ExternalStatus),
+		ExternalUpdatedAt:       db.UTCTimePtr(row.ExternalUpdatedAt),
+		LastSyncedAt:            db.UTCTimePtr(row.LastSyncedAt),
+		ExternalContentHash:     db.DerefTrimmedString(row.ExternalContentHash),
+		ExternalUpstreamDrifted: row.ExternalUpstreamDrifted,
+		DeletedAt:               deletedAt,
 	}, storedLease, nil
 }
 
@@ -1798,8 +1811,15 @@ func (r *TaskRepository) Create(ctx context.Context, t task.Task) error {
 		AcceptanceCriteria: db.EncodeAcceptanceCriteria(t.AcceptanceCriteria),
 		ReporterActorID:    reporterPtr,
 		AssigneeActorID:    assigneePtr,
-		CompletedAt:        completedPtr,
-		LastSignalAt:       lastSignalPtr,
+		CompletedAt:             completedPtr,
+		LastSignalAt:            lastSignalPtr,
+		ExternalProvider:        db.NullableTrimmedString(t.ExternalProvider),
+		ExternalUrl:             db.NullableTrimmedString(t.ExternalURL),
+		ExternalStatus:          db.NullableTrimmedString(t.ExternalStatus),
+		ExternalUpdatedAt:       db.UTCTimePtr(t.ExternalUpdatedAt),
+		LastSyncedAt:            db.UTCTimePtr(t.LastSyncedAt),
+		ExternalContentHash:     db.NullableTrimmedString(t.ExternalContentHash),
+		ExternalUpstreamDrifted: t.ExternalUpstreamDrifted,
 	})
 	return db.MapSQLDriverError(op, err)
 }
@@ -1858,6 +1878,39 @@ func (r *TaskRepository) GetByExternalID(ctx context.Context, workspaceID, proje
 	actorMap := buildPostgresActorLookup(ctx, q, workspaceID)
 	mapped, _, err := mapPostgresTaskRow(ctx, q, row, actorMap, make(map[uuid.UUID]map[uuid.UUID]task.Status), time.Now().UTC())
 	return mapped, db.MapSQLDriverError(op, err)
+}
+
+// ListByExternalProvider lists all active non-deleted Task aggregates linked to provider within (workspaceID, projectID).
+func (r *TaskRepository) ListByExternalProvider(ctx context.Context, workspaceID, projectID uuid.UUID, provider string) ([]task.Task, error) {
+	const op = "postgres.TaskRepository.ListByExternalProvider"
+	norm := strings.ToLower(strings.TrimSpace(provider))
+	if norm == "" {
+		return nil, errs.Validation(op, "provider must not be empty")
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.ListTasksByExternalProvider(ctx, sqlcgen.ListTasksByExternalProviderParams{
+		WorkspaceID:      workspaceID,
+		ProjectID:        projectID,
+		ExternalProvider: &norm,
+	})
+	if err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	actorMap := buildPostgresActorLookup(ctx, q, workspaceID)
+	stateCache := make(map[uuid.UUID]map[uuid.UUID]task.Status)
+	now := time.Now().UTC()
+	out := make([]task.Task, 0, len(rows))
+	for _, row := range rows {
+		mapped, _, mErr := mapPostgresTaskRow(ctx, q, row, actorMap, stateCache, now)
+		if mErr != nil {
+			return nil, db.MapSQLDriverError(op, mErr)
+		}
+		out = append(out, mapped)
+	}
+	return out, nil
 }
 
 // Update persists field and status mutations on an active Task, enforcing expectedVersion optimistic locking.
@@ -1946,9 +1999,16 @@ func (r *TaskRepository) Update(ctx context.Context, t task.Task, expectedVersio
 		AcceptanceCriteria: &encodedAC,
 		EstimatePoints:     existing.EstimatePoints,
 		AssigneeActorID:    assigneePtr,
-		LastSignalAt:       lastSignalPtr,
-		WorkspaceID:        t.WorkspaceID,
-		ID:                 t.ID,
+		LastSignalAt:            lastSignalPtr,
+		ExternalProvider:        db.NullableTrimmedString(t.ExternalProvider),
+		ExternalUrl:             db.NullableTrimmedString(t.ExternalURL),
+		ExternalStatus:          db.NullableTrimmedString(t.ExternalStatus),
+		ExternalUpdatedAt:       db.UTCTimePtr(t.ExternalUpdatedAt),
+		LastSyncedAt:            db.UTCTimePtr(t.LastSyncedAt),
+		ExternalContentHash:     db.NullableTrimmedString(t.ExternalContentHash),
+		ExternalUpstreamDrifted: t.ExternalUpstreamDrifted,
+		WorkspaceID:             t.WorkspaceID,
+		ID:                      t.ID,
 	}); err != nil {
 		return db.MapSQLDriverError(op, err)
 	}
@@ -1987,6 +2047,66 @@ func (r *TaskRepository) Update(ctx context.Context, t task.Task, expectedVersio
 		ID:          t.ID,
 	})
 	return db.MapSQLDriverError(op, err)
+}
+
+// UpdateExternalSyncMetadata updates only the 7 external tracker sync metadata columns
+// on an active task without mutating updated_at, stamping last_synced_at via DB `NOW()` when nil.
+func (r *TaskRepository) UpdateExternalSyncMetadata(ctx context.Context, workspaceID, taskID uuid.UUID, patch task.ExternalSyncMetadataPatch) (task.Task, error) {
+	const op = "postgres.TaskRepository.UpdateExternalSyncMetadata"
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return task.Task{}, err
+	}
+	existing, err := q.GetTaskByID(ctx, sqlcgen.GetTaskByIDParams{
+		WorkspaceID: workspaceID,
+		ID:          taskID,
+	})
+	if err != nil {
+		return task.Task{}, db.MapSQLDriverError(op, err)
+	}
+
+	provider := existing.ExternalProvider
+	if patch.ExternalProvider != nil {
+		provider = db.NullableTrimmedString(*patch.ExternalProvider)
+	}
+	extURL := existing.ExternalUrl
+	if patch.ExternalURL != nil {
+		extURL = db.NullableTrimmedString(*patch.ExternalURL)
+	}
+	extStatus := existing.ExternalStatus
+	if patch.ExternalStatus != nil {
+		extStatus = db.NullableTrimmedString(*patch.ExternalStatus)
+	}
+	extUpdatedAt := existing.ExternalUpdatedAt
+	if patch.ExternalUpdatedAt != nil {
+		extUpdatedAt = db.UTCTimePtr(patch.ExternalUpdatedAt)
+	}
+	contentHash := existing.ExternalContentHash
+	if patch.ExternalContentHash != nil {
+		contentHash = db.NullableTrimmedString(*patch.ExternalContentHash)
+	}
+	drifted := existing.ExternalUpstreamDrifted
+	if patch.ExternalUpstreamDrifted != nil {
+		drifted = *patch.ExternalUpstreamDrifted
+	}
+
+	row, err := q.UpdateTaskExternalSyncMetadata(ctx, sqlcgen.UpdateTaskExternalSyncMetadataParams{
+		ExternalProvider:        provider,
+		ExternalUrl:             extURL,
+		ExternalStatus:          extStatus,
+		ExternalUpdatedAt:       extUpdatedAt,
+		LastSyncedAt:            db.UTCTimePtr(patch.LastSyncedAt),
+		ExternalContentHash:     contentHash,
+		ExternalUpstreamDrifted: drifted,
+		WorkspaceID:             workspaceID,
+		ID:                      taskID,
+	})
+	if err != nil {
+		return task.Task{}, db.MapSQLDriverError(op, err)
+	}
+	actorMap := buildPostgresActorLookup(ctx, q, workspaceID)
+	mapped, _, err := mapPostgresTaskRow(ctx, q, row, actorMap, make(map[uuid.UUID]map[uuid.UUID]task.Status), time.Now().UTC())
+	return mapped, db.MapSQLDriverError(op, err)
 }
 
 // SoftDelete marks (workspaceID, taskID) as soft-deleted and clears any active lease.

@@ -23,6 +23,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 )
@@ -123,6 +124,12 @@ type QuestionRepoProvider interface {
 	QuestionRepository() question.Repository
 }
 
+// TrackerRepoProvider is a single-method DI accessor exposing the dialect-backed
+// `tracker.Repository`.
+type TrackerRepoProvider interface {
+	TrackerRepository() tracker.Repository
+}
+
 // InstanceMetadata holds the permanent immutable UUID of a Flowsk database node
 // together with optional provenance metadata from the most recent peer sync import.
 type InstanceMetadata struct {
@@ -204,6 +211,7 @@ type DatabaseConnection interface {
 	TaskRepoProvider
 	AuditRepoProvider
 	QuestionRepoProvider
+	TrackerRepoProvider
 	InstanceRepoProvider
 	MigrationRunnerProvider
 }

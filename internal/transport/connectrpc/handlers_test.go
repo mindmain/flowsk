@@ -679,6 +679,21 @@ func (s *fakeTaskService) GetTaskByExternalID(ctx context.Context, workspaceID, 
 	return task.Task{}, errs.New(errs.ErrNotFound, "fakeTaskService.GetTaskByExternalID", "task not found")
 }
 
+func (s *fakeTaskService) ListTasksByExternalProvider(ctx context.Context, workspaceID, projectID uuid.UUID, provider string) ([]task.Task, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []task.Task
+	for _, t := range s.tasks {
+		if t.WorkspaceID == workspaceID && t.ProjectID == projectID && t.ExternalProvider == provider {
+			out = append(out, t.Clone())
+		}
+	}
+	return out, nil
+}
+
 func (s *fakeTaskService) UpdateTask(ctx context.Context, in task.UpdateTaskInput) (task.Task, error) {
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
 		return task.Task{}, err
@@ -714,7 +729,74 @@ func (s *fakeTaskService) UpdateTask(ctx context.Context, in task.UpdateTaskInpu
 	if in.Tags != nil {
 		t.Tags = append([]string(nil), in.Tags...)
 	}
+	if in.ExternalProvider != nil {
+		t.ExternalProvider = *in.ExternalProvider
+	}
+	if in.ExternalURL != nil {
+		t.ExternalURL = *in.ExternalURL
+	}
+	if in.ExternalStatus != nil {
+		t.ExternalStatus = *in.ExternalStatus
+	}
+	if in.ExternalUpdatedAt != nil {
+		t.ExternalUpdatedAt = in.ExternalUpdatedAt
+	}
+	if in.LastSyncedAt != nil && !in.LastSyncedAt.IsZero() {
+		ts := in.LastSyncedAt.UTC()
+		t.LastSyncedAt = &ts
+	}
+	if in.ExternalContentHash != nil {
+		t.ExternalContentHash = *in.ExternalContentHash
+	}
+	if in.ExternalUpstreamDrifted != nil {
+		t.ExternalUpstreamDrifted = *in.ExternalUpstreamDrifted
+	}
+	if in.AcknowledgeExternalDrift {
+		t.ExternalUpstreamDrifted = false
+	}
 	t.UpdatedAt = time.Now().UTC()
+	s.tasks[t.ID] = t
+	return t.Clone(), nil
+}
+
+func (s *fakeTaskService) SyncTaskExternalMetadata(ctx context.Context, in task.SyncTaskExternalMetadataInput) (task.Task, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
+		return task.Task{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[in.TaskID]
+	if !ok || t.WorkspaceID != in.WorkspaceID {
+		return task.Task{}, errs.New(errs.ErrNotFound, "fakeTaskService.SyncTaskExternalMetadata", "task not found")
+	}
+	if in.ExternalProvider != nil {
+		t.ExternalProvider = *in.ExternalProvider
+	}
+	if in.ExternalURL != nil {
+		t.ExternalURL = *in.ExternalURL
+	}
+	if in.ExternalStatus != nil {
+		t.ExternalStatus = *in.ExternalStatus
+	}
+	if in.ExternalUpdatedAt != nil {
+		t.ExternalUpdatedAt = in.ExternalUpdatedAt
+	}
+	if in.LastSyncedAt != nil && !in.LastSyncedAt.IsZero() {
+		ts := in.LastSyncedAt.UTC()
+		t.LastSyncedAt = &ts
+	} else {
+		now := time.Now().UTC()
+		t.LastSyncedAt = &now
+	}
+	if in.ExternalContentHash != nil {
+		t.ExternalContentHash = *in.ExternalContentHash
+	}
+	if in.ExternalUpstreamDrifted != nil {
+		t.ExternalUpstreamDrifted = *in.ExternalUpstreamDrifted
+	}
+	if in.AcknowledgeExternalDrift {
+		t.ExternalUpstreamDrifted = false
+	}
 	s.tasks[t.ID] = t
 	return t.Clone(), nil
 }
@@ -2748,5 +2830,100 @@ func TestQuestionServiceHandler_AllRPCsPreconditionsAndOwnership(t *testing.T) {
 	}), wsID, actorID, "q-agent"))
 	if connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("GetQuestion after delete code = %v, want NotFound", connect.CodeOf(err))
+	}
+}
+
+// TestTaskServiceHandler_UpdateTaskExternalMetadataAndAcknowledgeDrift verifies that
+// TaskService.UpdateTask propagates external_provider, external_url, external_status,
+// and acknowledge_external_drift cleanly through taskhandler to task.Service.
+func TestTaskServiceHandler_UpdateTaskExternalMetadataAndAcknowledgeDrift(t *testing.T) {
+	t.Parallel()
+
+	wsID := uuid.New()
+	actorID := uuid.New()
+	projectID := uuid.New()
+
+	fakeTasks := newFakeTaskService()
+	svcs := &fakeServiceContainer{
+		taskSvc: fakeTasks,
+	}
+	mux := connectrpc.NewMux(
+		connectrpc.HandlerSet{
+			Task: taskhandler.New(nil, svcs),
+		},
+		connect.WithInterceptors(connectrpc.NewAuthContextInterceptor(nil)),
+	)
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	taskClient := flowsk_task_pbconnect.NewTaskServiceClient(srv.Client(), srv.URL)
+	ctx := context.Background()
+
+	createdResp, err := taskClient.CreateTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.CreateTaskRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Sync external fields via UpdateTask",
+		ExternalId:  "CU-869xyz",
+	}), wsID, actorID, "sync-agent"))
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := uuid.MustParse(createdResp.Msg.GetTask().GetId())
+
+	authCtx := authctx.WithIdentity(ctx, authctx.Identity{
+		WorkspaceID: wsID,
+		ActorID:     actorID,
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "sync-agent",
+	})
+	drifted := true
+	if _, err := fakeTasks.SyncTaskExternalMetadata(authCtx, task.SyncTaskExternalMetadataInput{
+		WorkspaceID:             wsID,
+		TaskID:                  taskID,
+		ExternalUpstreamDrifted: &drifted,
+	}); err != nil {
+		t.Fatalf("SyncTaskExternalMetadata: %v", err)
+	}
+
+	extProvider := "clickup"
+	extURL := "https://app.clickup.com/t/869xyz"
+	extStatus := "in progress"
+	updResp, err := taskClient.UpdateTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.UpdateTaskRequest{
+		WorkspaceId:      wsID.String(),
+		ActorId:          actorID.String(),
+		TaskId:           taskID.String(),
+		ExternalProvider: &extProvider,
+		ExternalUrl:      &extURL,
+		ExternalStatus:   &extStatus,
+	}), wsID, actorID, "sync-agent"))
+	if err != nil {
+		t.Fatalf("UpdateTask external metadata: %v", err)
+	}
+	got := updResp.Msg.GetTask()
+	if got.GetExternalProvider() != extProvider || got.GetExternalUrl() != extURL || got.GetExternalStatus() != extStatus {
+		t.Fatalf("unexpected external metadata after UpdateTask: provider=%q url=%q status=%q",
+			got.GetExternalProvider(), got.GetExternalUrl(), got.GetExternalStatus())
+	}
+	if !got.GetExternalUpstreamDrifted() {
+		t.Fatal("expected external_upstream_drifted to remain true before acknowledge_external_drift")
+	}
+
+	ackResp, err := taskClient.UpdateTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.UpdateTaskRequest{
+		WorkspaceId:              wsID.String(),
+		ActorId:                  actorID.String(),
+		TaskId:                   taskID.String(),
+		AcknowledgeExternalDrift: true,
+	}), wsID, actorID, "sync-agent"))
+	if err != nil {
+		t.Fatalf("UpdateTask acknowledge_external_drift: %v", err)
+	}
+	acked := ackResp.Msg.GetTask()
+	if acked.GetExternalUpstreamDrifted() {
+		t.Fatal("expected external_upstream_drifted to be cleared when acknowledge_external_drift is true")
+	}
+	if acked.GetExternalProvider() != extProvider || acked.GetExternalUrl() != extURL || acked.GetExternalStatus() != extStatus {
+		t.Fatalf("expected existing external metadata to be preserved on drift acknowledgement: %+v", acked)
 	}
 }

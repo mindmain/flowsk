@@ -39,6 +39,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 	"github.com/pressly/goose/v3"
@@ -119,6 +120,7 @@ type Adapter struct {
 	objectiveRepo objective.Repository
 	taskRepo      task.Repository
 	questionRepo  question.Repository
+	trackerRepo   tracker.Repository
 	auditRepo     audit.Repository
 	instanceRepo  db.InstanceRepository
 }
@@ -182,7 +184,7 @@ func buildSQLiteDSN(cfg Config, inMemory, isWriter bool) string {
 // NewAdapter opens dedicated single-writer and concurrent multi-reader `*sql.DB`
 // pools via `modernc.org/sqlite`, auto-creates missing parent directories for
 // file-backed paths, configures WAL + foreign_keys + busy_timeout PRAGMAs, and
-// wires Goose migrations, `tx.Manager`, and all 6 sqlc domain repositories.
+// wires Goose migrations, `tx.Manager`, and all sqlc domain repositories.
 func NewAdapter(cfg Config) (*Adapter, error) {
 	const op = "sqlite.NewAdapter"
 	if strings.TrimSpace(cfg.FilePath) == "" {
@@ -251,6 +253,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 	a.objectiveRepo = &ObjectiveRepository{adapter: a}
 	a.taskRepo = &TaskRepository{adapter: a}
 	a.questionRepo = &QuestionRepository{adapter: a}
+	a.trackerRepo = &TrackerRepository{adapter: a}
 	a.auditRepo = &AuditRepository{adapter: a}
 	a.instanceRepo = &InstanceRepository{adapter: a}
 	return a, nil
@@ -359,6 +362,11 @@ func (a *Adapter) TaskRepository() task.Repository {
 // QuestionRepository returns the SQLite question.Repository implementation.
 func (a *Adapter) QuestionRepository() question.Repository {
 	return a.questionRepo
+}
+
+// TrackerRepository returns the SQLite tracker.Repository implementation.
+func (a *Adapter) TrackerRepository() tracker.Repository {
+	return a.trackerRepo
 }
 
 // AuditRepository returns the SQLite audit.Repository implementation.

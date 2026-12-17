@@ -28,6 +28,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 	"github.com/pressly/goose/v3"
@@ -95,6 +96,7 @@ type Adapter struct {
 	objectiveRepo objective.Repository
 	taskRepo      task.Repository
 	questionRepo  question.Repository
+	trackerRepo   tracker.Repository
 	auditRepo     audit.Repository
 	instanceRepo  db.InstanceRepository
 }
@@ -103,7 +105,7 @@ type Adapter struct {
 var _ db.DatabaseAdapter = (*Adapter)(nil)
 
 // NewAdapter validates cfg.DSN syntax offline and constructs a lazy-connecting
-// PostgreSQL `Adapter` wired with Goose migrations, `tx.Manager`, and all 6
+// PostgreSQL `Adapter` wired with Goose migrations, `tx.Manager`, and all
 // sqlc-backed domain repositories.
 func NewAdapter(cfg Config) (*Adapter, error) {
 	const op = "postgres.NewAdapter"
@@ -152,6 +154,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 	a.objectiveRepo = &ObjectiveRepository{adapter: a}
 	a.taskRepo = &TaskRepository{adapter: a}
 	a.questionRepo = &QuestionRepository{adapter: a}
+	a.trackerRepo = &TrackerRepository{adapter: a}
 	a.auditRepo = &AuditRepository{adapter: a}
 	a.instanceRepo = &InstanceRepository{adapter: a}
 	return a, nil
@@ -250,6 +253,11 @@ func (a *Adapter) TaskRepository() task.Repository {
 // QuestionRepository returns the PostgreSQL `question.Repository` implementation.
 func (a *Adapter) QuestionRepository() question.Repository {
 	return a.questionRepo
+}
+
+// TrackerRepository returns the PostgreSQL `tracker.Repository` implementation.
+func (a *Adapter) TrackerRepository() tracker.Repository {
+	return a.trackerRepo
 }
 
 // AuditRepository returns the PostgreSQL `audit.Repository` implementation.

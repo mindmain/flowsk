@@ -167,12 +167,12 @@ func (r *SyncRepository) ImportSnapshot(
 		return domainsync.RepoImportOutcome{}, err
 	}
 
-	keptWSIDs, keptActorIDs, err := computeSQLiteKeptIDs(ctx, op, sqlTx, targetScopeWSIDs, source)
+	keptWSIDs, keptActorIDs, keptProjectIDs, err := computeSQLiteKeptIDs(ctx, op, sqlTx, targetScopeWSIDs, source)
 	if err != nil {
 		return domainsync.RepoImportOutcome{}, err
 	}
 
-	if err := deleteSQLiteScopeData(ctx, op, sqlTx, slug == "", targetScopeWSIDs, keptWSIDs, keptActorIDs); err != nil {
+	if err := deleteSQLiteScopeData(ctx, op, sqlTx, slug == "", targetScopeWSIDs, keptWSIDs, keptActorIDs, keptProjectIDs); err != nil {
 		return domainsync.RepoImportOutcome{}, err
 	}
 
@@ -630,16 +630,17 @@ func exportSQLiteSnapshotFiltered(
 	}
 
 	// 8. tasks
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at FROM tasks`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted FROM tasks`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
 	for rows.Next() {
 		var (
 			idStr, wsStr, projStr, stateStr, ident, kind, title, desc, ac, createdStr, updatedStr string
-			seq, prio, hasMD                                                                      int64
+			seq, prio, hasMD, extDrifted                                                          int64
 			objPtr, parentPtr, repPtr, assPtr, claimedPtr, claimTokPtr                            *string
 			claimExpPtr, compPtr, delPtr, extIDPtr, lastSigPtr                                    *string
+			extProvPtr, extURLPtr, extStatusPtr, extUpdPtr, lastSyncPtr, extHashPtr               *string
 			estPtr                                                                                *int64
 		)
 		if sErr := rows.Scan(
@@ -647,6 +648,7 @@ func exportSQLiteSnapshotFiltered(
 			&seq, &ident, &kind, &prio, &title, &desc, &ac, &estPtr,
 			&repPtr, &assPtr, &claimedPtr, &claimTokPtr, &claimExpPtr, &compPtr,
 			&createdStr, &updatedStr, &delPtr, &hasMD, &extIDPtr, &lastSigPtr,
+			&extProvPtr, &extURLPtr, &extStatusPtr, &extUpdPtr, &lastSyncPtr, &extHashPtr, &extDrifted,
 		); sErr != nil {
 			_ = rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan task: %w", op, sErr)
@@ -681,10 +683,17 @@ func exportSQLiteSnapshotFiltered(
 			ClaimToken:         claimTokPtr,
 			ClaimExpiresAt:     parseNullableSQLiteTime(claimExpPtr),
 			CompletedAt:        parseNullableSQLiteTime(compPtr),
-			HasMarkdownDoc:     hasMD != 0,
-			ExternalID:         extIDPtr,
-			LastSignalAt:       parseNullableSQLiteTime(lastSigPtr),
-			CreatedAt:          db.ParseSQLiteTime(createdStr),
+			HasMarkdownDoc:          hasMD != 0,
+			ExternalID:              extIDPtr,
+			LastSignalAt:            parseNullableSQLiteTime(lastSigPtr),
+			ExternalProvider:        extProvPtr,
+			ExternalURL:             extURLPtr,
+			ExternalStatus:          extStatusPtr,
+			ExternalUpdatedAt:       parseNullableSQLiteTime(extUpdPtr),
+			LastSyncedAt:            parseNullableSQLiteTime(lastSyncPtr),
+			ExternalContentHash:     extHashPtr,
+			ExternalUpstreamDrifted: extDrifted != 0,
+			CreatedAt:               db.ParseSQLiteTime(createdStr),
 			UpdatedAt:          db.ParseSQLiteTime(updatedStr),
 			DeletedAt:          parseNullableSQLiteTime(delPtr),
 		})
@@ -933,9 +942,9 @@ func computeSQLiteKeptIDs(
 	sqlTx *sql.Tx,
 	targetScopeWSIDs []uuid.UUID,
 	source domainsync.InstanceSnapshot,
-) (keptWS []uuid.UUID, keptActors []uuid.UUID, err error) {
+) (keptWS []uuid.UUID, keptActors []uuid.UUID, keptProjects []uuid.UUID, err error) {
 	if len(targetScopeWSIDs) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	tgtWSSet := make(map[uuid.UUID]struct{}, len(targetScopeWSIDs))
@@ -948,30 +957,55 @@ func computeSQLiteKeptIDs(
 		}
 	}
 
-	rows, err := sqlTx.QueryContext(ctx, `SELECT id FROM actors WHERE workspace_id IN (SELECT value FROM json_each(?))`, encodeUUIDsJSON(targetScopeWSIDs))
+	scopeJSON := encodeUUIDsJSON(targetScopeWSIDs)
+	rows, err := sqlTx.QueryContext(ctx, `SELECT id FROM actors WHERE workspace_id IN (SELECT value FROM json_each(?))`, scopeJSON)
 	if err != nil {
-		return nil, nil, db.MapSQLDriverError(op, err)
+		return nil, nil, nil, db.MapSQLDriverError(op, err)
 	}
 	tgtActorSet := make(map[uuid.UUID]struct{})
 	for rows.Next() {
 		var idStr string
 		if sErr := rows.Scan(&idStr); sErr != nil {
 			_ = rows.Close()
-			return nil, nil, sErr
+			return nil, nil, nil, sErr
 		}
 		if parsed, pErr := uuid.Parse(idStr); pErr == nil {
 			tgtActorSet[parsed] = struct{}{}
 		}
 	}
 	if err := closeRowsChecked(op, rows); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for _, a := range source.Actors {
 		if _, ok := tgtActorSet[a.ID]; ok {
 			keptActors = append(keptActors, a.ID)
 		}
 	}
-	return keptWS, keptActors, nil
+
+	projRows, err := sqlTx.QueryContext(ctx, `SELECT id FROM projects WHERE workspace_id IN (SELECT value FROM json_each(?))`, scopeJSON)
+	if err != nil {
+		return nil, nil, nil, db.MapSQLDriverError(op, err)
+	}
+	tgtProjSet := make(map[uuid.UUID]struct{})
+	for projRows.Next() {
+		var idStr string
+		if sErr := projRows.Scan(&idStr); sErr != nil {
+			_ = projRows.Close()
+			return nil, nil, nil, sErr
+		}
+		if parsed, pErr := uuid.Parse(idStr); pErr == nil {
+			tgtProjSet[parsed] = struct{}{}
+		}
+	}
+	if err := closeRowsChecked(op, projRows); err != nil {
+		return nil, nil, nil, err
+	}
+	for _, p := range source.Projects {
+		if _, ok := tgtProjSet[p.ID]; ok {
+			keptProjects = append(keptProjects, p.ID)
+		}
+	}
+	return keptWS, keptActors, keptProjects, nil
 }
 
 func deleteSQLiteScopeData(
@@ -982,6 +1016,7 @@ func deleteSQLiteScopeData(
 	targetScopeWSIDs []uuid.UUID,
 	keptWSIDs []uuid.UUID,
 	keptActorIDs []uuid.UUID,
+	keptProjectIDs []uuid.UUID,
 ) error {
 	if !fullInstance && len(targetScopeWSIDs) == 0 {
 		return nil
@@ -990,6 +1025,7 @@ func deleteSQLiteScopeData(
 	scopeJSON := encodeUUIDsJSON(targetScopeWSIDs)
 	keptWSJSON := encodeUUIDsJSON(keptWSIDs)
 	keptActorJSON := encodeUUIDsJSON(keptActorIDs)
+	keptProjectJSON := encodeUUIDsJSON(keptProjectIDs)
 
 	execScoped := func(baseSQL, scopedWhere string) error {
 		var err error
@@ -1055,11 +1091,37 @@ func deleteSQLiteScopeData(
 		{`DELETE FROM labels`, ` WHERE workspace_id IN (SELECT value FROM json_each(?))`},
 		{`DELETE FROM workflow_states`, ` WHERE workspace_id IN (SELECT value FROM json_each(?))`},
 		{`DELETE FROM project_bindings`, ` WHERE workspace_id IN (SELECT value FROM json_each(?))`},
-		{`DELETE FROM projects`, ` WHERE workspace_id IN (SELECT value FROM json_each(?))`},
 	}
 	for _, st := range stmts {
 		if err := execScoped(st.base, st.scoped); err != nil {
 			return err
+		}
+	}
+
+	// Preserve kept projects across sync so local non-exported FKs (such as tracker_project_bindings)
+	// are not cascade-deleted, and detach stale created_by_actor_id references prior to actor cleanup.
+	if err := execScoped(`UPDATE projects SET created_by_actor_id = NULL`, ` WHERE workspace_id IN (SELECT value FROM json_each(?))`); err != nil {
+		return err
+	}
+	if fullInstance {
+		if len(keptProjectIDs) > 0 {
+			if _, err := sqlTx.ExecContext(ctx, `DELETE FROM projects WHERE id NOT IN (SELECT value FROM json_each(?))`, keptProjectJSON); err != nil {
+				return db.MapSQLDriverError(op, err)
+			}
+		} else {
+			if _, err := sqlTx.ExecContext(ctx, `DELETE FROM projects`); err != nil {
+				return db.MapSQLDriverError(op, err)
+			}
+		}
+	} else {
+		if len(keptProjectIDs) > 0 {
+			if _, err := sqlTx.ExecContext(ctx, `DELETE FROM projects WHERE workspace_id IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT value FROM json_each(?))`, scopeJSON, keptProjectJSON); err != nil {
+				return db.MapSQLDriverError(op, err)
+			}
+		} else {
+			if _, err := sqlTx.ExecContext(ctx, `DELETE FROM projects WHERE workspace_id IN (SELECT value FROM json_each(?))`, scopeJSON); err != nil {
+				return db.MapSQLDriverError(op, err)
+			}
 		}
 	}
 
@@ -1104,9 +1166,14 @@ func deleteSQLiteScopeData(
 		}
 	}
 
-	// 4. Temporarily de-conflict kept workspace slugs & actor handles before upsert.
+	// 4. Temporarily de-conflict kept workspace slugs, project slugs/prefixes, & actor handles before upsert.
 	if len(keptWSIDs) > 0 {
 		if _, err := sqlTx.ExecContext(ctx, `UPDATE workspaces SET slug = '__sync_tmp_' || id WHERE id IN (SELECT value FROM json_each(?))`, keptWSJSON); err != nil {
+			return db.MapSQLDriverError(op, err)
+		}
+	}
+	if len(keptProjectIDs) > 0 {
+		if _, err := sqlTx.ExecContext(ctx, `UPDATE projects SET slug = '__sync_tmp_' || id, key_prefix = '__sync_tmp_' || id WHERE id IN (SELECT value FROM json_each(?))`, keptProjectJSON); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}
 	}
@@ -1168,6 +1235,19 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 		if _, err := sqlTx.ExecContext(ctx, `
 			INSERT INTO projects (id, workspace_id, key_prefix, slug, name, description, status, issue_counter, created_by_actor_id, created_at, updated_at, deleted_at, has_markdown_doc)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET
+				workspace_id = excluded.workspace_id,
+				key_prefix = excluded.key_prefix,
+				slug = excluded.slug,
+				name = excluded.name,
+				description = excluded.description,
+				status = excluded.status,
+				issue_counter = excluded.issue_counter,
+				created_by_actor_id = excluded.created_by_actor_id,
+				created_at = excluded.created_at,
+				updated_at = excluded.updated_at,
+				deleted_at = excluded.deleted_at,
+				has_markdown_doc = excluded.has_markdown_doc
 		`,
 			r.ID.String(), r.WorkspaceID.String(), r.KeyPrefix, r.Slug, r.Name, r.Description,
 			r.Status, r.IssueCounter, formatUUIDPtr(r.CreatedByActorID),
@@ -1253,8 +1333,10 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 				sequence_number, identifier, kind, priority, title, description,
 				acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id,
 				claimed_by_actor_id, claim_token, claim_expires_at, completed_at,
-				created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at
-			) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at,
+				external_provider, external_url, external_status, external_updated_at,
+				last_synced_at, external_content_hash, external_upstream_drifted
+			) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			r.ID.String(), r.WorkspaceID.String(), r.ProjectID.String(), formatUUIDPtr(r.ObjectiveID),
 			r.StateID.String(), r.SequenceNumber, r.Identifier, r.Kind, int64(r.Priority), r.Title, r.Description,
@@ -1262,6 +1344,8 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 			formatUUIDPtr(r.ClaimedByActorID), r.ClaimToken, formatSQLiteTimePtr(r.ClaimExpiresAt), formatSQLiteTimePtr(r.CompletedAt),
 			formatSQLiteTimeReq(r.CreatedAt), formatSQLiteTimeReq(r.UpdatedAt), formatSQLiteTimePtr(r.DeletedAt),
 			boolToSQLiteInt(r.HasMarkdownDoc), r.ExternalID, formatSQLiteTimePtr(r.LastSignalAt),
+			r.ExternalProvider, r.ExternalURL, r.ExternalStatus, formatSQLiteTimePtr(r.ExternalUpdatedAt),
+			formatSQLiteTimePtr(r.LastSyncedAt), r.ExternalContentHash, boolToSQLiteInt(r.ExternalUpstreamDrifted),
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}

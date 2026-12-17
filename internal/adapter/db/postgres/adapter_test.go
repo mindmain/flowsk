@@ -21,6 +21,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
+	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 )
@@ -66,6 +67,7 @@ func TestNewAdapterOfflineAndScopeBridge(t *testing.T) {
 		adapter.ObjectiveRepository() == nil ||
 		adapter.TaskRepository() == nil ||
 		adapter.QuestionRepository() == nil ||
+		adapter.TrackerRepository() == nil ||
 		adapter.AuditRepository() == nil ||
 		adapter.InstanceRepository() == nil ||
 		adapter.Migrations() == nil {
@@ -82,7 +84,7 @@ func TestNewAdapterOfflineAndScopeBridge(t *testing.T) {
 }
 
 // TestLivePostgresIntegration exercises full Goose migrations, ACID transactions,
-// and all 6 concrete PostgreSQL repositories when FLOWSK_TEST_POSTGRES_DSN is set.
+// and all concrete PostgreSQL repositories when FLOWSK_TEST_POSTGRES_DSN is set.
 func TestLivePostgresIntegration(t *testing.T) {
 	dsn := os.Getenv("FLOWSK_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -103,8 +105,23 @@ func TestLivePostgresIntegration(t *testing.T) {
 	if err := adapter.Ping(ctx); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
-	if _, err := adapter.Migrations().Up(ctx); err != nil {
+	verUp, err := adapter.Migrations().Up(ctx)
+	if err != nil {
 		t.Fatalf("Migrations().Up: %v", err)
+	}
+	const trackerMigVer int64 = 20261217150000
+	if verUp >= trackerMigVer {
+		verDown, dErr := adapter.Migrations().Down(ctx)
+		if dErr != nil {
+			t.Fatalf("Migrations().Down(external_tracker): %v", dErr)
+		}
+		if verDown >= trackerMigVer {
+			t.Fatalf("expected Down version < %d, got %d", trackerMigVer, verDown)
+		}
+		reUp, uErr := adapter.Migrations().Up(ctx)
+		if uErr != nil || reUp != verUp {
+			t.Fatalf("Migrations().Up (re-apply): ver=%d want=%d err=%v", reUp, verUp, uErr)
+		}
 	}
 
 	slugSuffix := uuid.NewString()[:8]
@@ -138,17 +155,27 @@ func TestLivePostgresIntegration(t *testing.T) {
 		PriorityRank:    1,
 		CreatedBy:       actorID,
 	}
+	extUpd := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Millisecond)
+	extSync := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Millisecond)
 	tsk := task.Task{
-		ID:          uuid.New(),
-		WorkspaceID: ws.ID,
-		ProjectID:   proj.ID,
-		ObjectiveID: &obj.ID,
-		Kind:        task.KindChore,
-		Title:       "Verify pgx sqlc queries",
-		Status:      task.StatusReady,
-		Priority:    task.PriorityCritical,
-		Tags:        []string{"postgres"},
-		CreatedBy:   actorID,
+		ID:                      uuid.New(),
+		WorkspaceID:             ws.ID,
+		ProjectID:               proj.ID,
+		ObjectiveID:             &obj.ID,
+		ExternalID:              "CU-pg1",
+		ExternalProvider:        "clickup",
+		ExternalURL:             "https://app.clickup.com/t/pg1",
+		ExternalStatus:          "to do",
+		ExternalUpdatedAt:       &extUpd,
+		LastSyncedAt:            &extSync,
+		ExternalContentHash:     "0123456789abcdef",
+		ExternalUpstreamDrifted: true,
+		Kind:                    task.KindChore,
+		Title:                   "Verify pgx sqlc queries",
+		Status:                  task.StatusReady,
+		Priority:                task.PriorityCritical,
+		Tags:                    []string{"postgres"},
+		CreatedBy:               actorID,
 	}
 
 	if err := adapter.TxManager().WithTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
@@ -189,6 +216,71 @@ func TestLivePostgresIntegration(t *testing.T) {
 	gotTask, err := adapter.TaskRepository().GetByID(ctx, ws.ID, tsk.ID)
 	if err != nil || gotTask.Kind != task.KindChore || gotTask.Key == "" {
 		t.Fatalf("postgres GetByID task mismatch: %+v (err=%v)", gotTask, err)
+	}
+	if gotTask.ExternalProvider != "clickup" || gotTask.ExternalURL != "https://app.clickup.com/t/pg1" ||
+		gotTask.ExternalStatus != "to do" || !gotTask.ExternalUpstreamDrifted ||
+		gotTask.ExternalContentHash != "0123456789abcdef" ||
+		gotTask.ExternalUpdatedAt == nil || !gotTask.ExternalUpdatedAt.Equal(extUpd) ||
+		gotTask.LastSyncedAt == nil || !gotTask.LastSyncedAt.Equal(extSync) {
+		t.Fatalf("postgres GetByID external metadata mismatch: %+v", gotTask)
+	}
+	byProv, err := adapter.TaskRepository().ListByExternalProvider(ctx, ws.ID, proj.ID, "clickup")
+	if err != nil || len(byProv) != 1 || byProv[0].ID != tsk.ID {
+		t.Fatalf("postgres ListByExternalProvider = %+v (err=%v)", byProv, err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	pgNextStatus := "in progress"
+	pgDriftOff := false
+	var syncedTask task.Task
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		var uErr error
+		syncedTask, uErr = adapter.TaskRepository().WithScope(scope).UpdateExternalSyncMetadata(txCtx, ws.ID, tsk.ID, task.ExternalSyncMetadataPatch{
+			ExternalStatus:          &pgNextStatus,
+			ExternalUpstreamDrifted: &pgDriftOff,
+		})
+		return uErr
+	}); err != nil {
+		t.Fatalf("postgres UpdateExternalSyncMetadata: %v", err)
+	}
+	if !syncedTask.UpdatedAt.Equal(gotTask.UpdatedAt) {
+		t.Fatalf("postgres UpdateExternalSyncMetadata bumped UpdatedAt: %v -> %v", gotTask.UpdatedAt, syncedTask.UpdatedAt)
+	}
+	if syncedTask.LastSyncedAt == nil || !syncedTask.LastSyncedAt.After(extSync) || syncedTask.ExternalStatus != "in progress" || syncedTask.ExternalUpstreamDrifted {
+		t.Fatalf("postgres UpdateExternalSyncMetadata mismatch: %+v", syncedTask)
+	}
+
+	pgConn := tracker.Connection{
+		ID:          uuid.New(),
+		WorkspaceID: ws.ID,
+		Provider:    tracker.ProviderClickUp,
+		DisplayName: "PG ClickUp",
+		APIToken:    "pk_pg_test",
+		Enabled:     true,
+	}
+	pgBinding := tracker.ProjectBinding{
+		ID:             uuid.New(),
+		WorkspaceID:    ws.ID,
+		ProjectID:      proj.ID,
+		ConnectionID:   pgConn.ID,
+		Provider:       tracker.ProviderClickUp,
+		ExternalListID: "pg-list-1",
+		Enabled:        true,
+	}
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		tRepo := adapter.TrackerRepository().WithScope(scope)
+		if cErr := tRepo.CreateConnection(txCtx, pgConn); cErr != nil {
+			return cErr
+		}
+		if _, tErr := tRepo.UpdateConnectionTestResult(txCtx, ws.ID, pgConn.ID, time.Time{}, "", "team-1", "Team"); tErr != nil {
+			return tErr
+		}
+		return tRepo.CreateBinding(txCtx, pgBinding)
+	}); err != nil {
+		t.Fatalf("postgres TrackerRepository seed: %v", err)
+	}
+	gotPGBinding, err := adapter.TrackerRepository().GetBindingByID(ctx, ws.ID, pgBinding.ID)
+	if err != nil || gotPGBinding.SyncDirection != tracker.SyncDirectionTwoWayStatus {
+		t.Fatalf("postgres GetBindingByID = %+v (err=%v)", gotPGBinding, err)
 	}
 
 	// Verify multi-workspace actor enrollment inside a single pgx.Tx never aborts with SQLSTATE 25P02.
@@ -351,6 +443,9 @@ func TestLivePostgresIntegration(t *testing.T) {
 	}
 	if _, err := qRepo.GetByID(ctx, ws.ID, q1ID); !errors.Is(err, errs.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after postgres Project.SoftDelete, got %v", err)
+	}
+	if _, err := adapter.TrackerRepository().GetBindingByID(ctx, ws.ID, pgBinding.ID); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for tracker binding after postgres Project.SoftDelete, got %v", err)
 	}
 
 	// Verify PostgreSQL InstanceRepository idempotent minting and immutable instance_id across RecordSyncMetadata.

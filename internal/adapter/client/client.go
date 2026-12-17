@@ -24,6 +24,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/question/v1/flowsk_question_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1/flowsk_tracker_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
@@ -270,6 +271,11 @@ type SyncClientProvider interface {
 	SyncClient() flowsk_sync_pbconnect.SyncServiceClient
 }
 
+// TrackerClientProvider exposes the generated TrackerService Connect client.
+type TrackerClientProvider interface {
+	TrackerClient() flowsk_tracker_pbconnect.TrackerServiceClient
+}
+
 // ClientProvider aggregates all single-service Buf Connect client provider
 // interfaces exposed by *Provider. Higher-level packages should depend on
 // narrow single-service provider interfaces (such as QuestionClientProvider or
@@ -283,6 +289,7 @@ type ClientProvider interface {
 	LanguageClientProvider
 	AuditClientProvider
 	SyncClientProvider
+	TrackerClientProvider
 }
 
 // Provider aggregates all typed Buf Connect service clients over a shared
@@ -299,6 +306,7 @@ type Provider struct {
 	languageClient  flowsk_language_pbconnect.LanguageServiceClient
 	auditClient     flowsk_audit_pbconnect.AuditServiceClient
 	syncClient      flowsk_sync_pbconnect.SyncServiceClient
+	trackerClient   flowsk_tracker_pbconnect.TrackerServiceClient
 }
 
 // Compile-time checks ensuring *Provider satisfies all segregated and composite
@@ -312,6 +320,7 @@ var (
 	_ LanguageClientProvider  = (*Provider)(nil)
 	_ AuditClientProvider     = (*Provider)(nil)
 	_ SyncClientProvider      = (*Provider)(nil)
+	_ TrackerClientProvider   = (*Provider)(nil)
 	_ ClientProvider          = (*Provider)(nil)
 )
 
@@ -360,6 +369,7 @@ func NewProvider(cfg Config) *Provider {
 		languageClient:  flowsk_language_pbconnect.NewLanguageServiceClient(httpClient, baseURL, opts...),
 		auditClient:     flowsk_audit_pbconnect.NewAuditServiceClient(httpClient, baseURL, opts...),
 		syncClient:      flowsk_sync_pbconnect.NewSyncServiceClient(httpClient, baseURL, opts...),
+		trackerClient:   flowsk_tracker_pbconnect.NewTrackerServiceClient(httpClient, baseURL, opts...),
 	}
 }
 
@@ -406,4 +416,9 @@ func (p *Provider) AuditClient() flowsk_audit_pbconnect.AuditServiceClient {
 // SyncClient returns the pre-initialized SyncService Connect client.
 func (p *Provider) SyncClient() flowsk_sync_pbconnect.SyncServiceClient {
 	return p.syncClient
+}
+
+// TrackerClient returns the pre-initialized TrackerService Connect client.
+func (p *Provider) TrackerClient() flowsk_tracker_pbconnect.TrackerServiceClient {
+	return p.trackerClient
 }

@@ -173,9 +173,16 @@ func (t *Task) ToProto() *flowsk_task_pb.Task {
 		CreatedAt:          timeToProto(t.CreatedAt),
 		UpdatedAt:          timeToProto(t.UpdatedAt),
 		HasMarkdownDoc:     t.HasMarkdownDoc,
-		Status:             string(t.Status),
-		ExternalId:         t.ExternalID,
-		LastSignalAt:       timePtrToProto(t.LastSignalAt),
+		Status:                  string(t.Status),
+		ExternalId:              t.ExternalID,
+		LastSignalAt:            timePtrToProto(t.LastSignalAt),
+		ExternalProvider:        t.ExternalProvider,
+		ExternalUrl:             t.ExternalURL,
+		ExternalStatus:          t.ExternalStatus,
+		ExternalUpdatedAt:       timePtrToProto(t.ExternalUpdatedAt),
+		LastSyncedAt:            timePtrToProto(t.LastSyncedAt),
+		ExternalContentHash:     t.ExternalContentHash,
+		ExternalUpstreamDrifted: t.ExternalUpstreamDrifted,
 	}
 }
 

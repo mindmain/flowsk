@@ -6,10 +6,12 @@ package task_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -254,6 +256,20 @@ func (r *memTaskRepo) GetByExternalID(_ context.Context, workspaceID, projectID 
 	return out, err
 }
 
+func (r *memTaskRepo) ListByExternalProvider(_ context.Context, workspaceID, projectID uuid.UUID, provider string) ([]task.Task, error) {
+	var out []task.Task
+	err := r.readState(func(st *memTaskState) error {
+		now := time.Now().UTC()
+		for _, cur := range st.tasks {
+			if cur.DeletedAt == nil && cur.WorkspaceID == workspaceID && cur.ProjectID == projectID && cur.ExternalProvider == provider {
+				out = append(out, st.hydrate(cur, now))
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
 func (r *memTaskRepo) Update(_ context.Context, t task.Task, expectedVersion *int64) error {
 	return r.writeState("task.Repo.Update", func(st *memTaskState) error {
 		cur, ok := st.tasks[t.ID]
@@ -275,6 +291,50 @@ func (r *memTaskRepo) Update(_ context.Context, t task.Task, expectedVersion *in
 		st.tasks[cp.ID] = cp
 		return nil
 	})
+}
+
+func (r *memTaskRepo) UpdateExternalSyncMetadata(_ context.Context, workspaceID, taskID uuid.UUID, patch task.ExternalSyncMetadataPatch) (task.Task, error) {
+	var updated task.Task
+	err := r.writeState("task.Repo.UpdateExternalSyncMetadata", func(st *memTaskState) error {
+		cur, ok := st.tasks[taskID]
+		if !ok || cur.DeletedAt != nil || cur.WorkspaceID != workspaceID {
+			return errs.New(errs.ErrNotFound, "task.Repo.UpdateExternalSyncMetadata", "task not found")
+		}
+		if patch.ExternalProvider != nil {
+			cur.ExternalProvider = strings.TrimSpace(*patch.ExternalProvider)
+		}
+		if patch.ExternalURL != nil {
+			cur.ExternalURL = strings.TrimSpace(*patch.ExternalURL)
+		}
+		if patch.ExternalStatus != nil {
+			cur.ExternalStatus = strings.TrimSpace(*patch.ExternalStatus)
+		}
+		if patch.ExternalUpdatedAt != nil {
+			if patch.ExternalUpdatedAt.IsZero() {
+				cur.ExternalUpdatedAt = nil
+			} else {
+				utc := patch.ExternalUpdatedAt.UTC()
+				cur.ExternalUpdatedAt = &utc
+			}
+		}
+		if patch.LastSyncedAt != nil && !patch.LastSyncedAt.IsZero() {
+			utc := patch.LastSyncedAt.UTC()
+			cur.LastSyncedAt = &utc
+		} else {
+			now := time.Now().UTC()
+			cur.LastSyncedAt = &now
+		}
+		if patch.ExternalContentHash != nil {
+			cur.ExternalContentHash = strings.TrimSpace(*patch.ExternalContentHash)
+		}
+		if patch.ExternalUpstreamDrifted != nil {
+			cur.ExternalUpstreamDrifted = *patch.ExternalUpstreamDrifted
+		}
+		st.tasks[taskID] = cur
+		updated = st.hydrate(cur, time.Now().UTC())
+		return nil
+	})
+	return updated, err
 }
 
 func (r *memTaskRepo) SoftDelete(_ context.Context, workspaceID, taskID uuid.UUID) error {
@@ -1682,5 +1742,269 @@ func TestTaskService_LastSignalAtLifecycleAndGlowRules(t *testing.T) {
 	}
 	if doneTask.HasActiveSignalGlow(frozenSig) {
 		t.Fatal("expected done task to extinguish green glow immediately")
+	}
+}
+
+func TestTaskService_ExternalTrackerMetadataAndDriftAcknowledgement(t *testing.T) {
+	t.Parallel()
+
+	env := newMemTaskEnv()
+	env.mintKeyInRep = true
+	svc := task.NewService(newMemTaskRepo(env), env)
+	wsID := uuid.New()
+	projID := uuid.New()
+	otherProjID := uuid.New()
+	ctx := authctx.WithIdentity(context.Background(), authctx.Identity{
+		WorkspaceID: wsID,
+		ActorID:     uuid.New(),
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "clickup-sync",
+	})
+
+	// Reject XSS javascript: URL and malformed provider slug.
+	if _, err := svc.CreateTask(ctx, task.CreateTaskInput{
+		WorkspaceID:      wsID,
+		ProjectID:        projID,
+		Title:            "XSS link test",
+		ExternalProvider: "clickup",
+		ExternalURL:      "javascript:alert(1)",
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for javascript: ExternalURL, got %v", err)
+	}
+	if _, err := svc.CreateTask(ctx, task.CreateTaskInput{
+		WorkspaceID:      wsID,
+		ProjectID:        projID,
+		Title:            "Bad provider test",
+		ExternalProvider: "clickup/bad!",
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid ExternalProvider, got %v", err)
+	}
+
+	extUpdated := time.Now().UTC().Add(-2 * time.Minute)
+	syncedAt := time.Now().UTC().Add(-1 * time.Minute)
+	created, err := svc.CreateTask(ctx, task.CreateTaskInput{
+		WorkspaceID:             wsID,
+		ProjectID:               projID,
+		Title:                   "Imported ClickUp Task",
+		ExternalID:              "CU-abc123",
+		ExternalProvider:        "ClickUp",
+		ExternalURL:             "https://app.clickup.com/t/abc123",
+		ExternalStatus:          "in progress",
+		ExternalUpdatedAt:       &extUpdated,
+		LastSyncedAt:            &syncedAt,
+		ExternalContentHash:     "deadbeef",
+		ExternalUpstreamDrifted: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask with external metadata: %v", err)
+	}
+	if created.ExternalProvider != "clickup" || !created.ExternalUpstreamDrifted {
+		t.Fatalf("unexpected created external metadata: %+v", created)
+	}
+
+	// Non-matching project returns empty slice.
+	none, err := svc.ListTasksByExternalProvider(ctx, wsID, otherProjID, "clickup")
+	if err != nil || len(none) != 0 {
+		t.Fatalf("expected empty list for otherProjID, got %+v, err=%v", none, err)
+	}
+	listed, err := svc.ListTasksByExternalProvider(ctx, wsID, projID, "clickup")
+	if err != nil || len(listed) != 1 || listed[0].ID != created.ID {
+		t.Fatalf("ListTasksByExternalProvider mismatch: %+v, err=%v", listed, err)
+	}
+
+	// AcknowledgeExternalDrift clears the drift flag, preserves other external fields, and writes an audit record.
+	auditCountBeforeAck := len(env.audits)
+	acked, err := svc.UpdateTask(ctx, task.UpdateTaskInput{
+		WorkspaceID:              wsID,
+		TaskID:                   created.ID,
+		AcknowledgeExternalDrift: true,
+	})
+	if err != nil {
+		t.Fatalf("UpdateTask AcknowledgeExternalDrift: %v", err)
+	}
+	if acked.ExternalUpstreamDrifted || acked.ExternalURL != "https://app.clickup.com/t/abc123" {
+		t.Fatalf("expected cleared drift and preserved ExternalURL, got %+v", acked)
+	}
+	if len(env.audits) != auditCountBeforeAck+1 {
+		t.Fatalf("expected 1 new audit entry on AcknowledgeExternalDrift, got %d -> %d", auditCountBeforeAck, len(env.audits))
+	}
+	ackAudit := env.audits[len(env.audits)-1]
+	var oldSnap, newSnap task.Task
+	if err := json.Unmarshal(ackAudit.OldValues, &oldSnap); err != nil {
+		t.Fatalf("unmarshal OldValues: %v", err)
+	}
+	if err := json.Unmarshal(ackAudit.NewValues, &newSnap); err != nil {
+		t.Fatalf("unmarshal NewValues: %v", err)
+	}
+	if !oldSnap.ExternalUpstreamDrifted || newSnap.ExternalUpstreamDrifted {
+		t.Fatalf("expected audit transition drifted true->false, got %v->%v", oldSnap.ExternalUpstreamDrifted, newSnap.ExternalUpstreamDrifted)
+	}
+
+	// Cross-workspace UpdateTask & SyncTaskExternalMetadata must be denied.
+	otherWS := uuid.New()
+	otherCtx := authctx.WithIdentity(context.Background(), authctx.Identity{
+		WorkspaceID: otherWS,
+		ActorID:     uuid.New(),
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "intruder",
+	})
+	if _, err := svc.UpdateTask(otherCtx, task.UpdateTaskInput{
+		WorkspaceID:              wsID,
+		TaskID:                   created.ID,
+		AcknowledgeExternalDrift: true,
+	}); !errors.Is(err, errs.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied for cross-workspace UpdateTask, got %v", err)
+	}
+	if _, err := svc.SyncTaskExternalMetadata(otherCtx, task.SyncTaskExternalMetadataInput{
+		WorkspaceID:              wsID,
+		TaskID:                   created.ID,
+		AcknowledgeExternalDrift: true,
+	}); !errors.Is(err, errs.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied for cross-workspace SyncTaskExternalMetadata, got %v", err)
+	}
+}
+
+func TestTaskService_ExternalMetadataSecurityAndSyncExternalMetadata(t *testing.T) {
+	t.Parallel()
+
+	env := newMemTaskEnv()
+	env.mintKeyInRep = true
+	svc := task.NewService(newMemTaskRepo(env), env)
+	wsID := uuid.New()
+	projID := uuid.New()
+	actorA := uuid.New()
+	actorB := uuid.New()
+	ctxA := authctx.WithIdentity(context.Background(), authctx.Identity{
+		WorkspaceID: wsID,
+		ActorID:     actorA,
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "sync-worker-a",
+	})
+	ctxB := authctx.WithIdentity(context.Background(), authctx.Identity{
+		WorkspaceID: wsID,
+		ActorID:     actorB,
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "sync-worker-b",
+	})
+
+	// 1. Nil-repo ListTasksByExternalProvider returns ErrPreconditionFailed; empty provider reports "external_provider".
+	nilSvc := task.NewService(nil, env)
+	if _, err := nilSvc.ListTasksByExternalProvider(ctxA, wsID, projID, "clickup"); !errors.Is(err, errs.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed on nil repo ListTasksByExternalProvider, got %v", err)
+	}
+	if _, err := svc.ListTasksByExternalProvider(ctxA, wsID, projID, "   "); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation on empty provider, got %v", err)
+	} else {
+		var de *errs.DomainError
+		if !errors.As(err, &de) || len(de.Violations) == 0 || de.Violations[0].Field != "external_provider" {
+			t.Fatalf("expected FieldViolation external_provider, got %+v", err)
+		}
+	}
+
+	// 2. Reject ANSI escapes in external_status and hostless / embedded-userinfo ExternalURLs.
+	if _, err := svc.CreateTask(ctxA, task.CreateTaskInput{
+		WorkspaceID:    wsID,
+		ProjectID:      projID,
+		Title:          "ANSI status",
+		ExternalStatus: "todo\x1b[31mred\x1b[0m",
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for ANSI escape in ExternalStatus, got %v", err)
+	}
+	if _, err := svc.CreateTask(ctxA, task.CreateTaskInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Title:       "Hostless port URL",
+		ExternalURL: "https://:8080/t/1",
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for hostless ExternalURL, got %v", err)
+	}
+	if _, err := svc.CreateTask(ctxA, task.CreateTaskInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Title:       "Userinfo URL",
+		ExternalURL: "https://user:secret@app.clickup.com/t/1",
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for userinfo ExternalURL, got %v", err)
+	}
+
+	created, err := svc.CreateTask(ctxA, task.CreateTaskInput{
+		WorkspaceID:      wsID,
+		ProjectID:        projID,
+		Title:            "Valid External Task",
+		ExternalID:       "CU-999",
+		ExternalProvider: "clickup",
+		ExternalURL:      "https://app.clickup.com/t/999",
+		ExternalStatus:   "to do",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask failed: %v", err)
+	}
+
+	// 3. Reject invalid ExternalURL / ExternalProvider on UpdateTask and SyncTaskExternalMetadata.
+	badURL := "javascript:alert(1)"
+	badProv := "bad/provider!"
+	badStatus := "bad\x1bstatus"
+	if _, err := svc.UpdateTask(ctxA, task.UpdateTaskInput{
+		WorkspaceID: wsID,
+		TaskID:      created.ID,
+		ExternalURL: &badURL,
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid URL on UpdateTask, got %v", err)
+	}
+	if _, err := svc.UpdateTask(ctxA, task.UpdateTaskInput{
+		WorkspaceID:      wsID,
+		TaskID:           created.ID,
+		ExternalProvider: &badProv,
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid provider on UpdateTask, got %v", err)
+	}
+	if _, err := svc.SyncTaskExternalMetadata(ctxA, task.SyncTaskExternalMetadataInput{
+		WorkspaceID:    wsID,
+		TaskID:         created.ID,
+		ExternalStatus: &badStatus,
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for ANSI escape on SyncTaskExternalMetadata, got %v", err)
+	}
+
+	// 4. SyncTaskExternalMetadata updates external fields & LastSyncedAt without bumping UpdatedAt.
+	time.Sleep(5 * time.Millisecond)
+	newStatus := "in review"
+	newHash := "abcdef0123456789"
+	driftTrue := true
+	synced, err := svc.SyncTaskExternalMetadata(ctxA, task.SyncTaskExternalMetadataInput{
+		WorkspaceID:             wsID,
+		TaskID:                  created.ID,
+		ExternalStatus:          &newStatus,
+		ExternalContentHash:     &newHash,
+		ExternalUpstreamDrifted: &driftTrue,
+		LastSyncedAt:            nil, // Stamp DB clock now without modifying UpdatedAt.
+	})
+	if err != nil {
+		t.Fatalf("SyncTaskExternalMetadata failed: %v", err)
+	}
+	if !synced.UpdatedAt.Equal(created.UpdatedAt) {
+		t.Fatalf("expected UpdatedAt preserved (%v), got %v", created.UpdatedAt, synced.UpdatedAt)
+	}
+	if synced.LastSyncedAt == nil || !synced.LastSyncedAt.After(created.UpdatedAt) {
+		t.Fatalf("expected DB LastSyncedAt > created.UpdatedAt (%v), got %v", created.UpdatedAt, synced.LastSyncedAt)
+	}
+	if synced.ExternalStatus != "in review" || synced.ExternalContentHash != newHash || !synced.ExternalUpstreamDrifted {
+		t.Fatalf("unexpected synced metadata: %+v", synced)
+	}
+
+	// 5. Claimed task rejects SyncTaskExternalMetadata from another actor with ErrLeaseHeld.
+	if _, err := svc.ClaimTask(ctxA, task.ClaimTaskInput{
+		WorkspaceID: wsID,
+		TaskID:      created.ID,
+		TTLSeconds:  300,
+	}); err != nil {
+		t.Fatalf("ClaimTask failed: %v", err)
+	}
+	if _, err := svc.SyncTaskExternalMetadata(ctxB, task.SyncTaskExternalMetadataInput{
+		WorkspaceID:              wsID,
+		TaskID:                   created.ID,
+		AcknowledgeExternalDrift: true,
+	}); !errors.Is(err, errs.ErrLeaseHeld) {
+		t.Fatalf("expected ErrLeaseHeld when leased by actorA, got %v", err)
 	}
 }

@@ -768,7 +768,8 @@ func isReadOnlyProcedure(proc string) bool {
 	return strings.HasPrefix(method, "Get") ||
 		strings.HasPrefix(method, "List") ||
 		strings.HasPrefix(method, "Inspect") ||
-		strings.HasPrefix(method, "Validate")
+		strings.HasPrefix(method, "Validate") ||
+		strings.HasPrefix(method, "Discover")
 }
 
 func isTaskSignalReadProcedure(proc string) bool {

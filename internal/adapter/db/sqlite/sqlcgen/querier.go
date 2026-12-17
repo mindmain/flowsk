@@ -51,6 +51,12 @@ type Querier interface {
 	CreateTaskComment(ctx context.Context, arg CreateTaskCommentParams) (TaskComment, error)
 	// CreateTaskRelation inserts a directed relation edge ('blocks', 'duplicates', 'relates_to') between two tasks.
 	CreateTaskRelation(ctx context.Context, arg CreateTaskRelationParams) (TaskRelation, error)
+	// SQLite queries for external tracker connections and per-project tracker list bindings.
+	// Strictly workspace-scoped with soft-delete guards (deleted_at IS NULL).
+	// CreateTrackerConnection inserts a new workspace external tracker connection and returns the row.
+	CreateTrackerConnection(ctx context.Context, arg CreateTrackerConnectionParams) (TrackerConnection, error)
+	// CreateTrackerProjectBinding inserts a new per-project external tracker list binding and returns the row.
+	CreateTrackerProjectBinding(ctx context.Context, arg CreateTrackerProjectBindingParams) (TrackerProjectBinding, error)
 	// CreateWorkflowState inserts a workflow column definition for a project and returns the row.
 	CreateWorkflowState(ctx context.Context, arg CreateWorkflowStateParams) (WorkflowState, error)
 	// SQLite queries for top-level workspaces.
@@ -105,6 +111,14 @@ type Querier interface {
 	GetTaskByID(ctx context.Context, arg GetTaskByIDParams) (Task, error)
 	// GetTaskByIdentifier retrieves a single active task within an active project by its human key (e.g. 'FLW-42').
 	GetTaskByIdentifier(ctx context.Context, arg GetTaskByIdentifierParams) (Task, error)
+	// GetTrackerConnectionByID fetches an active external tracker connection by workspace and connection UUID.
+	GetTrackerConnectionByID(ctx context.Context, arg GetTrackerConnectionByIDParams) (TrackerConnection, error)
+	// GetTrackerConnectionByProvider fetches an active external tracker connection for a workspace and provider slug.
+	GetTrackerConnectionByProvider(ctx context.Context, arg GetTrackerConnectionByProviderParams) (TrackerConnection, error)
+	// GetTrackerProjectBindingByID fetches an active project binding by workspace and binding UUID.
+	GetTrackerProjectBindingByID(ctx context.Context, arg GetTrackerProjectBindingByIDParams) (TrackerProjectBinding, error)
+	// GetTrackerProjectBindingByUniqueList fetches an active binding matching (workspace, project, provider, list).
+	GetTrackerProjectBindingByUniqueList(ctx context.Context, arg GetTrackerProjectBindingByUniqueListParams) (TrackerProjectBinding, error)
 	// GetWorkflowStateByID retrieves an active workflow state scoped to its workspace.
 	GetWorkflowStateByID(ctx context.Context, arg GetWorkflowStateByIDParams) (WorkflowState, error)
 	// GetWorkspaceByID retrieves a single active workspace by its UUID string.
@@ -140,12 +154,16 @@ type Querier interface {
 	ListAuditLogsByWorkspace(ctx context.Context, arg ListAuditLogsByWorkspaceParams) ([]AuditLog, error)
 	// ListDSLExecutionBatchesByWorkspace returns recent DSL batch executions for a workspace in reverse chronological order.
 	ListDSLExecutionBatchesByWorkspace(ctx context.Context, arg ListDSLExecutionBatchesByWorkspaceParams) ([]DslExecutionBatch, error)
+	// ListEnabledTrackerBindingsByConnection lists all enabled bindings linked to a connection.
+	ListEnabledTrackerBindingsByConnection(ctx context.Context, arg ListEnabledTrackerBindingsByConnectionParams) ([]TrackerProjectBinding, error)
 	// ListLabelsByProject returns active workspace-global labels (project_id IS NULL) together with
 	// active project-specific labels matching the optional project_id argument.
 	ListLabelsByProject(ctx context.Context, arg ListLabelsByProjectParams) ([]Label, error)
 	// ListObjectivesByProject lists active objectives for a project with optional kind and status filters,
 	// sorting objectives with explicit target dates ahead of undated objectives.
 	ListObjectivesByProject(ctx context.Context, arg ListObjectivesByProjectParams) ([]Objective, error)
+	// ListPollableTrackerConnections lists all enabled connections with background polling enabled across active workspaces.
+	ListPollableTrackerConnections(ctx context.Context) ([]TrackerConnection, error)
 	// ListProjectBindingsByWorkspace lists all active parent->child project bindings where both endpoints are non-deleted.
 	ListProjectBindingsByWorkspace(ctx context.Context, arg ListProjectBindingsByWorkspaceParams) ([]ProjectBinding, error)
 	// ListProjectsByWorkspace lists active projects in a workspace with optional lifecycle status filtering.
@@ -159,11 +177,17 @@ type Querier interface {
 	ListTaskLabels(ctx context.Context, arg ListTaskLabelsParams) ([]Label, error)
 	// ListTaskRelations returns all outgoing and incoming relation edges for a task where both endpoints remain active.
 	ListTaskRelations(ctx context.Context, arg ListTaskRelationsParams) ([]TaskRelation, error)
+	// ListTasksByExternalProvider returns all active non-deleted tasks linked to a specific external tracker provider in a project.
+	ListTasksByExternalProvider(ctx context.Context, arg ListTasksByExternalProviderParams) ([]Task, error)
 	// ListTasksByProject lists active tasks in a project with optional filters for state, objective,
 	// parent task, assignee, kind, and priority, sorting urgent items (priority 1..4) ahead of unprioritized (0).
 	ListTasksByProject(ctx context.Context, arg ListTasksByProjectParams) ([]Task, error)
 	// ListTasksByWorkspace lists all active tasks across every non-deleted project in a workspace.
 	ListTasksByWorkspace(ctx context.Context, workspaceID string) ([]Task, error)
+	// ListTrackerConnectionsByWorkspace lists all active external tracker connections in a workspace.
+	ListTrackerConnectionsByWorkspace(ctx context.Context, workspaceID string) ([]TrackerConnection, error)
+	// ListTrackerProjectBindings lists active bindings in a workspace, optionally filtered by project_id.
+	ListTrackerProjectBindings(ctx context.Context, arg ListTrackerProjectBindingsParams) ([]TrackerProjectBinding, error)
 	// ListWorkflowStatesByProject returns all active workflow states for a project ordered by board position.
 	ListWorkflowStatesByProject(ctx context.Context, arg ListWorkflowStatesByProjectParams) ([]WorkflowState, error)
 	// ListWorkspaces returns all non-deleted workspaces ordered deterministically by creation time.
@@ -203,6 +227,14 @@ type Querier interface {
 	SoftDeleteTaskComment(ctx context.Context, arg SoftDeleteTaskCommentParams) (int64, error)
 	// SoftDeleteTasksByProject soft-deletes all active tasks belonging to a project and clears their active claim leases.
 	SoftDeleteTasksByProject(ctx context.Context, arg SoftDeleteTasksByProjectParams) error
+	// SoftDeleteTrackerBindingsByConnection marks all active bindings for a connection as deleted.
+	SoftDeleteTrackerBindingsByConnection(ctx context.Context, arg SoftDeleteTrackerBindingsByConnectionParams) (int64, error)
+	// SoftDeleteTrackerBindingsByProject marks all active bindings for a project as deleted.
+	SoftDeleteTrackerBindingsByProject(ctx context.Context, arg SoftDeleteTrackerBindingsByProjectParams) (int64, error)
+	// SoftDeleteTrackerConnection marks an active external tracker connection as deleted.
+	SoftDeleteTrackerConnection(ctx context.Context, arg SoftDeleteTrackerConnectionParams) (int64, error)
+	// SoftDeleteTrackerProjectBinding marks an active project binding as deleted.
+	SoftDeleteTrackerProjectBinding(ctx context.Context, arg SoftDeleteTrackerProjectBindingParams) (int64, error)
 	// SoftDeleteWorkflowState marks a project workflow state as soft-deleted.
 	SoftDeleteWorkflowState(ctx context.Context, arg SoftDeleteWorkflowStateParams) (int64, error)
 	// SoftDeleteWorkspace marks an active workspace as soft-deleted and returns the affected row count.
@@ -224,6 +256,16 @@ type Querier interface {
 	UpdateQuestion(ctx context.Context, arg UpdateQuestionParams) (Question, error)
 	// UpdateTask performs an atomic update on mutable metadata fields (including nullable foreign keys) of an active task.
 	UpdateTask(ctx context.Context, arg UpdateTaskParams) (Task, error)
+	// UpdateTaskExternalSyncMetadata updates ONLY the 7 external tracker sync metadata columns on an active task without mutating updated_at.
+	UpdateTaskExternalSyncMetadata(ctx context.Context, arg UpdateTaskExternalSyncMetadataParams) (Task, error)
+	// UpdateTrackerConnection updates configuration, credentials, and polling interval on an active connection.
+	UpdateTrackerConnection(ctx context.Context, arg UpdateTrackerConnectionParams) (TrackerConnection, error)
+	// UpdateTrackerConnectionTestResult records the most recent credential verification check outcome.
+	UpdateTrackerConnectionTestResult(ctx context.Context, arg UpdateTrackerConnectionTestResultParams) (TrackerConnection, error)
+	// UpdateTrackerProjectBinding updates hierarchy, direction, filter flags, status mappings, cursor, and enabled state.
+	UpdateTrackerProjectBinding(ctx context.Context, arg UpdateTrackerProjectBindingParams) (TrackerProjectBinding, error)
+	// UpdateTrackerProjectBindingSyncState persists the incremental cursor and last synchronization run summary.
+	UpdateTrackerProjectBindingSyncState(ctx context.Context, arg UpdateTrackerProjectBindingSyncStateParams) (TrackerProjectBinding, error)
 	// UpdateWorkflowState performs an atomic partial update on an active project workflow state.
 	UpdateWorkflowState(ctx context.Context, arg UpdateWorkflowStateParams) (WorkflowState, error)
 	// UpdateWorkspace performs an atomic partial update on an active workspace and returns the updated row.

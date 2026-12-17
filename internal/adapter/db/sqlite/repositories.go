@@ -751,7 +751,7 @@ func (r *ProjectRepository) NextTaskSequence(ctx context.Context, workspaceID, p
 }
 
 // SoftDelete marks (workspaceID, projectID) as soft-deleted after cascading soft-deletes
-// to its tasks (releasing active leases), objectives, and questions inside the enclosing transaction.
+// to its tasks (releasing active leases), objectives, questions, and tracker bindings inside the enclosing transaction.
 func (r *ProjectRepository) SoftDelete(ctx context.Context, workspaceID, projectID uuid.UUID) error {
 	const op = "sqlite.ProjectRepository.SoftDelete"
 	if err := ctx.Err(); err != nil {
@@ -784,6 +784,12 @@ func (r *ProjectRepository) SoftDelete(ctx context.Context, workspaceID, project
 		return db.MapSQLDriverError(op, err)
 	}
 	if err := q.SoftDeleteQuestionsByProject(ctx, sqlcgen.SoftDeleteQuestionsByProjectParams{
+		WorkspaceID: wsStr,
+		ProjectID:   projStr,
+	}); err != nil {
+		return db.MapSQLDriverError(op, err)
+	}
+	if _, err := q.SoftDeleteTrackerBindingsByProject(ctx, sqlcgen.SoftDeleteTrackerBindingsByProjectParams{
 		WorkspaceID: wsStr,
 		ProjectID:   projStr,
 	}); err != nil {
@@ -1946,8 +1952,15 @@ func mapSQLiteTaskRow(
 		CreatedAt:              db.ParseSQLiteTime(row.CreatedAt),
 		UpdatedAt:              db.ParseSQLiteTime(row.UpdatedAt),
 		CompletedAt:            completedAt,
-		LastSignalAt:           lastSignalAt,
-		DeletedAt:              deletedAt,
+		LastSignalAt:            lastSignalAt,
+		ExternalProvider:        db.DerefTrimmedString(row.ExternalProvider),
+		ExternalURL:             db.DerefTrimmedString(row.ExternalUrl),
+		ExternalStatus:          db.DerefTrimmedString(row.ExternalStatus),
+		ExternalUpdatedAt:       db.ParseSQLiteTimePtr(row.ExternalUpdatedAt),
+		LastSyncedAt:            db.ParseSQLiteTimePtr(row.LastSyncedAt),
+		ExternalContentHash:     db.DerefTrimmedString(row.ExternalContentHash),
+		ExternalUpstreamDrifted: row.ExternalUpstreamDrifted != 0,
+		DeletedAt:               deletedAt,
 	}, storedLease, nil
 }
 
@@ -2131,8 +2144,15 @@ func (r *TaskRepository) Create(ctx context.Context, t task.Task) error {
 		AcceptanceCriteria: db.EncodeAcceptanceCriteria(t.AcceptanceCriteria),
 		ReporterActorID:    reporterPtr,
 		AssigneeActorID:    assigneePtr,
-		CompletedAt:        completedPtr,
-		LastSignalAt:       lastSignalPtr,
+		CompletedAt:             completedPtr,
+		LastSignalAt:            lastSignalPtr,
+		ExternalProvider:        db.NullableTrimmedString(t.ExternalProvider),
+		ExternalUrl:             db.NullableTrimmedString(t.ExternalURL),
+		ExternalStatus:          db.NullableTrimmedString(t.ExternalStatus),
+		ExternalUpdatedAt:       db.FormatSQLiteTimePtr(t.ExternalUpdatedAt),
+		LastSyncedAt:            db.FormatSQLiteTimePtr(t.LastSyncedAt),
+		ExternalContentHash:     db.NullableTrimmedString(t.ExternalContentHash),
+		ExternalUpstreamDrifted: db.BoolToSQLiteInt(t.ExternalUpstreamDrifted),
 	})
 	return db.MapSQLDriverError(op, err)
 }
@@ -2206,6 +2226,42 @@ func (r *TaskRepository) GetByExternalID(ctx context.Context, workspaceID, proje
 	actorMap := buildSQLiteActorLookup(ctx, q, workspaceID)
 	mapped, _, err := mapSQLiteTaskRow(ctx, q, row, actorMap, make(map[string]map[string]task.Status), time.Now().UTC())
 	return mapped, db.MapSQLDriverError(op, err)
+}
+
+// ListByExternalProvider lists all active non-deleted Task aggregates linked to provider within (workspaceID, projectID).
+func (r *TaskRepository) ListByExternalProvider(ctx context.Context, workspaceID, projectID uuid.UUID, provider string) ([]task.Task, error) {
+	const op = "sqlite.TaskRepository.ListByExternalProvider"
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	norm := strings.ToLower(strings.TrimSpace(provider))
+	if norm == "" {
+		return nil, errs.Validation(op, "provider must not be empty")
+	}
+	q, err := resolveReadQuerier(r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.ListTasksByExternalProvider(ctx, sqlcgen.ListTasksByExternalProviderParams{
+		WorkspaceID:      workspaceID.String(),
+		ProjectID:        projectID.String(),
+		ExternalProvider: &norm,
+	})
+	if err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	actorMap := buildSQLiteActorLookup(ctx, q, workspaceID)
+	stateCache := make(map[string]map[string]task.Status)
+	now := time.Now().UTC()
+	out := make([]task.Task, 0, len(rows))
+	for _, row := range rows {
+		mapped, _, mErr := mapSQLiteTaskRow(ctx, q, row, actorMap, stateCache, now)
+		if mErr != nil {
+			return nil, db.MapSQLDriverError(op, mErr)
+		}
+		out = append(out, mapped)
+	}
+	return out, nil
 }
 
 // Update persists field and status mutations on an active Task, enforcing expectedVersion optimistic locking.
@@ -2304,9 +2360,16 @@ func (r *TaskRepository) Update(ctx context.Context, t task.Task, expectedVersio
 		AcceptanceCriteria: &encodedAC,
 		EstimatePoints:     existing.EstimatePoints,
 		AssigneeActorID:    assigneePtr,
-		LastSignalAt:       lastSignalPtr,
-		WorkspaceID:        t.WorkspaceID.String(),
-		ID:                 t.ID.String(),
+		LastSignalAt:            lastSignalPtr,
+		ExternalProvider:        db.NullableTrimmedString(t.ExternalProvider),
+		ExternalUrl:             db.NullableTrimmedString(t.ExternalURL),
+		ExternalStatus:          db.NullableTrimmedString(t.ExternalStatus),
+		ExternalUpdatedAt:       db.FormatSQLiteTimePtr(t.ExternalUpdatedAt),
+		LastSyncedAt:            db.FormatSQLiteTimePtr(t.LastSyncedAt),
+		ExternalContentHash:     db.NullableTrimmedString(t.ExternalContentHash),
+		ExternalUpstreamDrifted: db.BoolToSQLiteInt(t.ExternalUpstreamDrifted),
+		WorkspaceID:             t.WorkspaceID.String(),
+		ID:                      t.ID.String(),
 	}); err != nil {
 		return db.MapSQLDriverError(op, err)
 	}
@@ -2346,6 +2409,71 @@ func (r *TaskRepository) Update(ctx context.Context, t task.Task, expectedVersio
 		ID:          t.ID.String(),
 	})
 	return db.MapSQLDriverError(op, err)
+}
+
+// UpdateExternalSyncMetadata updates only the 7 external tracker sync metadata columns
+// on an active task without mutating updated_at, stamping last_synced_at via DB `now` when nil.
+func (r *TaskRepository) UpdateExternalSyncMetadata(ctx context.Context, workspaceID, taskID uuid.UUID, patch task.ExternalSyncMetadataPatch) (task.Task, error) {
+	const op = "sqlite.TaskRepository.UpdateExternalSyncMetadata"
+	if err := ctx.Err(); err != nil {
+		return task.Task{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, release, err := resolveWriteQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return task.Task{}, err
+	}
+	defer release()
+
+	existing, err := q.GetTaskByID(ctx, sqlcgen.GetTaskByIDParams{
+		WorkspaceID: workspaceID.String(),
+		ID:          taskID.String(),
+	})
+	if err != nil {
+		return task.Task{}, db.MapSQLDriverError(op, err)
+	}
+
+	provider := existing.ExternalProvider
+	if patch.ExternalProvider != nil {
+		provider = db.NullableTrimmedString(*patch.ExternalProvider)
+	}
+	extURL := existing.ExternalUrl
+	if patch.ExternalURL != nil {
+		extURL = db.NullableTrimmedString(*patch.ExternalURL)
+	}
+	extStatus := existing.ExternalStatus
+	if patch.ExternalStatus != nil {
+		extStatus = db.NullableTrimmedString(*patch.ExternalStatus)
+	}
+	extUpdatedAt := existing.ExternalUpdatedAt
+	if patch.ExternalUpdatedAt != nil {
+		extUpdatedAt = db.FormatSQLiteTimePtr(patch.ExternalUpdatedAt)
+	}
+	contentHash := existing.ExternalContentHash
+	if patch.ExternalContentHash != nil {
+		contentHash = db.NullableTrimmedString(*patch.ExternalContentHash)
+	}
+	drifted := existing.ExternalUpstreamDrifted
+	if patch.ExternalUpstreamDrifted != nil {
+		drifted = db.BoolToSQLiteInt(*patch.ExternalUpstreamDrifted)
+	}
+
+	row, err := q.UpdateTaskExternalSyncMetadata(ctx, sqlcgen.UpdateTaskExternalSyncMetadataParams{
+		ExternalProvider:        provider,
+		ExternalUrl:             extURL,
+		ExternalStatus:          extStatus,
+		ExternalUpdatedAt:       extUpdatedAt,
+		LastSyncedAt:            db.FormatSQLiteTimePtr(patch.LastSyncedAt),
+		ExternalContentHash:     contentHash,
+		ExternalUpstreamDrifted: drifted,
+		WorkspaceID:             workspaceID.String(),
+		ID:                      taskID.String(),
+	})
+	if err != nil {
+		return task.Task{}, db.MapSQLDriverError(op, err)
+	}
+	actorMap := buildSQLiteActorLookup(ctx, q, workspaceID)
+	mapped, _, err := mapSQLiteTaskRow(ctx, q, row, actorMap, make(map[string]map[string]task.Status), time.Now().UTC())
+	return mapped, db.MapSQLDriverError(op, err)
 }
 
 // SoftDelete marks (workspaceID, taskID) as soft-deleted and releases any held lease.

@@ -451,6 +451,20 @@ type TaskRow struct {
 	ExternalID *string
 	// LastSignalAt holds optional UTC timestamp of the last agent/CLI/MCP activity signal.
 	LastSignalAt *time.Time
+	// ExternalProvider holds optional normalized upstream tracker provider slug (for example, "clickup").
+	ExternalProvider *string
+	// ExternalURL holds optional validated HTTP/HTTPS deep link pointing to the upstream task.
+	ExternalURL *string
+	// ExternalStatus holds optional cached raw status label observed on the upstream tracker.
+	ExternalStatus *string
+	// ExternalUpdatedAt holds optional UTC timestamp when the upstream tracker last modified the task.
+	ExternalUpdatedAt *time.Time
+	// LastSyncedAt holds optional UTC timestamp of the last completed external synchronization pass.
+	LastSyncedAt *time.Time
+	// ExternalContentHash holds optional lowercase SHA-256 digest of upstream title and description.
+	ExternalContentHash *string
+	// ExternalUpstreamDrifted marks whether upstream content drifted since import.
+	ExternalUpstreamDrifted bool
 	// CreatedAt is the UTC creation timestamp.
 	CreatedAt time.Time
 	// UpdatedAt is the UTC modification timestamp.
@@ -676,6 +690,12 @@ func (s InstanceSnapshot) Clone() InstanceSnapshot {
 		r.CompletedAt = cloneTimePtr(r.CompletedAt)
 		r.ExternalID = cloneStringPtr(r.ExternalID)
 		r.LastSignalAt = cloneTimePtr(r.LastSignalAt)
+		r.ExternalProvider = cloneStringPtr(r.ExternalProvider)
+		r.ExternalURL = cloneStringPtr(r.ExternalURL)
+		r.ExternalStatus = cloneStringPtr(r.ExternalStatus)
+		r.ExternalUpdatedAt = cloneTimePtr(r.ExternalUpdatedAt)
+		r.LastSyncedAt = cloneTimePtr(r.LastSyncedAt)
+		r.ExternalContentHash = cloneStringPtr(r.ExternalContentHash)
 		r.DeletedAt = cloneTimePtr(r.DeletedAt)
 		return r
 	})
@@ -865,6 +885,8 @@ func NormalizeSnapshot(snap InstanceSnapshot) InstanceSnapshot {
 		out.Tasks[i].ClaimExpiresAt = CanonicalizeTimePtr(out.Tasks[i].ClaimExpiresAt)
 		out.Tasks[i].CompletedAt = CanonicalizeTimePtr(out.Tasks[i].CompletedAt)
 		out.Tasks[i].LastSignalAt = CanonicalizeTimePtr(out.Tasks[i].LastSignalAt)
+		out.Tasks[i].ExternalUpdatedAt = CanonicalizeTimePtr(out.Tasks[i].ExternalUpdatedAt)
+		out.Tasks[i].LastSyncedAt = CanonicalizeTimePtr(out.Tasks[i].LastSyncedAt)
 		out.Tasks[i].CreatedAt = CanonicalizeTime(out.Tasks[i].CreatedAt)
 		out.Tasks[i].UpdatedAt = CanonicalizeTime(out.Tasks[i].UpdatedAt)
 		out.Tasks[i].DeletedAt = CanonicalizeTimePtr(out.Tasks[i].DeletedAt)
@@ -1086,9 +1108,16 @@ type canonicalTask struct {
 	ClaimExpiresAt     *string `json:"claim_expires_at"`
 	CompletedAt        *string `json:"completed_at"`
 	HasMarkdownDoc     bool    `json:"has_markdown_doc"`
-	ExternalID         *string `json:"external_id"`
-	LastSignalAt       *string `json:"last_signal_at"`
-	CreatedAt          string  `json:"created_at"`
+	ExternalID              *string `json:"external_id"`
+	LastSignalAt            *string `json:"last_signal_at"`
+	ExternalProvider        *string `json:"external_provider"`
+	ExternalURL             *string `json:"external_url"`
+	ExternalStatus          *string `json:"external_status"`
+	ExternalUpdatedAt       *string `json:"external_updated_at"`
+	LastSyncedAt            *string `json:"last_synced_at"`
+	ExternalContentHash     *string `json:"external_content_hash"`
+	ExternalUpstreamDrifted bool    `json:"external_upstream_drifted"`
+	CreatedAt               string  `json:"created_at"`
 	UpdatedAt          string  `json:"updated_at"`
 	DeletedAt          *string `json:"deleted_at"`
 }
@@ -1343,9 +1372,16 @@ func toCanonicalTask(r TaskRow) canonicalTask {
 		ClaimExpiresAt:     FormatCanonicalTimePtr(r.ClaimExpiresAt),
 		CompletedAt:        FormatCanonicalTimePtr(r.CompletedAt),
 		HasMarkdownDoc:     r.HasMarkdownDoc,
-		ExternalID:         cloneStringPtr(r.ExternalID),
-		LastSignalAt:       FormatCanonicalTimePtr(r.LastSignalAt),
-		CreatedAt:          FormatCanonicalTime(r.CreatedAt),
+		ExternalID:              cloneStringPtr(r.ExternalID),
+		LastSignalAt:            FormatCanonicalTimePtr(r.LastSignalAt),
+		ExternalProvider:        cloneStringPtr(r.ExternalProvider),
+		ExternalURL:             cloneStringPtr(r.ExternalURL),
+		ExternalStatus:          cloneStringPtr(r.ExternalStatus),
+		ExternalUpdatedAt:       FormatCanonicalTimePtr(r.ExternalUpdatedAt),
+		LastSyncedAt:            FormatCanonicalTimePtr(r.LastSyncedAt),
+		ExternalContentHash:     cloneStringPtr(r.ExternalContentHash),
+		ExternalUpstreamDrifted: r.ExternalUpstreamDrifted,
+		CreatedAt:               FormatCanonicalTime(r.CreatedAt),
 		UpdatedAt:          FormatCanonicalTime(r.UpdatedAt),
 		DeletedAt:          FormatCanonicalTimePtr(r.DeletedAt),
 	}

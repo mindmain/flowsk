@@ -183,6 +183,61 @@ func ParseSQLiteTime(raw string) time.Time {
 	return time.Time{}
 }
 
+// NullableTrimmedString trims raw whitespace and returns nil when empty for nullable SQL columns.
+func NullableTrimmedString(raw string) *string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
+}
+
+// DerefTrimmedString dereferences a nullable string pointer and trims whitespace, returning "" when nil.
+func DerefTrimmedString(ptr *string) string {
+	if ptr == nil {
+		return ""
+	}
+	return strings.TrimSpace(*ptr)
+}
+
+// FormatSQLiteTimePtr formats a nullable timestamp pointer in SQLite ISO-8601 UTC layout, returning nil when nil or zero.
+func FormatSQLiteTimePtr(ptr *time.Time) *string {
+	if ptr == nil || ptr.IsZero() {
+		return nil
+	}
+	formatted := FormatSQLiteTime(*ptr)
+	return &formatted
+}
+
+// ParseSQLiteTimePtr parses a nullable SQLite ISO-8601 timestamp pointer into UTC time, returning nil when unset or invalid.
+func ParseSQLiteTimePtr(raw *string) *time.Time {
+	if raw == nil {
+		return nil
+	}
+	parsed := ParseSQLiteTime(*raw)
+	if parsed.IsZero() {
+		return nil
+	}
+	return &parsed
+}
+
+// UTCTimePtr normalizes a nullable time pointer to UTC, returning nil when nil or zero.
+func UTCTimePtr(ptr *time.Time) *time.Time {
+	if ptr == nil || ptr.IsZero() {
+		return nil
+	}
+	utc := ptr.UTC()
+	return &utc
+}
+
+// BoolToSQLiteInt converts a Go boolean into an integer SQLite 0/1 boolean flag.
+func BoolToSQLiteInt(v bool) int64 {
+	if v {
+		return 1
+	}
+	return 0
+}
+
 // textEnvelope wraps plain text alongside typed structured metadata inside a TEXT column.
 type textEnvelope[M any] struct {
 	Text string `json:"text"`
@@ -922,26 +977,42 @@ func FilterAndSortCompactQueue(
 			sig := t.LastSignalAt.UTC()
 			lastSignalCopy = &sig
 		}
+		var extUpdatedCopy *time.Time
+		if t.ExternalUpdatedAt != nil {
+			eu := t.ExternalUpdatedAt.UTC()
+			extUpdatedCopy = &eu
+		}
+		var lastSyncedCopy *time.Time
+		if t.LastSyncedAt != nil {
+			ls := t.LastSyncedAt.UTC()
+			lastSyncedCopy = &ls
+		}
 
 		out = append(out, task.CompactTaskSummary{
-			ID:                     t.ID,
-			Key:                    t.Key,
-			ExternalID:             t.ExternalID,
-			Kind:                   t.Kind,
-			Title:                  t.Title,
-			Status:                 t.Status,
-			Priority:               t.Priority,
-			ObjectiveID:            objID,
-			ObjectiveSlug:          objSlug,
-			ParentKey:              parentKey,
-			HolderActorID:          holderActorID,
-			HolderHandle:           holderHandle,
-			LeaseExpiresAt:         leaseExp,
-			UnresolvedBlockerCount: t.UnresolvedBlockerCount,
-			HasMarkdownDoc:         t.HasMarkdownDoc,
-			Tags:                   t.TagsCopy(),
-			LastSignalAt:           lastSignalCopy,
-			UpdatedAt:              t.UpdatedAt,
+			ID:                      t.ID,
+			Key:                     t.Key,
+			ExternalID:              t.ExternalID,
+			Kind:                    t.Kind,
+			Title:                   t.Title,
+			Status:                  t.Status,
+			Priority:                t.Priority,
+			ObjectiveID:             objID,
+			ObjectiveSlug:           objSlug,
+			ParentKey:               parentKey,
+			HolderActorID:           holderActorID,
+			HolderHandle:            holderHandle,
+			LeaseExpiresAt:          leaseExp,
+			UnresolvedBlockerCount:  t.UnresolvedBlockerCount,
+			HasMarkdownDoc:          t.HasMarkdownDoc,
+			Tags:                    t.TagsCopy(),
+			LastSignalAt:            lastSignalCopy,
+			ExternalProvider:        t.ExternalProvider,
+			ExternalURL:             t.ExternalURL,
+			ExternalStatus:          t.ExternalStatus,
+			ExternalUpdatedAt:       extUpdatedCopy,
+			LastSyncedAt:            lastSyncedCopy,
+			ExternalUpstreamDrifted: t.ExternalUpstreamDrifted,
+			UpdatedAt:               t.UpdatedAt,
 		})
 	}
 

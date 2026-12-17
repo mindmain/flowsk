@@ -129,32 +129,39 @@ type Question struct {
 }
 
 type Task struct {
-	ID                 string  `json:"id"`
-	WorkspaceID        string  `json:"workspace_id"`
-	ProjectID          string  `json:"project_id"`
-	ObjectiveID        *string `json:"objective_id"`
-	ParentTaskID       *string `json:"parent_task_id"`
-	StateID            string  `json:"state_id"`
-	SequenceNumber     int64   `json:"sequence_number"`
-	Identifier         string  `json:"identifier"`
-	Kind               string  `json:"kind"`
-	Priority           int64   `json:"priority"`
-	Title              string  `json:"title"`
-	Description        string  `json:"description"`
-	AcceptanceCriteria string  `json:"acceptance_criteria"`
-	EstimatePoints     *int64  `json:"estimate_points"`
-	ReporterActorID    *string `json:"reporter_actor_id"`
-	AssigneeActorID    *string `json:"assignee_actor_id"`
-	ClaimedByActorID   *string `json:"claimed_by_actor_id"`
-	ClaimToken         *string `json:"claim_token"`
-	ClaimExpiresAt     *string `json:"claim_expires_at"`
-	CompletedAt        *string `json:"completed_at"`
-	CreatedAt          string  `json:"created_at"`
-	UpdatedAt          string  `json:"updated_at"`
-	DeletedAt          *string `json:"deleted_at"`
-	HasMarkdownDoc     int64   `json:"has_markdown_doc"`
-	ExternalID         *string `json:"external_id"`
-	LastSignalAt       *string `json:"last_signal_at"`
+	ID                      string  `json:"id"`
+	WorkspaceID             string  `json:"workspace_id"`
+	ProjectID               string  `json:"project_id"`
+	ObjectiveID             *string `json:"objective_id"`
+	ParentTaskID            *string `json:"parent_task_id"`
+	StateID                 string  `json:"state_id"`
+	SequenceNumber          int64   `json:"sequence_number"`
+	Identifier              string  `json:"identifier"`
+	Kind                    string  `json:"kind"`
+	Priority                int64   `json:"priority"`
+	Title                   string  `json:"title"`
+	Description             string  `json:"description"`
+	AcceptanceCriteria      string  `json:"acceptance_criteria"`
+	EstimatePoints          *int64  `json:"estimate_points"`
+	ReporterActorID         *string `json:"reporter_actor_id"`
+	AssigneeActorID         *string `json:"assignee_actor_id"`
+	ClaimedByActorID        *string `json:"claimed_by_actor_id"`
+	ClaimToken              *string `json:"claim_token"`
+	ClaimExpiresAt          *string `json:"claim_expires_at"`
+	CompletedAt             *string `json:"completed_at"`
+	CreatedAt               string  `json:"created_at"`
+	UpdatedAt               string  `json:"updated_at"`
+	DeletedAt               *string `json:"deleted_at"`
+	HasMarkdownDoc          int64   `json:"has_markdown_doc"`
+	ExternalID              *string `json:"external_id"`
+	LastSignalAt            *string `json:"last_signal_at"`
+	ExternalProvider        *string `json:"external_provider"`
+	ExternalUrl             *string `json:"external_url"`
+	ExternalStatus          *string `json:"external_status"`
+	ExternalUpdatedAt       *string `json:"external_updated_at"`
+	LastSyncedAt            *string `json:"last_synced_at"`
+	ExternalContentHash     *string `json:"external_content_hash"`
+	ExternalUpstreamDrifted int64   `json:"external_upstream_drifted"`
 }
 
 type TaskComment struct {
@@ -203,6 +210,52 @@ type TaskSearchFt struct {
 type TaskSearchFtsMap struct {
 	DocID  int64  `json:"doc_id"`
 	TaskID string `json:"task_id"`
+}
+
+type TrackerConnection struct {
+	ID                  string  `json:"id"`
+	WorkspaceID         string  `json:"workspace_id"`
+	Provider            string  `json:"provider"`
+	DisplayName         string  `json:"display_name"`
+	ApiToken            string  `json:"api_token"`
+	ApiBaseUrl          string  `json:"api_base_url"`
+	DefaultTeamID       string  `json:"default_team_id"`
+	DefaultTeamName     string  `json:"default_team_name"`
+	Enabled             int64   `json:"enabled"`
+	PollIntervalSeconds int64   `json:"poll_interval_seconds"`
+	LastTestedAt        *string `json:"last_tested_at"`
+	LastError           string  `json:"last_error"`
+	CreatedAt           string  `json:"created_at"`
+	UpdatedAt           string  `json:"updated_at"`
+	DeletedAt           *string `json:"deleted_at"`
+}
+
+type TrackerProjectBinding struct {
+	ID                  string  `json:"id"`
+	WorkspaceID         string  `json:"workspace_id"`
+	ProjectID           string  `json:"project_id"`
+	ConnectionID        string  `json:"connection_id"`
+	Provider            string  `json:"provider"`
+	ExternalTeamID      string  `json:"external_team_id"`
+	ExternalSpaceID     string  `json:"external_space_id"`
+	ExternalSpaceName   string  `json:"external_space_name"`
+	ExternalFolderID    string  `json:"external_folder_id"`
+	ExternalFolderName  string  `json:"external_folder_name"`
+	ExternalListID      string  `json:"external_list_id"`
+	ExternalListName    string  `json:"external_list_name"`
+	SyncDirection       string  `json:"sync_direction"`
+	OnlyAssignedToMe    int64   `json:"only_assigned_to_me"`
+	IncludeClosed       int64   `json:"include_closed"`
+	StatusMapJson       string  `json:"status_map_json"`
+	LastCursorMs        int64   `json:"last_cursor_ms"`
+	LastSyncedAt        *string `json:"last_synced_at"`
+	LastSyncStatus      string  `json:"last_sync_status"`
+	LastSyncSummaryJson string  `json:"last_sync_summary_json"`
+	LastSyncError       string  `json:"last_sync_error"`
+	Enabled             int64   `json:"enabled"`
+	CreatedAt           string  `json:"created_at"`
+	UpdatedAt           string  `json:"updated_at"`
+	DeletedAt           *string `json:"deleted_at"`
 }
 
 type WorkflowState struct {

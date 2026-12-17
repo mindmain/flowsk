@@ -333,6 +333,20 @@ func TestComputeFingerprint_CrossDialectCanonicalParity(t *testing.T) {
 	sqliteSnap := sampleSnapshot(uuid.New())
 	pgSnap := sampleSnapshot(uuid.New()) // Distinct instance_id!
 
+	// Populate all 7 external task metadata columns with UTC millisecond vs microsecond+offset timestamps.
+	extProv := "clickup"
+	extURL := "https://app.clickup.com/t/869abc"
+	extStatus := "in progress"
+	extHash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	sqliteBase := sqliteSnap.Tasks[0].CreatedAt
+	sqliteSnap.Tasks[0].ExternalProvider = &extProv
+	sqliteSnap.Tasks[0].ExternalURL = &extURL
+	sqliteSnap.Tasks[0].ExternalStatus = &extStatus
+	sqliteSnap.Tasks[0].ExternalUpdatedAt = &sqliteBase
+	sqliteSnap.Tasks[0].LastSyncedAt = &sqliteBase
+	sqliteSnap.Tasks[0].ExternalContentHash = &extHash
+	sqliteSnap.Tasks[0].ExternalUpstreamDrifted = true
+
 	// Simulate PostgreSQL JSONB reformatting (different key order + spaces),
 	// microsecond timestamps (.123456 vs .123000), timezone offset, and distinct ExportedAt.
 	locPlus2 := time.FixedZone("UTC+2", 2*3600)
@@ -343,6 +357,17 @@ func TestComputeFingerprint_CrossDialectCanonicalParity(t *testing.T) {
 	pgSnap.Actors[0].CapabilitiesJSON = ` { "is_stub" : false , "role" : "owner" } `
 	pgSnap.TaskComments[0].MetadataJSON = `{"author_handle": "alice", "domain_kind": "note"}`
 	pgSnap.Questions[0].AnsweredAt = &pgBaseMicro
+	pgProv := "clickup"
+	pgURL := "https://app.clickup.com/t/869abc"
+	pgStatus := "in progress"
+	pgHash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	pgSnap.Tasks[0].ExternalProvider = &pgProv
+	pgSnap.Tasks[0].ExternalURL = &pgURL
+	pgSnap.Tasks[0].ExternalStatus = &pgStatus
+	pgSnap.Tasks[0].ExternalUpdatedAt = &pgBaseMicro
+	pgSnap.Tasks[0].LastSyncedAt = &pgBaseMicro
+	pgSnap.Tasks[0].ExternalContentHash = &pgHash
+	pgSnap.Tasks[0].ExternalUpstreamDrifted = true
 
 	fpSQLite := domainsync.ComputeFingerprint(sqliteSnap)
 	fpPG := domainsync.ComputeFingerprint(pgSnap)
@@ -351,11 +376,24 @@ func TestComputeFingerprint_CrossDialectCanonicalParity(t *testing.T) {
 		t.Fatalf("cross-dialect fingerprints diverged: sqlite=%s postgres=%s", fpSQLite, fpPG)
 	}
 
-	// Mutating any mirrored field or Markdown doc content MUST alter the fingerprint.
+	// Mutating any mirrored field, external sync column, or Markdown doc content MUST alter the fingerprint.
 	mutatedTask := sqliteSnap.Clone()
 	mutatedTask.Tasks[0].Title = "Changed Title"
 	if fp := domainsync.ComputeFingerprint(mutatedTask); fp == fpSQLite {
 		t.Fatal("expected task title change to alter fingerprint")
+	}
+
+	mutatedExt := sqliteSnap.Clone()
+	newExtStatus := "complete"
+	mutatedExt.Tasks[0].ExternalStatus = &newExtStatus
+	if fp := domainsync.ComputeFingerprint(mutatedExt); fp == fpSQLite {
+		t.Fatal("expected external_status change to alter fingerprint")
+	}
+
+	mutatedDrift := sqliteSnap.Clone()
+	mutatedDrift.Tasks[0].ExternalUpstreamDrifted = false
+	if fp := domainsync.ComputeFingerprint(mutatedDrift); fp == fpSQLite {
+		t.Fatal("expected external_upstream_drifted change to alter fingerprint")
 	}
 
 	mutatedDoc := sqliteSnap.Clone()
@@ -476,5 +514,27 @@ func TestService_ImportSnapshotValidationDryRunAndCommit(t *testing.T) {
 	pbSnap := srcSnap.ToProto()
 	if pbSnap == nil || pbSnap.GetInstanceId() != sourceID.String() || len(pbSnap.GetTasks()) != 1 {
 		t.Fatalf("unexpected ToProto snapshot: %+v", pbSnap)
+	}
+
+	// 6. Reject malicious ExternalURL (javascript:) and invalid ExternalProvider in TaskRow.
+	repo.importCalls = 0
+	badURLSnap := sampleSnapshot(sourceID)
+	badURL := "javascript:alert(1)"
+	badURLSnap.Tasks[0].ExternalURL = &badURL
+	if _, err := svc.ImportSnapshot(ctx, badURLSnap, domainsync.ImportOptions{}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for javascript: ExternalURL, got %v", err)
+	}
+	if repo.importCalls != 0 {
+		t.Fatal("repo.ImportSnapshot must not be invoked on invalid ExternalURL")
+	}
+
+	badProvSnap := sampleSnapshot(sourceID)
+	badProv := "clickup/invalid!"
+	badProvSnap.Tasks[0].ExternalProvider = &badProv
+	if _, err := svc.ImportSnapshot(ctx, badProvSnap, domainsync.ImportOptions{}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid ExternalProvider, got %v", err)
+	}
+	if repo.importCalls != 0 {
+		t.Fatal("repo.ImportSnapshot must not be invoked on invalid ExternalProvider")
 	}
 }

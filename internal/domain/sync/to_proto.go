@@ -271,11 +271,18 @@ func (s *InstanceSnapshot) ToProto() *flowsk_sync_pb.InstanceSnapshot {
 			ClaimExpiresAt:     timePtrToProto(r.ClaimExpiresAt),
 			CompletedAt:        timePtrToProto(r.CompletedAt),
 			HasMarkdownDoc:     r.HasMarkdownDoc,
-			ExternalId:         cloneStringPtr(r.ExternalID),
-			LastSignalAt:       timePtrToProto(r.LastSignalAt),
-			CreatedAt:          timeToProto(r.CreatedAt),
-			UpdatedAt:          timeToProto(r.UpdatedAt),
-			DeletedAt:          timePtrToProto(r.DeletedAt),
+			ExternalId:              cloneStringPtr(r.ExternalID),
+			LastSignalAt:            timePtrToProto(r.LastSignalAt),
+			CreatedAt:               timeToProto(r.CreatedAt),
+			UpdatedAt:               timeToProto(r.UpdatedAt),
+			DeletedAt:               timePtrToProto(r.DeletedAt),
+			ExternalProvider:        cloneStringPtr(r.ExternalProvider),
+			ExternalUrl:             cloneStringPtr(r.ExternalURL),
+			ExternalStatus:          cloneStringPtr(r.ExternalStatus),
+			ExternalUpdatedAt:       timePtrToProto(r.ExternalUpdatedAt),
+			LastSyncedAt:            timePtrToProto(r.LastSyncedAt),
+			ExternalContentHash:     cloneStringPtr(r.ExternalContentHash),
+			ExternalUpstreamDrifted: r.ExternalUpstreamDrifted,
 		}
 	}
 	for i, r := range s.TaskLabels {

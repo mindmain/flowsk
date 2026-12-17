@@ -42,9 +42,18 @@ type Repository interface {
 	// (workspaceID, projectID, externalID). Returns errs.ErrNotFound if absent or soft-deleted.
 	GetByExternalID(ctx context.Context, workspaceID, projectID uuid.UUID, externalID string) (Task, error)
 
+	// ListByExternalProvider lists all active non-deleted Task aggregates linked to a given
+	// external tracker provider (for example, "clickup") within (workspaceID, projectID).
+	ListByExternalProvider(ctx context.Context, workspaceID, projectID uuid.UUID, provider string) ([]Task, error)
+
 	// Update persists field and status mutations on an active Task, incrementing Version
 	// and verifying expectedVersion when non-nil (returning errs.ErrConflict on version mismatch).
 	Update(ctx context.Context, t Task, expectedVersion *int64) error
+
+	// UpdateExternalSyncMetadata updates only the 7 external tracker synchronization metadata
+	// columns on an active Task without mutating UpdatedAt, stamping LastSyncedAt to DB `now`
+	// when patch.LastSyncedAt is nil.
+	UpdateExternalSyncMetadata(ctx context.Context, workspaceID, taskID uuid.UUID, patch ExternalSyncMetadataPatch) (Task, error)
 
 	// SoftDelete marks (workspaceID, taskID) as soft-deleted and clears any active lease.
 	SoftDelete(ctx context.Context, workspaceID, taskID uuid.UUID) error

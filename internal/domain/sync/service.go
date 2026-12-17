@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 )
 
@@ -692,6 +693,22 @@ func validateRelationalRows(op string, s InstanceSnapshot) error {
 				Field:       fmt.Sprintf("tasks[%d].kind", i),
 				Description: "kind must be task, bug, feature, issue, or epic",
 			})
+		}
+		if r.ExternalURL != nil {
+			if _, v := task.NormalizeExternalURL(*r.ExternalURL); v != nil {
+				return errs.Validation(op, "invalid task external_url in snapshot", errs.FieldViolation{
+					Field:       fmt.Sprintf("tasks[%d].external_url", i),
+					Description: v.Description,
+				})
+			}
+		}
+		if r.ExternalProvider != nil {
+			if _, v := task.NormalizeExternalProvider(*r.ExternalProvider); v != nil {
+				return errs.Validation(op, "invalid task external_provider in snapshot", errs.FieldViolation{
+					Field:       fmt.Sprintf("tasks[%d].external_provider", i),
+					Description: v.Description,
+				})
+			}
 		}
 	}
 

@@ -617,18 +617,22 @@ func (h *Handler) UpdateTask(
 	}
 
 	updated, err := h.svc.UpdateTask(ctx, task.UpdateTaskInput{
-		WorkspaceID:        workspaceID,
-		TaskID:             taskID,
-		ObjectiveID:        objectiveID,
-		ParentTaskID:       parentTaskID,
-		ExternalID:         extIDPtr,
-		Kind:               kindPtr,
-		Title:              req.Msg.Title,
-		Description:        req.Msg.Description,
-		AcceptanceCriteria: criteria,
-		Priority:           priorityPtr,
-		AssigneeActorID:    assigneeActorID,
-		Tags:               tags,
+		WorkspaceID:              workspaceID,
+		TaskID:                   taskID,
+		ObjectiveID:              objectiveID,
+		ParentTaskID:             parentTaskID,
+		ExternalID:               extIDPtr,
+		Kind:                     kindPtr,
+		Title:                    req.Msg.Title,
+		Description:              req.Msg.Description,
+		AcceptanceCriteria:       criteria,
+		Priority:                 priorityPtr,
+		AssigneeActorID:          assigneeActorID,
+		Tags:                     tags,
+		ExternalProvider:         req.Msg.ExternalProvider,
+		ExternalURL:              req.Msg.ExternalUrl,
+		ExternalStatus:           req.Msg.ExternalStatus,
+		AcknowledgeExternalDrift: req.Msg.GetAcknowledgeExternalDrift(),
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)

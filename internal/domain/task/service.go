@@ -62,9 +62,17 @@ type Service interface {
 	// external tracker ID (e.g., "CU-869abc") within (workspaceID, projectID).
 	GetTaskByExternalID(ctx context.Context, workspaceID, projectID uuid.UUID, externalID string) (Task, error)
 
+	// ListTasksByExternalProvider returns all active non-deleted tasks linked to an external
+	// tracker provider (for example, "clickup") within (workspaceID, projectID).
+	ListTasksByExternalProvider(ctx context.Context, workspaceID, projectID uuid.UUID, provider string) ([]Task, error)
+
 	// UpdateTask applies partial updates to a Task inside an atomic audited transaction,
 	// respecting active ClaimLease ownership and optional optimistic locking.
 	UpdateTask(ctx context.Context, in UpdateTaskInput) (Task, error)
+
+	// SyncTaskExternalMetadata updates only external tracker sync metadata on an active Task
+	// inside an atomic audited transaction without bumping UpdatedAt.
+	SyncTaskExternalMetadata(ctx context.Context, in SyncTaskExternalMetadataInput) (Task, error)
 
 	// TransitionTask validates state-machine preconditions (such as unresolved blockers
 	// and lease ownership), updates task Status, optionally appends a resolution comment,
@@ -330,6 +338,22 @@ func (s *ServiceSkeleton) CreateTask(ctx context.Context, in CreateTaskInput) (T
 	if extViolation != nil {
 		violations = append(violations, *extViolation)
 	}
+	extProvider, extProvViolation := NormalizeExternalProvider(in.ExternalProvider)
+	if extProvViolation != nil {
+		violations = append(violations, *extProvViolation)
+	}
+	extURL, extURLViolation := NormalizeExternalURL(in.ExternalURL)
+	if extURLViolation != nil {
+		violations = append(violations, *extURLViolation)
+	}
+	extStatus, extStatusViolation := normalizeShortExternalField("external_status", in.ExternalStatus, 128)
+	if extStatusViolation != nil {
+		violations = append(violations, *extStatusViolation)
+	}
+	extHash, extHashViolation := normalizeShortExternalField("external_content_hash", in.ExternalContentHash, 128)
+	if extHashViolation != nil {
+		violations = append(violations, *extHashViolation)
+	}
 	if len(violations) > 0 {
 		return Task{}, errs.Validation(op, "invalid task creation parameters", violations...)
 	}
@@ -365,8 +389,15 @@ func (s *ServiceSkeleton) CreateTask(ctx context.Context, in CreateTaskInput) (T
 		CreatedBy:          caller.ActorID,
 		CreatedAt:          now,
 		UpdatedAt:          now,
-		CompletedAt:        completedAt,
-		LastSignalAt:       lastSignalAt,
+		CompletedAt:             completedAt,
+		LastSignalAt:            lastSignalAt,
+		ExternalProvider:        extProvider,
+		ExternalURL:             extURL,
+		ExternalStatus:          extStatus,
+		ExternalUpdatedAt:       normalizeTimePtr(in.ExternalUpdatedAt),
+		LastSyncedAt:            normalizeTimePtr(in.LastSyncedAt),
+		ExternalContentHash:     extHash,
+		ExternalUpstreamDrifted: in.ExternalUpstreamDrifted,
 	}
 
 	var out Task
@@ -611,6 +642,114 @@ func (s *ServiceSkeleton) recordReadSignal(ctx context.Context, caller authctx.I
 	return touched, nil
 }
 
+// ListTasksByExternalProvider returns all active non-deleted tasks linked to an external
+// tracker provider within (workspaceID, projectID).
+func (s *ServiceSkeleton) ListTasksByExternalProvider(ctx context.Context, workspaceID, projectID uuid.UUID, provider string) ([]Task, error) {
+	const op = "task.Service.ListTasksByExternalProvider"
+	if err := checkContext(ctx, op); err != nil {
+		return nil, err
+	}
+	caller, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureReadReady(op); err != nil {
+		return nil, err
+	}
+	var violations []errs.FieldViolation
+	if projectID == uuid.Nil {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "project_id",
+			Description: "project_id must be a non-nil UUID",
+		})
+	}
+	normProvider, pViolation := NormalizeExternalProvider(provider)
+	if pViolation != nil {
+		violations = append(violations, *pViolation)
+	} else if normProvider == "" {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "external_provider",
+			Description: "external_provider must not be empty",
+		})
+	}
+	if len(violations) > 0 {
+		return nil, errs.Validation(op, "invalid external provider query parameters", violations...)
+	}
+	tasks, err := s.repo.ListByExternalProvider(ctx, caller.WorkspaceID, projectID, normProvider)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Task, len(tasks))
+	for i := range tasks {
+		out[i] = tasks[i].Clone()
+	}
+	return out, nil
+}
+
+func normalizeShortExternalField(field, raw string, maxRunes int) (string, *errs.FieldViolation) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(trimmed) > maxRunes {
+		return "", &errs.FieldViolation{
+			Field:       field,
+			Description: fmt.Sprintf("%s must not exceed %d characters", field, maxRunes),
+		}
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", &errs.FieldViolation{
+				Field:       field,
+				Description: fmt.Sprintf("%s must not contain control characters or newlines", field),
+			}
+		}
+	}
+	return trimmed, nil
+}
+
+func validateExternalMetadataFields(extProvider, extURL, extStatus, extHash *string) (string, string, string, string, []errs.FieldViolation) {
+	var violations []errs.FieldViolation
+	var nextProvider, nextURL, nextStatus, nextHash string
+	if extProvider != nil {
+		var v *errs.FieldViolation
+		nextProvider, v = NormalizeExternalProvider(*extProvider)
+		if v != nil {
+			violations = append(violations, *v)
+		}
+	}
+	if extURL != nil {
+		var v *errs.FieldViolation
+		nextURL, v = NormalizeExternalURL(*extURL)
+		if v != nil {
+			violations = append(violations, *v)
+		}
+	}
+	if extStatus != nil {
+		var v *errs.FieldViolation
+		nextStatus, v = normalizeShortExternalField("external_status", *extStatus, 128)
+		if v != nil {
+			violations = append(violations, *v)
+		}
+	}
+	if extHash != nil {
+		var v *errs.FieldViolation
+		nextHash, v = normalizeShortExternalField("external_content_hash", *extHash, 128)
+		if v != nil {
+			violations = append(violations, *v)
+		}
+	}
+	return nextProvider, nextURL, nextStatus, nextHash, violations
+}
+
+func normalizeTimePtr(t *time.Time) *time.Time {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	utc := t.UTC()
+	return &utc
+}
+
 func normalizeExternalID(raw string) (string, *errs.FieldViolation) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -720,6 +859,13 @@ func (s *ServiceSkeleton) UpdateTask(ctx context.Context, in UpdateTaskInput) (T
 			violations = append(violations, *v)
 		}
 	}
+	nextExtProvider, nextExtURL, nextExtStatus, nextExtHash, extViolations := validateExternalMetadataFields(
+		in.ExternalProvider,
+		in.ExternalURL,
+		in.ExternalStatus,
+		in.ExternalContentHash,
+	)
+	violations = append(violations, extViolations...)
 	if len(violations) > 0 {
 		return Task{}, errs.Validation(op, "invalid task update parameters", violations...)
 	}
@@ -802,6 +948,30 @@ func (s *ServiceSkeleton) UpdateTask(ctx context.Context, in UpdateTaskInput) (T
 			}
 			next.ExternalID = nextExtID
 		}
+		if in.ExternalProvider != nil {
+			next.ExternalProvider = nextExtProvider
+		}
+		if in.ExternalURL != nil {
+			next.ExternalURL = nextExtURL
+		}
+		if in.ExternalStatus != nil {
+			next.ExternalStatus = nextExtStatus
+		}
+		if in.ExternalUpdatedAt != nil {
+			next.ExternalUpdatedAt = normalizeTimePtr(in.ExternalUpdatedAt)
+		}
+		if in.LastSyncedAt != nil {
+			next.LastSyncedAt = normalizeTimePtr(in.LastSyncedAt)
+		}
+		if in.ExternalContentHash != nil {
+			next.ExternalContentHash = nextExtHash
+		}
+		if in.ExternalUpstreamDrifted != nil {
+			next.ExternalUpstreamDrifted = *in.ExternalUpstreamDrifted
+		}
+		if in.AcknowledgeExternalDrift {
+			next.ExternalUpstreamDrifted = false
+		}
 		next.UpdatedAt = now
 		if authctx.ShouldEmitTaskSignal(ctx) && next.Status.AcceptsSignal() {
 			sig := now
@@ -821,6 +991,127 @@ func (s *ServiceSkeleton) UpdateTask(ctx context.Context, in UpdateTaskInput) (T
 			return err
 		}
 		if err := scope.Audit().Record(ctx, tx.AuditEntry{
+			ID:           newUUID(),
+			WorkspaceID:  in.WorkspaceID,
+			ActorID:      caller.ActorID,
+			Action:       tx.AuditActionUpdate,
+			ResourceType: "task",
+			ResourceID:   in.TaskID.String(),
+			OldValues:    oldSnapshot,
+			NewValues:    newSnapshot,
+			OccurredAt:   now,
+		}); err != nil {
+			return err
+		}
+		updated = next
+		return nil
+	}); err != nil {
+		return Task{}, err
+	}
+
+	return updated.Clone(), nil
+}
+
+// SyncTaskExternalMetadata applies partial updates to a Task's external tracker sync
+// metadata inside an atomic audited transaction without modifying UpdatedAt, respecting
+// active ClaimLease exclusivity and optional optimistic locking.
+func (s *ServiceSkeleton) SyncTaskExternalMetadata(ctx context.Context, in SyncTaskExternalMetadataInput) (Task, error) {
+	const op = "task.Service.SyncTaskExternalMetadata"
+	if err := checkContext(ctx, op); err != nil {
+		return Task{}, err
+	}
+	caller, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID)
+	if err != nil {
+		return Task{}, err
+	}
+	if err := s.ensureWriteReady(op); err != nil {
+		return Task{}, err
+	}
+
+	var violations []errs.FieldViolation
+	if in.TaskID == uuid.Nil {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "task_id",
+			Description: "task_id must be a non-nil UUID",
+		})
+	}
+	nextExtProvider, nextExtURL, nextExtStatus, nextExtHash, extViolations := validateExternalMetadataFields(
+		in.ExternalProvider,
+		in.ExternalURL,
+		in.ExternalStatus,
+		in.ExternalContentHash,
+	)
+	violations = append(violations, extViolations...)
+	if len(violations) > 0 {
+		return Task{}, errs.Validation(op, "invalid external sync metadata parameters", violations...)
+	}
+
+	var updated Task
+	if err := s.txMgr.WithTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		scopedRepo := s.repo.WithScope(scope)
+		now := time.Now().UTC()
+
+		current, err := scopedRepo.GetByID(txCtx, in.WorkspaceID, in.TaskID)
+		if err != nil {
+			return err
+		}
+		if err := ensureLeaseAllowsActor(txCtx, scopedRepo, op, current, caller.ActorID, now); err != nil {
+			return err
+		}
+		if in.ExpectedVersion != nil && current.Version != *in.ExpectedVersion {
+			return errs.New(errs.ErrConflict, op, "task optimistic concurrency version mismatch")
+		}
+
+		oldSnapshot, err := marshalSnapshot(op, current)
+		if err != nil {
+			return err
+		}
+
+		var patch ExternalSyncMetadataPatch
+		if in.ExternalProvider != nil {
+			patch.ExternalProvider = &nextExtProvider
+		}
+		if in.ExternalURL != nil {
+			patch.ExternalURL = &nextExtURL
+		}
+		if in.ExternalStatus != nil {
+			patch.ExternalStatus = &nextExtStatus
+		}
+		if in.ExternalUpdatedAt != nil {
+			if in.ExternalUpdatedAt.IsZero() {
+				zero := time.Time{}
+				patch.ExternalUpdatedAt = &zero
+			} else {
+				utc := in.ExternalUpdatedAt.UTC()
+				patch.ExternalUpdatedAt = &utc
+			}
+		}
+		if in.LastSyncedAt != nil && !in.LastSyncedAt.IsZero() {
+			utc := in.LastSyncedAt.UTC()
+			patch.LastSyncedAt = &utc
+		}
+		if in.ExternalContentHash != nil {
+			patch.ExternalContentHash = &nextExtHash
+		}
+		if in.ExternalUpstreamDrifted != nil {
+			drifted := *in.ExternalUpstreamDrifted
+			patch.ExternalUpstreamDrifted = &drifted
+		}
+		if in.AcknowledgeExternalDrift {
+			drifted := false
+			patch.ExternalUpstreamDrifted = &drifted
+		}
+
+		next, err := scopedRepo.UpdateExternalSyncMetadata(txCtx, in.WorkspaceID, in.TaskID, patch)
+		if err != nil {
+			return err
+		}
+
+		newSnapshot, err := marshalSnapshot(op, next)
+		if err != nil {
+			return err
+		}
+		if err := scope.Audit().Record(txCtx, tx.AuditEntry{
 			ID:           newUUID(),
 			WorkspaceID:  in.WorkspaceID,
 			ActorID:      caller.ActorID,

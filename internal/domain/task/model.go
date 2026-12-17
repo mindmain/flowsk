@@ -16,10 +16,15 @@
 package task
 
 import (
+	"net/url"
+	"regexp"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
+	"github.com/mindmain/flowsk/internal/domain/errs"
 )
 
 // Status enumerates canonical workflow states of a Task.
@@ -233,6 +238,27 @@ type Task struct {
 	// signal recorded while the task was in an active signal-accepting state (nil by default).
 	LastSignalAt *time.Time
 
+	// ExternalProvider identifies the linked external tracker slug (for example, "clickup").
+	ExternalProvider string
+
+	// ExternalURL holds the validated HTTP/HTTPS deep link to the upstream tracker task.
+	ExternalURL string
+
+	// ExternalStatus caches the raw status name last observed on or pushed to the upstream tracker.
+	ExternalStatus string
+
+	// ExternalUpdatedAt holds the optional UTC timestamp when the upstream tracker last modified the task.
+	ExternalUpdatedAt *time.Time
+
+	// LastSyncedAt holds the optional UTC timestamp of the most recent synchronization pass for this task.
+	LastSyncedAt *time.Time
+
+	// ExternalContentHash stores the lowercase 64-character hex SHA-256 hash of upstream title + description.
+	ExternalContentHash string
+
+	// ExternalUpstreamDrifted marks whether upstream title or description changed after local edits.
+	ExternalUpstreamDrifted bool
+
 	// DeletedAt is non-nil if the task has been soft-deleted.
 	DeletedAt *time.Time
 }
@@ -308,6 +334,14 @@ func (t Task) Clone() Task {
 	if t.LastSignalAt != nil {
 		sig := *t.LastSignalAt
 		out.LastSignalAt = &sig
+	}
+	if t.ExternalUpdatedAt != nil {
+		eu := *t.ExternalUpdatedAt
+		out.ExternalUpdatedAt = &eu
+	}
+	if t.LastSyncedAt != nil {
+		ls := *t.LastSyncedAt
+		out.LastSyncedAt = &ls
 	}
 	if t.DeletedAt != nil {
 		deleted := *t.DeletedAt
@@ -530,6 +564,24 @@ type CompactTaskSummary struct {
 	// LastSignalAt is the optional UTC timestamp of the most recent agent/CLI/MCP signal (nil if unset).
 	LastSignalAt *time.Time
 
+	// ExternalProvider identifies the linked external tracker slug (for example, "clickup").
+	ExternalProvider string
+
+	// ExternalURL holds the validated HTTP/HTTPS deep link to the upstream tracker task.
+	ExternalURL string
+
+	// ExternalStatus caches the raw status name last observed on or pushed to the upstream tracker.
+	ExternalStatus string
+
+	// ExternalUpdatedAt holds the optional UTC timestamp when the upstream tracker last modified the task.
+	ExternalUpdatedAt *time.Time
+
+	// LastSyncedAt holds the optional UTC timestamp of the most recent synchronization pass for this task.
+	LastSyncedAt *time.Time
+
+	// ExternalUpstreamDrifted marks whether upstream title or description changed after local edits.
+	ExternalUpstreamDrifted bool
+
 	// UpdatedAt is the UTC timestamp of the most recent change.
 	UpdatedAt time.Time
 }
@@ -556,6 +608,14 @@ func (c CompactTaskSummary) Clone() CompactTaskSummary {
 	if c.LastSignalAt != nil {
 		sig := *c.LastSignalAt
 		out.LastSignalAt = &sig
+	}
+	if c.ExternalUpdatedAt != nil {
+		eu := *c.ExternalUpdatedAt
+		out.ExternalUpdatedAt = &eu
+	}
+	if c.LastSyncedAt != nil {
+		ls := *c.LastSyncedAt
+		out.LastSyncedAt = &ls
 	}
 	return out
 }
@@ -731,6 +791,27 @@ type CreateTaskInput struct {
 
 	// Labels attaches key/value metadata (defensively copied).
 	Labels map[string]string
+
+	// ExternalProvider optionally records the canonical upstream tracker slug (e.g. "clickup").
+	ExternalProvider string
+
+	// ExternalURL optionally records a validated HTTP/HTTPS deep link to the upstream task.
+	ExternalURL string
+
+	// ExternalStatus optionally records the raw upstream status label.
+	ExternalStatus string
+
+	// ExternalUpdatedAt optionally records when the upstream task was last modified.
+	ExternalUpdatedAt *time.Time
+
+	// LastSyncedAt optionally records when the task completed its external sync pass.
+	LastSyncedAt *time.Time
+
+	// ExternalContentHash optionally records the lowercase SHA-256 digest of upstream title + description.
+	ExternalContentHash string
+
+	// ExternalUpstreamDrifted indicates whether upstream content drifted since import.
+	ExternalUpstreamDrifted bool
 }
 
 // UpdateTaskInput carries partial modifications to an existing Task.
@@ -776,6 +857,156 @@ type UpdateTaskInput struct {
 
 	// Labels replaces metadata labels when non-nil.
 	Labels map[string]string
+
+	// ExternalProvider replaces the linked external tracker provider slug when non-nil.
+	ExternalProvider *string
+
+	// ExternalURL replaces the upstream HTTP/HTTPS task deep link when non-nil.
+	ExternalURL *string
+
+	// ExternalStatus replaces the cached upstream raw status label when non-nil.
+	ExternalStatus *string
+
+	// ExternalUpdatedAt replaces the upstream modification timestamp when non-nil (zero value clears it).
+	ExternalUpdatedAt *time.Time
+
+	// LastSyncedAt replaces the external synchronization timestamp when non-nil (zero value clears it).
+	LastSyncedAt *time.Time
+
+	// ExternalContentHash replaces the upstream content SHA-256 digest when non-nil.
+	ExternalContentHash *string
+
+	// ExternalUpstreamDrifted explicitly sets or clears ExternalUpstreamDrifted when non-nil.
+	ExternalUpstreamDrifted *bool
+
+	// AcknowledgeExternalDrift clears ExternalUpstreamDrifted to false when true.
+	AcknowledgeExternalDrift bool
+}
+
+// ExternalSyncMetadataPatch carries partial mutations to the 7 external tracker
+// synchronization metadata columns on a Task without modifying core fields or UpdatedAt.
+type ExternalSyncMetadataPatch struct {
+	// ExternalProvider replaces the linked external tracker provider slug when non-nil.
+	ExternalProvider *string
+
+	// ExternalURL replaces the upstream HTTP/HTTPS task deep link when non-nil.
+	ExternalURL *string
+
+	// ExternalStatus replaces the cached upstream raw status label when non-nil.
+	ExternalStatus *string
+
+	// ExternalUpdatedAt replaces the upstream modification timestamp when non-nil (zero value clears it).
+	ExternalUpdatedAt *time.Time
+
+	// LastSyncedAt overrides the synchronization timestamp when non-nil and non-zero;
+	// when nil (or zero), the persistence backend stamps the database clock `now`.
+	LastSyncedAt *time.Time
+
+	// ExternalContentHash replaces the upstream content SHA-256 digest when non-nil.
+	ExternalContentHash *string
+
+	// ExternalUpstreamDrifted explicitly sets or clears ExternalUpstreamDrifted when non-nil.
+	ExternalUpstreamDrifted *bool
+}
+
+// SyncTaskExternalMetadataInput carries parameters for updating a Task's external
+// tracker synchronization metadata atomically without bumping UpdatedAt.
+type SyncTaskExternalMetadataInput struct {
+	// WorkspaceID is the mandatory tenant scope.
+	WorkspaceID uuid.UUID
+
+	// TaskID identifies the target task.
+	TaskID uuid.UUID
+
+	// ExpectedVersion optionally enforces optimistic concurrency when non-nil.
+	ExpectedVersion *int64
+
+	// ExternalProvider replaces the linked external tracker provider slug when non-nil.
+	ExternalProvider *string
+
+	// ExternalURL replaces the upstream HTTP/HTTPS task deep link when non-nil.
+	ExternalURL *string
+
+	// ExternalStatus replaces the cached upstream raw status label when non-nil.
+	ExternalStatus *string
+
+	// ExternalUpdatedAt replaces the upstream modification timestamp when non-nil (zero value clears it).
+	ExternalUpdatedAt *time.Time
+
+	// LastSyncedAt overrides the synchronization timestamp when non-nil and non-zero;
+	// when nil, the persistence layer stamps the database clock `now`.
+	LastSyncedAt *time.Time
+
+	// ExternalContentHash replaces the upstream content SHA-256 digest when non-nil.
+	ExternalContentHash *string
+
+	// ExternalUpstreamDrifted explicitly sets or clears ExternalUpstreamDrifted when non-nil.
+	ExternalUpstreamDrifted *bool
+
+	// AcknowledgeExternalDrift clears ExternalUpstreamDrifted to false when true.
+	AcknowledgeExternalDrift bool
+}
+
+var externalProviderPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// NormalizeExternalProvider trims, lowercases, and validates an external tracker provider slug.
+// Empty inputs return ("", nil) to allow unlinking or optional metadata.
+func NormalizeExternalProvider(raw string) (string, *errs.FieldViolation) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", nil
+	}
+	if !externalProviderPattern.MatchString(trimmed) {
+		return "", &errs.FieldViolation{
+			Field:       "external_provider",
+			Description: "external_provider must match ^[a-z0-9][a-z0-9_-]{0,31}$",
+		}
+	}
+	return trimmed, nil
+}
+
+// NormalizeExternalURL trims and validates an external tracker deep link, permitting only
+// http:// or https:// URLs with a non-empty host (preventing XSS schemes such as javascript:).
+func NormalizeExternalURL(raw string) (string, *errs.FieldViolation) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(trimmed) > 2048 {
+		return "", &errs.FieldViolation{
+			Field:       "external_url",
+			Description: "external_url must not exceed 2048 characters",
+		}
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", &errs.FieldViolation{
+				Field:       "external_url",
+				Description: "external_url must not contain control characters",
+			}
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", &errs.FieldViolation{
+			Field:       "external_url",
+			Description: "external_url must be a valid HTTP or HTTPS URL",
+		}
+	}
+	if parsed.User != nil {
+		return "", &errs.FieldViolation{
+			Field:       "external_url",
+			Description: "external_url must not contain embedded user credentials",
+		}
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(parsed.Hostname()) == "" {
+		return "", &errs.FieldViolation{
+			Field:       "external_url",
+			Description: "external_url must use http:// or https:// with a non-empty host",
+		}
+	}
+	return trimmed, nil
 }
 
 // TransitionTaskInput requests a lifecycle state transition on a Task.
