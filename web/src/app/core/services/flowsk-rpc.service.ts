@@ -11,6 +11,8 @@ import {
   ProjectModel,
   PruneResourcesResult,
   PurgeArchivedResult,
+  QuestionModel,
+  QuestionStatus,
   RuntimeBootstrapConfig,
   TaskCommentModel,
   TaskKind,
@@ -109,6 +111,26 @@ interface RawTaskDto {
   updatedAt?: string;
   completedAt?: string;
   lastSignalAt?: string;
+}
+
+export interface RawQuestionDto {
+  id?: string;
+  workspaceId?: string;
+  projectId?: string;
+  objectiveId?: string;
+  taskId?: string;
+  identifier?: string;
+  sequenceNumber?: string | number;
+  title?: string;
+  context?: string;
+  status?: string;
+  priorityRank?: number;
+  answer?: string;
+  askedByActorId?: string;
+  answeredByActorId?: string;
+  answeredAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 /**
@@ -780,6 +802,206 @@ export class FlowskRpcService {
         })),
       );
   }
+
+  listQuestions(
+    workspaceId: string,
+    actorId: string,
+    projectId?: string | null,
+  ): Observable<QuestionModel[]> {
+    return collectPaginatedPages((pageToken) => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', workspaceId),
+        actorId: requireUuid('actorId', actorId),
+        pageSize: 200,
+      };
+      const optProjectId = optionalUuid('projectId', projectId);
+      if (optProjectId) {
+        body['projectId'] = optProjectId;
+      }
+      if (pageToken) {
+        body['pageToken'] = pageToken;
+      }
+      return this.http
+        .post<{ questions?: RawQuestionDto[]; nextPageToken?: string }>(
+          '/flowsk.question.v1.QuestionService/ListQuestions',
+          body,
+        )
+        .pipe(
+          map((res) => ({
+            items: (res.questions ?? []).map(mapQuestionDto),
+            nextPageToken: res.nextPageToken ?? '',
+          })),
+        );
+    });
+  }
+
+  createQuestion(params: {
+    workspaceId: string;
+    actorId: string;
+    projectId: string;
+    objectiveId?: string;
+    taskId?: string;
+    title: string;
+    context?: string;
+    priorityRank?: number;
+  }): Observable<QuestionModel> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', params.workspaceId),
+        actorId: requireUuid('actorId', params.actorId),
+        projectId: requireUuid('projectId', params.projectId),
+        title: params.title.trim(),
+        context: params.context ?? '',
+      };
+      const optObjectiveId = optionalUuid('objectiveId', params.objectiveId);
+      if (optObjectiveId) {
+        body['objectiveId'] = optObjectiveId;
+      }
+      const optTaskId = optionalUuid('taskId', params.taskId);
+      if (optTaskId) {
+        body['taskId'] = optTaskId;
+      }
+      if (params.priorityRank !== undefined) {
+        body['priorityRank'] = params.priorityRank;
+      }
+      return this.http
+        .post<{ question?: RawQuestionDto }>(
+          '/flowsk.question.v1.QuestionService/CreateQuestion',
+          body,
+        )
+        .pipe(map((res) => mapQuestionDto(res.question)));
+    });
+  }
+
+  updateQuestion(params: {
+    workspaceId: string;
+    actorId: string;
+    questionId: string;
+    title?: string;
+    context?: string;
+    priorityRank?: number;
+    objectiveId?: string;
+    clearObjective?: boolean;
+    taskId?: string;
+    clearTask?: boolean;
+  }): Observable<QuestionModel> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', params.workspaceId),
+        actorId: requireUuid('actorId', params.actorId),
+        questionId: requireUuid('questionId', params.questionId),
+      };
+      if (params.title !== undefined) {
+        body['title'] = params.title.trim();
+      }
+      if (params.context !== undefined) {
+        body['context'] = params.context;
+      }
+      if (params.priorityRank !== undefined) {
+        body['priorityRank'] = params.priorityRank;
+      }
+      if (params.clearObjective) {
+        body['clearObjective'] = true;
+      } else {
+        const optObjectiveId = optionalUuid('objectiveId', params.objectiveId);
+        if (optObjectiveId) {
+          body['objectiveId'] = optObjectiveId;
+        }
+      }
+      if (params.clearTask) {
+        body['clearTask'] = true;
+      } else {
+        const optTaskId = optionalUuid('taskId', params.taskId);
+        if (optTaskId) {
+          body['taskId'] = optTaskId;
+        }
+      }
+      return this.http
+        .post<{ question?: RawQuestionDto }>(
+          '/flowsk.question.v1.QuestionService/UpdateQuestion',
+          body,
+        )
+        .pipe(map((res) => mapQuestionDto(res.question)));
+    });
+  }
+
+  answerQuestion(
+    workspaceId: string,
+    actorId: string,
+    questionId: string,
+    answer: string,
+  ): Observable<QuestionModel> {
+    return defer(() =>
+      this.http
+        .post<{ question?: RawQuestionDto }>(
+          '/flowsk.question.v1.QuestionService/AnswerQuestion',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            actorId: requireUuid('actorId', actorId),
+            questionId: requireUuid('questionId', questionId),
+            answer: answer.trim(),
+          },
+        )
+        .pipe(map((res) => mapQuestionDto(res.question))),
+    );
+  }
+
+  reopenQuestion(
+    workspaceId: string,
+    actorId: string,
+    questionId: string,
+    note?: string,
+  ): Observable<QuestionModel> {
+    return defer(() =>
+      this.http
+        .post<{ question?: RawQuestionDto }>(
+          '/flowsk.question.v1.QuestionService/ReopenQuestion',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            actorId: requireUuid('actorId', actorId),
+            questionId: requireUuid('questionId', questionId),
+            note: (note ?? '').trim(),
+          },
+        )
+        .pipe(map((res) => mapQuestionDto(res.question))),
+    );
+  }
+
+  dismissQuestion(
+    workspaceId: string,
+    actorId: string,
+    questionId: string,
+    reason?: string,
+  ): Observable<QuestionModel> {
+    return defer(() =>
+      this.http
+        .post<{ question?: RawQuestionDto }>(
+          '/flowsk.question.v1.QuestionService/DismissQuestion',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            actorId: requireUuid('actorId', actorId),
+            questionId: requireUuid('questionId', questionId),
+            reason: (reason ?? '').trim(),
+          },
+        )
+        .pipe(map((res) => mapQuestionDto(res.question))),
+    );
+  }
+
+  deleteQuestion(workspaceId: string, actorId: string, questionId: string): Observable<string> {
+    return defer(() =>
+      this.http
+        .post<{ deletedQuestionId?: string }>(
+          '/flowsk.question.v1.QuestionService/DeleteQuestion',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            actorId: requireUuid('actorId', actorId),
+            questionId: requireUuid('questionId', questionId),
+          },
+        )
+        .pipe(map((res) => res.deletedQuestionId ?? questionId)),
+    );
+  }
 }
 
 function mapWorkspace(raw?: RawWorkspaceDto): WorkspaceModel {
@@ -957,6 +1179,61 @@ function mapTask(raw?: RawTaskDto): TaskModel {
     completedAt: raw?.completedAt,
     lastSignalAt: raw?.lastSignalAt,
   };
+}
+
+export function mapQuestionDto(raw?: RawQuestionDto): QuestionModel {
+  const statusNorm = (raw?.status ?? 'QUESTION_STATUS_OPEN')
+    .replace('QUESTION_STATUS_', '')
+    .toLowerCase();
+  let status: QuestionStatus = 'open';
+  if (statusNorm === 'answered') {
+    status = 'answered';
+  } else if (statusNorm === 'dismissed') {
+    status = 'dismissed';
+  }
+  const rankNum = Number(raw?.priorityRank ?? 0);
+  const priorityRank = Number.isFinite(rankNum) ? Math.min(Math.max(Math.trunc(rankNum), 0), 4) : 0;
+
+  return {
+    id: raw?.id ?? '',
+    workspaceId: raw?.workspaceId ?? '',
+    projectId: raw?.projectId ?? '',
+    objectiveId: raw?.objectiveId || undefined,
+    taskId: raw?.taskId || undefined,
+    identifier: raw?.identifier ?? 'PRJ-Q0',
+    sequenceNumber: Number(raw?.sequenceNumber ?? 0),
+    title: raw?.title ?? '',
+    context: raw?.context ?? '',
+    status,
+    priorityRank,
+    answer: raw?.answer ?? '',
+    askedByActorId: raw?.askedByActorId ?? '',
+    answeredByActorId: raw?.answeredByActorId || undefined,
+    answeredAt: raw?.answeredAt || undefined,
+    createdAt: raw?.createdAt ?? '',
+    updatedAt: raw?.updatedAt ?? '',
+  };
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function requireUuid(fieldName: string, value: string): string {
+  const trimmed = value.trim();
+  if (!UUID_PATTERN.test(trimmed)) {
+    throw new Error(`${fieldName} must be a valid non-empty UUID.`);
+  }
+  return trimmed;
+}
+
+function optionalUuid(fieldName: string, value?: string | null): string | undefined {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (!UUID_PATTERN.test(trimmed)) {
+    throw new Error(`${fieldName} must be a valid UUID.`);
+  }
+  return trimmed;
 }
 
 const MAX_PAGINATED_PAGES = 10;

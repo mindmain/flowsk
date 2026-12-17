@@ -75,6 +75,28 @@ import { FlowskStore } from '../../core/store/flowsk.store';
 
         <button
           type="button"
+          (click)="selectTab('questions')"
+          class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
+          [class]="tabClass('questions')"
+        >
+          <span class="flex items-center gap-2">
+            <span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+            <span>Questions</span>
+          </span>
+          <span
+            class="text-[11px] tabular-nums"
+            [class]="
+              store.openQuestionsCount() > 0
+                ? 'px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 font-mono font-medium'
+                : 'opacity-70'
+            "
+          >
+            {{ store.openQuestionsCount() }}
+          </span>
+        </button>
+
+        <button
+          type="button"
           (click)="selectTab('backlog')"
           class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
           [class]="tabClass('backlog')"

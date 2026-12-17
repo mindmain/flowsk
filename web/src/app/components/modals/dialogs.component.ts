@@ -16,8 +16,10 @@ import {
   ObjectiveModel,
   ObjectiveStatus,
   TaskKind,
+  TaskModel,
   TaskPriority,
   TaskStatus,
+  isObjectiveOpen,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
 import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.component';
@@ -32,6 +34,7 @@ export type ActiveDialogType =
   | 'project-charter'
   | 'new-objective'
   | 'edit-objective'
+  | 'new-question'
   | 'purge-archive'
   | 'prune-orphans';
 
@@ -484,6 +487,99 @@ export type ActiveDialogType =
             </div>
           }
 
+          <!-- 4c. Ask Question -->
+          @if (dialog() === 'new-question') {
+            <div class="flex items-center justify-between">
+              <h2 class="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Ask Question</h2>
+              <button type="button" (click)="close.emit()" class="text-xs text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200">✕</button>
+            </div>
+
+            <div class="space-y-3">
+              @if (!store.activeProjectId() && store.visibleProjects().length > 1) {
+                <select
+                  aria-label="Question project"
+                  [ngModel]="qProjectId()"
+                  (ngModelChange)="onQuestionProjectChange($event)"
+                  class="w-full px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200"
+                >
+                  @for (p of store.visibleProjects(); track p.id) {
+                    <option [value]="p.id">{{ p.keyPrefix }} — {{ p.name }}</option>
+                  }
+                </select>
+              }
+
+              <input
+                type="text"
+                [ngModel]="qTitle()"
+                (ngModelChange)="qTitle.set($event)"
+                maxlength="300"
+                placeholder="Question headline (e.g. Should claim lease expiry emit a stream frame?)"
+                class="w-full px-3 py-2 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none"
+              />
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select
+                  aria-label="Question priority"
+                  [ngModel]="qPriorityRank()"
+                  (ngModelChange)="onQuestionPriorityChange($event)"
+                  class="px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200"
+                >
+                  <option [ngValue]="1">P1 · Urgent</option>
+                  <option [ngValue]="2">P2 · High</option>
+                  <option [ngValue]="3">P3 · Medium</option>
+                  <option [ngValue]="4">P4 · Low</option>
+                  <option [ngValue]="0">Unprioritized</option>
+                </select>
+
+                <select
+                  aria-label="Linked goal or phase"
+                  [ngModel]="qObjectiveId()"
+                  (ngModelChange)="qObjectiveId.set($event)"
+                  class="px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200"
+                >
+                  <option value="">No linked goal</option>
+                  @for (obj of objectivesForQuestionForm(); track obj.id) {
+                    <option [value]="obj.id">{{ obj.title }}{{ isObjectiveOpen(obj) ? '' : ' (' + obj.status + ')' }}</option>
+                  }
+                </select>
+
+                <select
+                  aria-label="Linked task"
+                  [ngModel]="qTaskId()"
+                  (ngModelChange)="qTaskId.set($event)"
+                  class="px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200"
+                >
+                  <option value="">No linked task</option>
+                  @for (t of tasksForQuestionForm(); track t.id) {
+                    <option [value]="t.id">{{ t.identifier }} — {{ t.title }}</option>
+                  }
+                </select>
+              </div>
+
+              <textarea
+                rows="4"
+                [ngModel]="qContext()"
+                (ngModelChange)="qContext.set($event)"
+                placeholder="Background context, candidate options, or impact notes in Markdown (optional)..."
+                class="w-full px-3 py-2 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none"
+              ></textarea>
+            </div>
+
+            <div class="flex justify-end gap-2">
+              <button type="button" (click)="close.emit()" class="px-3 py-1.5 rounded text-xs text-zinc-500">
+                Cancel
+              </button>
+              <button
+                type="button"
+                (click)="submitNewQuestion()"
+                [disabled]="!qTitle().trim() || store.saving()"
+                class="px-4 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium disabled:opacity-50"
+              >
+                Ask Question
+              </button>
+            </div>
+          }
+
           <!-- 5. Purge Archived Tasks (Global Workspace Hard-Delete) -->
           @if (dialog() === 'purge-archive') {
             <div class="flex items-center justify-between">
@@ -620,9 +716,11 @@ export class DialogsComponent {
   readonly defaultTaskStatus = input<TaskStatus>('ready');
   readonly presetObjectiveId = input<string>('');
   readonly presetProjectId = input<string>('');
+  readonly presetTaskId = input<string>('');
   readonly editingObjective = input<ObjectiveModel | null>(null);
   readonly close = output<void>();
 
+  protected readonly isObjectiveOpen = isObjectiveOpen;
   readonly statusColumns = CANONICAL_STATUS_COLUMNS;
 
   readonly taskProjectId = signal<string>('');
@@ -653,10 +751,39 @@ export class DialogsComponent {
   readonly objSummary = signal<string>('');
   readonly objCriteria = signal<string>('');
 
+  readonly qProjectId = signal<string>('');
+  readonly qObjectiveId = signal<string>('');
+  readonly qTaskId = signal<string>('');
+  readonly qPriorityRank = signal<number>(2);
+  readonly qTitle = signal<string>('');
+  readonly qContext = signal<string>('');
+
   readonly objectivesForTaskForm = computed<ObjectiveModel[]>(() => {
     const pid = this.store.activeProjectId() || this.taskProjectId();
-    if (!pid) return [...this.store.scopedObjectives()];
-    return this.store.objectives().filter((o) => o.projectId === pid);
+    const presetId = this.presetObjectiveId();
+    const base = pid ? this.store.objectives().filter((o) => o.projectId === pid) : this.store.scopedObjectives();
+    return base.filter((o) => isObjectiveOpen(o) || o.id === presetId);
+  });
+
+  readonly objectivesForQuestionForm = computed<ObjectiveModel[]>(() => {
+    const pid = this.store.activeProjectId() || this.qProjectId();
+    const presetId = this.presetObjectiveId();
+    const base = pid ? this.store.objectives().filter((o) => o.projectId === pid) : this.store.scopedObjectives();
+    return base.filter((o) => isObjectiveOpen(o) || o.id === presetId);
+  });
+
+  readonly tasksForQuestionForm = computed<TaskModel[]>(() => {
+    const pid = this.store.activeProjectId() || this.qProjectId();
+    const presetTid = this.presetTaskId();
+    return this.store
+      .workspaceTasks()
+      .filter(
+        (t) =>
+          (!pid || t.projectId === pid) &&
+          ((t.status !== 'archived' && t.status !== 'cancelled') || t.id === presetTid),
+      )
+      .slice()
+      .sort((a, b) => a.sequenceNumber - b.sequenceNumber);
   });
 
   private lastDialog: ActiveDialogType = null;
@@ -733,6 +860,38 @@ export class DialogsComponent {
         this.objCriteria.set(editObj.successCriteria.join('\n'));
       }
 
+      if (current === 'new-question' && this.lastDialog !== 'new-question') {
+        const activePid = untracked(() => this.store.activeProjectId());
+        const firstVisible = untracked(() => this.store.visibleProjects()[0]?.id ?? '');
+        const presetTask = this.presetTaskId();
+        const linkedTask = presetTask ? untracked(() => this.store.taskMapById()[presetTask]) : undefined;
+        const linkedObj = presetObj ? untracked(() => this.store.objectiveMapById()[presetObj]) : undefined;
+        const resolvedProj =
+          presetProj || linkedTask?.projectId || linkedObj?.projectId || activePid || firstVisible;
+        const validObj =
+          presetObj &&
+          untracked(() =>
+            this.store.objectives().some((o) => o.id === presetObj && (!resolvedProj || o.projectId === resolvedProj)),
+          )
+            ? presetObj
+            : linkedTask?.objectiveId && (!resolvedProj || linkedTask.projectId === resolvedProj)
+              ? linkedTask.objectiveId
+              : '';
+        const validTask =
+          presetTask &&
+          untracked(() =>
+            this.store.workspaceTasks().some((t) => t.id === presetTask && (!resolvedProj || t.projectId === resolvedProj)),
+          )
+            ? presetTask
+            : '';
+        this.qProjectId.set(resolvedProj);
+        this.qObjectiveId.set(validObj);
+        this.qTaskId.set(validTask);
+        this.qPriorityRank.set(2);
+        this.qTitle.set('');
+        this.qContext.set('');
+      }
+
       if (current === 'project-charter' && this.lastDialog !== 'project-charter') {
         this.charterDirty.set(false);
         this.charterModeChosen = false;
@@ -792,6 +951,33 @@ export class DialogsComponent {
         this.taskObjectiveId.set('');
       }
     }
+  }
+
+  onQuestionProjectChange(projectId: string): void {
+    this.qProjectId.set(projectId);
+    const currentObjId = this.qObjectiveId();
+    if (currentObjId) {
+      const stillMatchesObj = this.store
+        .objectives()
+        .some((o) => o.id === currentObjId && o.projectId === projectId);
+      if (!stillMatchesObj) {
+        this.qObjectiveId.set('');
+      }
+    }
+    const currentTaskId = this.qTaskId();
+    if (currentTaskId) {
+      const stillMatchesTask = this.store
+        .workspaceTasks()
+        .some((t) => t.id === currentTaskId && t.projectId === projectId);
+      if (!stillMatchesTask) {
+        this.qTaskId.set('');
+      }
+    }
+  }
+
+  onQuestionPriorityChange(raw: number | string): void {
+    const parsed = Number(raw);
+    this.qPriorityRank.set(Number.isFinite(parsed) ? parsed : 2);
   }
 
   submitNewTask(): void {
@@ -886,6 +1072,29 @@ export class DialogsComponent {
         clearTargetDate: trimmedDate === '',
       },
       onSuccess: () => {
+        this.close.emit();
+      },
+    });
+  }
+
+  submitNewQuestion(): void {
+    const title = this.qTitle().trim();
+    if (!title) {
+      return;
+    }
+    this.store.createQuestion({
+      payload: {
+        projectId: this.store.activeProjectId() || this.qProjectId() || undefined,
+        objectiveId: this.qObjectiveId() || undefined,
+        taskId: this.qTaskId() || undefined,
+        title,
+        context: this.qContext(),
+        priorityRank: this.qPriorityRank(),
+      },
+      onSuccess: () => {
+        this.qTitle.set('');
+        this.qContext.set('');
+        this.qPriorityRank.set(2);
         this.close.emit();
       },
     });

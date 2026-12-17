@@ -3,7 +3,7 @@ import { DestroyRef, PLATFORM_ID, computed, effect, inject } from '@angular/core
 import { tapResponse } from '@ngrx/operators';
 import { patchState, signalStore, withComputed, withHooks, withMethods, withState } from '@ngrx/signals';
 import { rxMethod } from '@ngrx/signals/rxjs-interop';
-import { EMPTY, catchError, concatMap, debounceTime, forkJoin, of, pipe, switchMap } from 'rxjs';
+import { EMPTY, catchError, concatMap, debounceTime, forkJoin, of, pipe, switchMap, throwError } from 'rxjs';
 import { SanitizedApiError } from '../http/flowsk-api.interceptor';
 import {
   ActorModel,
@@ -20,6 +20,7 @@ import {
   ProjectTaskCounts,
   PruneResourcesResult,
   PurgeArchivedResult,
+  QuestionModel,
   ScopeTab,
   StreamConnectionState,
   TaskCommentModel,
@@ -32,6 +33,7 @@ import {
   WorkflowStateModel,
   WorkspaceModel,
   formatSignalAge,
+  isObjectiveOpen,
   isTaskLeaseActive,
   isTaskSignalGlowing,
 } from '../models/flowsk.models';
@@ -80,6 +82,7 @@ export interface FlowskState {
   readonly workflowStates: readonly WorkflowStateModel[];
   readonly objectives: readonly ObjectiveModel[];
   readonly workspaceTasks: readonly TaskModel[];
+  readonly questions: readonly QuestionModel[];
 
   readonly viewMode: ViewMode;
   readonly scopeTab: ScopeTab;
@@ -87,7 +90,9 @@ export interface FlowskState {
   readonly statusFilter: TaskStatus | 'all';
   readonly priorityFilter: TaskPriority | 'all';
   readonly objectiveFilterId: string | 'all';
+  readonly questionObjectiveFilterId: string | 'all';
   readonly includeCompletedOnBoard: boolean;
+  readonly showClosedPhasesOnBoard: boolean;
   readonly showArchivedProjects: boolean;
 
   readonly selectedTaskId: string | null;
@@ -140,6 +145,7 @@ const INITIAL_STATE: FlowskState = {
   workflowStates: [],
   objectives: [],
   workspaceTasks: [],
+  questions: [],
 
   viewMode: 'kanban',
   scopeTab: 'board',
@@ -147,7 +153,9 @@ const INITIAL_STATE: FlowskState = {
   statusFilter: 'all',
   priorityFilter: 'all',
   objectiveFilterId: 'all',
+  questionObjectiveFilterId: 'all',
   includeCompletedOnBoard: true,
+  showClosedPhasesOnBoard: false,
   showArchivedProjects: false,
 
   selectedTaskId: null,
@@ -289,9 +297,48 @@ export const FlowskStore = signalStore(
       });
     });
 
-    const activeObjectivesCount = computed(() =>
-      scopedObjectives().filter((o) => o.status !== 'achieved' && o.status !== 'dropped').length,
+    const openScopedObjectives = computed(() => scopedObjectives().filter(isObjectiveOpen));
+
+    const closedObjectivesCount = computed(
+      () => scopedObjectives().length - openScopedObjectives().length,
     );
+
+    const activeObjectivesCount = computed(() => openScopedObjectives().length);
+
+    const scopedQuestions = computed(() => {
+      const pid = store.activeProjectId();
+      const visibleIds = new Set(visibleProjects().map((p) => p.id));
+      return store.questions().filter((q) => {
+        if (pid) {
+          return q.projectId === pid;
+        }
+        return visibleIds.has(q.projectId);
+      });
+    });
+
+    const openQuestionsCount = computed(
+      () => scopedQuestions().filter((q) => q.status === 'open').length,
+    );
+
+    const openQuestionCountByObjectiveId = computed(() => {
+      const counts: Record<string, number> = {};
+      for (const q of store.questions()) {
+        if (q.status === 'open' && q.objectiveId) {
+          counts[q.objectiveId] = (counts[q.objectiveId] ?? 0) + 1;
+        }
+      }
+      return counts;
+    });
+
+    const openQuestionCountByTaskId = computed(() => {
+      const counts: Record<string, number> = {};
+      for (const q of store.questions()) {
+        if (q.status === 'open' && q.taskId) {
+          counts[q.taskId] = (counts[q.taskId] ?? 0) + 1;
+        }
+      }
+      return counts;
+    });
 
     const isTaskInVisibleProjectScope = (
       task: TaskModel,
@@ -359,6 +406,7 @@ export const FlowskStore = signalStore(
       const stFilter = store.statusFilter();
       const prioFilter = store.priorityFilter();
       const objFilter = store.objectiveFilterId();
+      const showClosedPhases = store.showClosedPhasesOnBoard();
       const actors = actorMapById();
       const objs = objectiveMapById();
       const currentNowMs = store.nowMs();
@@ -373,6 +421,12 @@ export const FlowskStore = signalStore(
           } else if (scope === 'board') {
             if (t.status === 'archived' || t.status === 'cancelled') return false;
             if (!store.includeCompletedOnBoard() && t.status === 'done') return false;
+            if (!showClosedPhases && objFilter === 'all' && t.objectiveId) {
+              const linkedObj = objs[t.objectiveId];
+              if (linkedObj && !isObjectiveOpen(linkedObj)) {
+                return false;
+              }
+            }
           } else {
             if (t.status === 'archived') return false;
           }
@@ -480,6 +534,10 @@ export const FlowskStore = signalStore(
         };
       });
     });
+
+    const openObjectivesWithProgress = computed<readonly ObjectiveProgressView[]>(() =>
+      objectivesWithProgress().filter(isObjectiveOpen),
+    );
 
     const unlinkedProjectTasks = computed(() => {
       const pid = store.activeProjectId();
@@ -665,7 +723,13 @@ export const FlowskStore = signalStore(
       objectiveMapById,
       taskMapById,
       scopedObjectives,
+      openScopedObjectives,
+      closedObjectivesCount,
       activeObjectivesCount,
+      scopedQuestions,
+      openQuestionsCount,
+      openQuestionCountByObjectiveId,
+      openQuestionCountByTaskId,
       projectCountsById,
       projectTree,
       flatProjectHierarchy,
@@ -679,6 +743,7 @@ export const FlowskStore = signalStore(
       filteredTasks,
       kanbanColumns,
       objectivesWithProgress,
+      openObjectivesWithProgress,
       unlinkedProjectTasks,
       selectedTask,
     };
@@ -714,6 +779,16 @@ export const FlowskStore = signalStore(
     const resolveStateIdForStatus = (projectId: string, targetStatus: TaskStatus): string | null =>
       pickWorkflowStateIdForStatus(store.workflowStates(), projectId, targetStatus);
 
+    const listQuestionsSafely = (wsId: string, actorId: string) =>
+      rpc.listQuestions(wsId, actorId).pipe(
+        catchError((err: unknown) => {
+          if (err instanceof SanitizedApiError && err.statusCode === 401) {
+            return throwError(() => err);
+          }
+          return of([] as QuestionModel[]);
+        }),
+      );
+
     const connectLiveStream = rxMethod<{ workspaceId: string; actorHandle: string; enabled: boolean }>(
       pipe(
         switchMap(({ workspaceId, actorHandle, enabled }) => {
@@ -732,6 +807,8 @@ export const FlowskStore = signalStore(
                     authRequired: true,
                     authError: 'Session authentication required. Enter your Flowsk token to continue.',
                     streamStatus: 'paused',
+                    questions: [],
+                    questionObjectiveFilterId: 'all',
                   });
                   return;
                 }
@@ -768,6 +845,8 @@ export const FlowskStore = signalStore(
           authRequired: true,
           authError: 'Authentication required. Enter your Flowsk server token to continue.',
           streamStatus: 'paused',
+          questions: [],
+          questionObjectiveFilterId: 'all',
         });
         connectLiveStream({ workspaceId: '', actorHandle: '', enabled: false });
         return true;
@@ -809,6 +888,7 @@ export const FlowskStore = signalStore(
             bindings: rpc.listProjectBindings(wsId, actorId),
             objectives: rpc.listObjectives(wsId, actorId),
             tasks: rpc.listTasks(wsId, actorId),
+            questions: listQuestionsSafely(wsId, actorId),
             orphans: rpc.inspectOrphanResources(wsId, actorId),
             states: projectId
               ? rpc.listWorkflowStates(wsId, actorId, projectId)
@@ -843,6 +923,7 @@ export const FlowskStore = signalStore(
                   projectBindings: bundle.bindings,
                   objectives: bundle.objectives,
                   workspaceTasks: bundle.tasks,
+                  questions: bundle.questions,
                   orphanReport: bundle.orphans,
                   workflowStates: bundle.states,
                   ...inspectorPatch,
@@ -895,6 +976,7 @@ export const FlowskStore = signalStore(
           const orphans$ = rpc.inspectOrphanResources(wsId, actorId);
           const states$ = projectId ? rpc.listWorkflowStates(wsId, actorId, projectId) : of([] as WorkflowStateModel[]);
           const objs$ = rpc.listObjectives(wsId, actorId);
+          const questions$ = listQuestionsSafely(wsId, actorId);
 
           return forkJoin({
             actors: actors$,
@@ -904,6 +986,7 @@ export const FlowskStore = signalStore(
             orphans: orphans$,
             states: states$,
             objectives: objs$,
+            questions: questions$,
           }).pipe(
             tapResponse({
               next: (bundle) => {
@@ -916,6 +999,7 @@ export const FlowskStore = signalStore(
                   orphanReport: bundle.orphans,
                   workflowStates: bundle.states,
                   objectives: bundle.objectives,
+                  questions: bundle.questions,
                   loading: false,
                 });
               },
@@ -923,6 +1007,7 @@ export const FlowskStore = signalStore(
                 if (!handlePotentialAuthError(err)) {
                   patchState(store, {
                     loading: false,
+                    questions: [],
                     errorBanner: extractErrorMessage(err),
                   });
                 }
@@ -951,6 +1036,8 @@ export const FlowskStore = signalStore(
                   workspaceSlug: wsSlug,
                   actorHandle: handle,
                   streamStatus: 'paused',
+                  questions: [],
+                  questionObjectiveFilterId: 'all',
                 });
                 connectLiveStream({ workspaceId: '', actorHandle: '', enabled: false });
                 return EMPTY;
@@ -1002,6 +1089,7 @@ export const FlowskStore = signalStore(
                         bindings: rpc.listProjectBindings(wsId, actorId),
                         objectives: rpc.listObjectives(wsId, actorId),
                         tasks: rpc.listTasks(wsId, actorId),
+                        questions: listQuestionsSafely(wsId, actorId),
                         orphans: rpc.inspectOrphanResources(wsId, actorId),
                       });
                     }),
@@ -1060,6 +1148,7 @@ export const FlowskStore = signalStore(
                   workflowStates: res.states,
                   objectives: res.objectives,
                   workspaceTasks: res.tasks,
+                  questions: res.questions,
                   orphanReport: res.orphans,
                 });
                 connectLiveStream({
@@ -1073,6 +1162,8 @@ export const FlowskStore = signalStore(
                   patchState(store, {
                     initialized: true,
                     loading: false,
+                    questions: [],
+                    questionObjectiveFilterId: 'all',
                     errorBanner: extractErrorMessage(err),
                   });
                 }
@@ -1376,10 +1467,12 @@ export const FlowskStore = signalStore(
               next: (archived) => {
                 const updatedList = store.projects().map((p) => (p.id === archived.id ? archived : p));
                 const nextActive = store.activeProjectId() === archived.id ? null : store.activeProjectId();
+                const projectChanged = nextActive !== store.activeProjectId();
                 patchState(store, {
                   saving: false,
                   projects: updatedList,
                   activeProjectId: nextActive,
+                  ...(projectChanged ? { questionObjectiveFilterId: 'all' as const } : {}),
                   toastMessage: `Project ${archived.keyPrefix} archived`,
                 });
                 flushPendingStreamSync();
@@ -1616,9 +1709,14 @@ export const FlowskStore = signalStore(
                   saving: false,
                   objectives: store.objectives().filter((o) => o.id !== removedId),
                   objectiveFilterId: store.objectiveFilterId() === removedId ? 'all' : store.objectiveFilterId(),
+                  questionObjectiveFilterId:
+                    store.questionObjectiveFilterId() === removedId ? 'all' : store.questionObjectiveFilterId(),
                   workspaceTasks: store
                     .workspaceTasks()
                     .map((t) => (t.objectiveId === removedId ? { ...t, objectiveId: undefined } : t)),
+                  questions: store
+                    .questions()
+                    .map((q) => (q.objectiveId === removedId ? { ...q, objectiveId: undefined } : q)),
                   toastMessage: `Objective deleted`,
                 });
                 flushPendingStreamSync();
@@ -2072,6 +2170,218 @@ export const FlowskStore = signalStore(
       ),
     );
 
+    const createQuestion = rxMethod<
+      UiActionPayload<
+        {
+          projectId?: string;
+          objectiveId?: string;
+          taskId?: string;
+          title: string;
+          context?: string;
+          priorityRank?: number;
+        },
+        QuestionModel
+      >
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const linkedTask = payload.taskId ? store.taskMapById()[payload.taskId] : undefined;
+          const linkedObj = payload.objectiveId ? store.objectiveMapById()[payload.objectiveId] : undefined;
+          const pid =
+            payload.projectId ||
+            linkedTask?.projectId ||
+            linkedObj?.projectId ||
+            store.activeProjectId() ||
+            store.visibleProjects()[0]?.id;
+          const wsId = store.workspaceId();
+          const actorId = store.actorId();
+          if (!pid || !wsId || !actorId) {
+            onError?.('Workspace or project context is unavailable.');
+            return of(null);
+          }
+          patchState(store, { saving: true, errorBanner: null });
+          return rpc
+            .createQuestion({
+              workspaceId: wsId,
+              actorId,
+              projectId: pid,
+              objectiveId: payload.objectiveId || undefined,
+              taskId: payload.taskId || undefined,
+              title: payload.title.trim(),
+              context: payload.context ?? '',
+              priorityRank: payload.priorityRank,
+            })
+            .pipe(
+              tapResponse({
+                next: (created) => {
+                  patchState(store, {
+                    saving: false,
+                    questions: [created, ...store.questions()],
+                    toastMessage: `Opened ${created.identifier}`,
+                  });
+                  flushPendingStreamSync();
+                  onSuccess?.(created);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, { saving: false, errorBanner: msg });
+                    flushPendingStreamSync();
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
+    const answerQuestion = rxMethod<
+      UiActionPayload<{ questionId: string; answer: string }, QuestionModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          const actorId = store.actorId();
+          if (!wsId || !actorId) {
+            onError?.('Workspace context is unavailable.');
+            return of(null);
+          }
+          patchState(store, { saving: true, errorBanner: null });
+          return rpc.answerQuestion(wsId, actorId, payload.questionId, payload.answer).pipe(
+            tapResponse({
+              next: (updated) => {
+                patchState(store, {
+                  saving: false,
+                  questions: store.questions().map((q) => (q.id === updated.id ? updated : q)),
+                  toastMessage: `Answered ${updated.identifier}`,
+                });
+                flushPendingStreamSync();
+                onSuccess?.(updated);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { saving: false, errorBanner: msg });
+                  flushPendingStreamSync();
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const reopenQuestion = rxMethod<
+      UiActionPayload<{ questionId: string; note?: string }, QuestionModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          const actorId = store.actorId();
+          if (!wsId || !actorId) {
+            onError?.('Workspace context is unavailable.');
+            return of(null);
+          }
+          patchState(store, { saving: true, errorBanner: null });
+          return rpc.reopenQuestion(wsId, actorId, payload.questionId, payload.note).pipe(
+            tapResponse({
+              next: (updated) => {
+                patchState(store, {
+                  saving: false,
+                  questions: store.questions().map((q) => (q.id === updated.id ? updated : q)),
+                  toastMessage: `Reopened ${updated.identifier}`,
+                });
+                flushPendingStreamSync();
+                onSuccess?.(updated);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { saving: false, errorBanner: msg });
+                  flushPendingStreamSync();
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const dismissQuestion = rxMethod<
+      UiActionPayload<{ questionId: string; reason?: string }, QuestionModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          const actorId = store.actorId();
+          if (!wsId || !actorId) {
+            onError?.('Workspace context is unavailable.');
+            return of(null);
+          }
+          patchState(store, { saving: true, errorBanner: null });
+          return rpc.dismissQuestion(wsId, actorId, payload.questionId, payload.reason).pipe(
+            tapResponse({
+              next: (updated) => {
+                patchState(store, {
+                  saving: false,
+                  questions: store.questions().map((q) => (q.id === updated.id ? updated : q)),
+                  toastMessage: `Dismissed ${updated.identifier}`,
+                });
+                flushPendingStreamSync();
+                onSuccess?.(updated);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { saving: false, errorBanner: msg });
+                  flushPendingStreamSync();
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const deleteQuestion = rxMethod<UiActionPayload<{ questionId: string }, string>>(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          const actorId = store.actorId();
+          if (!wsId || !actorId) {
+            onError?.('Workspace context is unavailable.');
+            return of(null);
+          }
+          patchState(store, { saving: true, errorBanner: null });
+          return rpc.deleteQuestion(wsId, actorId, payload.questionId).pipe(
+            tapResponse({
+              next: (removedId) => {
+                patchState(store, {
+                  saving: false,
+                  questions: store.questions().filter((q) => q.id !== removedId),
+                  toastMessage: 'Question deleted',
+                });
+                flushPendingStreamSync();
+                onSuccess?.(removedId);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { saving: false, errorBanner: msg });
+                  flushPendingStreamSync();
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
     return {
       bootstrap,
       authenticateSession,
@@ -2097,6 +2407,11 @@ export const FlowskStore = signalStore(
       inspectOrphans,
       pruneOrphans,
       pruneOrphanResources: pruneOrphans,
+      createQuestion,
+      answerQuestion,
+      reopenQuestion,
+      dismissQuestion,
+      deleteQuestion,
 
       isTaskClaimActive(task: TaskModel): boolean {
         return isTaskLeaseActive(task, store.nowMs());
@@ -2143,6 +2458,7 @@ export const FlowskStore = signalStore(
           activeProjectMarkdownLoading: false,
           scopeTab: nextTab,
           objectiveFilterId: 'all',
+          questionObjectiveFilterId: 'all',
           selectedTaskId: null,
           selectedTaskComments: [],
           selectedTaskRelations: [],
@@ -2176,8 +2492,24 @@ export const FlowskStore = signalStore(
         patchState(store, { objectiveFilterId });
       },
 
+      setQuestionObjectiveFilter(objectiveId: string | 'all'): void {
+        patchState(store, { questionObjectiveFilterId: objectiveId });
+      },
+
+      openQuestionsForObjective(objectiveId: string): void {
+        patchState(store, {
+          questionObjectiveFilterId: objectiveId,
+          scopeTab: 'questions',
+          statusFilter: 'all',
+        });
+      },
+
       toggleCompletedOnBoard(): void {
         patchState(store, { includeCompletedOnBoard: !store.includeCompletedOnBoard() });
+      },
+
+      toggleClosedPhasesOnBoard(): void {
+        patchState(store, { showClosedPhasesOnBoard: !store.showClosedPhasesOnBoard() });
       },
 
       toggleArchivedProjects(): void {

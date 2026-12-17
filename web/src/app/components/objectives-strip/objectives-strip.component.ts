@@ -16,8 +16,19 @@ import { FlowskStore } from '../../core/store/flowsk.store';
               class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 flex items-center gap-1.5"
             >
               <span>{{ expanded() ? '▾' : '▸' }}</span>
-              <span>Goals & Milestones ({{ store.objectivesWithProgress().length }})</span>
+              <span>Goals & Milestones ({{ store.openObjectivesWithProgress().length }})</span>
             </button>
+
+            @if (store.closedObjectivesCount() > 0) {
+              <button
+                type="button"
+                (click)="store.setScopeTab('goals')"
+                class="text-[11px] text-zinc-400 dark:text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300 transition-colors"
+                title="View achieved and dropped objectives in Goals & Roadmap"
+              >
+                {{ store.closedObjectivesCount() }} completed →
+              </button>
+            }
 
             @if (store.objectiveFilterId() !== 'all') {
               <button
@@ -48,9 +59,9 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           </div>
         </div>
 
-        @if (expanded() && store.objectivesWithProgress().length > 0) {
+        @if (expanded() && store.openObjectivesWithProgress().length > 0) {
           <div class="mt-2 flex gap-2.5 overflow-x-auto pb-1">
-            @for (obj of store.objectivesWithProgress(); track obj.id) {
+            @for (obj of store.openObjectivesWithProgress(); track obj.id) {
               <div
                 class="min-w-[225px] max-w-[270px] p-2.5 rounded-lg border transition-colors cursor-pointer"
                 [class]="

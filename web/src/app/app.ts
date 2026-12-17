@@ -5,6 +5,7 @@ import { KanbanBoardComponent } from './components/kanban-board/kanban-board.com
 import { ActiveDialogType, DialogsComponent } from './components/modals/dialogs.component';
 import { ObjectivesStripComponent } from './components/objectives-strip/objectives-strip.component';
 import { ProjectsOverviewComponent } from './components/projects-overview/projects-overview.component';
+import { QuestionsViewComponent } from './components/questions-view/questions-view.component';
 import { SidebarComponent } from './components/sidebar/sidebar.component';
 import { TaskDrawerComponent } from './components/task-drawer/task-drawer.component';
 import { TaskGridComponent } from './components/task-grid/task-grid.component';
@@ -26,6 +27,7 @@ import { FlowskStore } from './core/store/flowsk.store';
     ObjectivesStripComponent,
     ProjectsOverviewComponent,
     GoalsViewComponent,
+    QuestionsViewComponent,
     KanbanBoardComponent,
     TaskGridComponent,
     TaskDrawerComponent,
@@ -156,6 +158,8 @@ import { FlowskStore } from './core/store/flowsk.store';
               (openEditObjective)="openEditObjectiveModal($event)"
               (openNewTaskForObjective)="openCreateTaskForObjective($event)"
             />
+          } @else if (store.scopeTab() === 'questions') {
+            <app-questions-view (openNewQuestion)="openNewQuestionModal()" />
           } @else if (store.activeProjectId() === null && store.scopeTab() === 'board') {
             <app-projects-overview (openNewProject)="activeDialog.set('new-project')" />
           } @else if (store.viewMode() === 'kanban') {
@@ -173,6 +177,7 @@ import { FlowskStore } from './core/store/flowsk.store';
         [defaultTaskStatus]="newTaskStatus()"
         [presetObjectiveId]="presetObjectiveId()"
         [presetProjectId]="presetProjectId()"
+        [presetTaskId]="presetTaskId()"
         [editingObjective]="editingObjective()"
         (close)="closeDialog()"
       />
@@ -196,6 +201,7 @@ export class App {
   readonly newTaskStatus = signal<TaskStatus>('ready');
   readonly presetObjectiveId = signal<string>('');
   readonly presetProjectId = signal<string>('');
+  readonly presetTaskId = signal<string>('');
   readonly editingObjective = signal<ObjectiveModel | null>(null);
   readonly authToken = signal<string>('');
 
@@ -253,6 +259,20 @@ export class App {
     this.activeDialog.set('edit-objective');
   }
 
+  openNewQuestionModal(opts?: { objectiveId?: string; taskId?: string; projectId?: string }): void {
+    if (this.store.authRequired() || !this.store.workspaceId()) return;
+    const activeGoalFilter = this.store.questionObjectiveFilterId();
+    const fallbackObj = activeGoalFilter !== 'all' ? activeGoalFilter : '';
+    const resolvedObjId = opts?.objectiveId ?? fallbackObj;
+    const linkedObj = resolvedObjId ? this.store.objectiveMapById()[resolvedObjId] : undefined;
+    const resolvedProjId =
+      opts?.projectId ?? linkedObj?.projectId ?? this.store.activeProjectId() ?? '';
+    this.presetObjectiveId.set(resolvedObjId);
+    this.presetTaskId.set(opts?.taskId ?? '');
+    this.presetProjectId.set(resolvedProjId);
+    this.activeDialog.set('new-question');
+  }
+
   openProjectCharter(): void {
     const pid = this.store.activeProjectId();
     if (!pid || this.store.authRequired()) return;
@@ -269,6 +289,7 @@ export class App {
   closeDialog(): void {
     this.activeDialog.set(null);
     this.editingObjective.set(null);
+    this.presetTaskId.set('');
   }
 
   onEscapeKey(event: Event): void {

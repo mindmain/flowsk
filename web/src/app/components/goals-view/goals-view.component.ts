@@ -11,6 +11,7 @@ import {
   formatKindLabel,
   formatObjectiveKindLabel,
   formatShortPriority,
+  isObjectiveOpen,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
 
@@ -137,7 +138,7 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
                 class="px-2.5 py-1 rounded-md text-xs transition-colors"
                 [class]="filterBtnClass(statusFilter() === 'achieved')"
               >
-                Achieved ({{ summary().achievedObjectives }})
+                Achieved / Archived ({{ summary().achievedObjectives }})
               </button>
               <button
                 type="button"
@@ -262,6 +263,17 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
                         >
                           ● {{ obj.activeClaimsCount }} agent working
                         </span>
+                      }
+
+                      @if (openQuestionsForObjective(obj.id); as openQuestions) {
+                        <button
+                          type="button"
+                          (click)="$event.stopPropagation(); store.openQuestionsForObjective(obj.id)"
+                          class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40 hover:bg-amber-500/25 transition-colors cursor-pointer"
+                          title="View open questions for this goal"
+                        >
+                          {{ openQuestions }} open question(s)
+                        </button>
                       }
                     </div>
 
@@ -547,8 +559,8 @@ export class GoalsViewComponent {
     let atRiskObjectives = 0;
     let achievedObjectives = 0;
     let droppedObjectives = 0;
-    let totalTasks = 0;
-    let doneTasks = 0;
+    let openTasks = 0;
+    let openDoneTasks = 0;
     let activeAgentClaims = 0;
 
     for (const o of all) {
@@ -562,11 +574,13 @@ export class GoalsViewComponent {
       if (o.status === 'at_risk') {
         atRiskObjectives++;
       }
-      totalTasks += o.totalCount;
-      doneTasks += o.doneCount;
+      if (isObjectiveOpen(o)) {
+        openTasks += o.totalCount;
+        openDoneTasks += o.doneCount;
+      }
       activeAgentClaims += o.activeClaimsCount;
     }
-    const overallPct = totalTasks > 0 ? Math.round((doneTasks * 100) / totalTasks) : 0;
+    const overallPct = openTasks > 0 ? Math.round((openDoneTasks * 100) / openTasks) : 0;
 
     return {
       totalObjectives: all.length,
@@ -574,8 +588,8 @@ export class GoalsViewComponent {
       atRiskObjectives,
       achievedObjectives,
       droppedObjectives,
-      totalTasks,
-      doneTasks,
+      totalTasks: openTasks,
+      doneTasks: openDoneTasks,
       overallPct,
       activeAgentClaims,
     };
@@ -587,7 +601,7 @@ export class GoalsViewComponent {
     const q = this.query().trim().toLowerCase();
 
     return this.store.objectivesWithProgress().filter((o) => {
-      if (sf === 'open' && (o.status === 'achieved' || o.status === 'dropped')) {
+      if (sf === 'open' && !isObjectiveOpen(o)) {
         return false;
       }
       if (sf === 'at_risk' && o.status !== 'at_risk') {
@@ -693,6 +707,10 @@ export class GoalsViewComponent {
 
   actorHandle(actorId: string): string {
     return this.store.actorMapById()[actorId]?.handle ?? 'agent';
+  }
+
+  openQuestionsForObjective(objectiveId: string): number {
+    return this.store.openQuestionCountByObjectiveId()[objectiveId] ?? 0;
   }
 
   formatDate(iso: string): string {

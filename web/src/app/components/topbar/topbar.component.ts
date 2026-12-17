@@ -1,11 +1,13 @@
-import { ChangeDetectionStrategy, Component, inject, output, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, output, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import {
   CANONICAL_STATUS_COLUMNS,
   LiveStreamEventModel,
+  ObjectiveModel,
   ProjectHierarchyNode,
   TaskPriority,
   TaskStatus,
+  isObjectiveOpen,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
 
@@ -176,7 +178,7 @@ import { FlowskStore } from '../../core/store/flowsk.store';
             </button>
           }
 
-          @if (store.scopeTab() !== 'goals' && (store.activeProjectId() !== null || store.scopeTab() !== 'board')) {
+          @if (store.scopeTab() !== 'goals' && store.scopeTab() !== 'questions' && (store.activeProjectId() !== null || store.scopeTab() !== 'board')) {
             <div
               class="inline-flex p-0.5 rounded-md bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800"
             >
@@ -239,7 +241,7 @@ import { FlowskStore } from '../../core/store/flowsk.store';
       </div>
 
       <!-- Second Row: Instant Task Search & Structured Filters (shown on task board/backlog/all/archive) -->
-      @if (store.scopeTab() !== 'goals' && (store.activeProjectId() !== null || store.scopeTab() !== 'board')) {
+      @if (store.scopeTab() !== 'goals' && store.scopeTab() !== 'questions' && (store.activeProjectId() !== null || store.scopeTab() !== 'board')) {
         <div class="flex flex-wrap items-center gap-2">
           <div class="relative flex-1 min-w-[220px]">
             <input
@@ -275,15 +277,19 @@ import { FlowskStore } from '../../core/store/flowsk.store';
             <option value="TASK_PRIORITY_NONE">Unprioritized</option>
           </select>
 
-          @if (store.scopedObjectives().length > 0) {
+          @if (store.openScopedObjectives().length > 0 || selectedClosedObjective()) {
             <select
+              aria-label="Filter by goal or milestone"
               [ngModel]="store.objectiveFilterId()"
               (ngModelChange)="store.setObjectiveFilter($event)"
               class="px-2.5 py-1.5 rounded-md text-xs bg-zinc-100/80 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 focus:outline-none max-w-[180px]"
             >
               <option value="all">All Goals</option>
-              @for (obj of store.scopedObjectives(); track obj.id) {
+              @for (obj of store.openScopedObjectives(); track obj.id) {
                 <option [value]="obj.id">{{ obj.title }}</option>
+              }
+              @if (selectedClosedObjective(); as closedObj) {
+                <option [value]="closedObj.id">{{ closedObj.title }} (closed)</option>
               }
             </select>
           }
@@ -301,6 +307,22 @@ import { FlowskStore } from '../../core/store/flowsk.store';
             >
               Done column
             </button>
+
+            @if (store.closedObjectivesCount() > 0) {
+              <button
+                type="button"
+                (click)="store.toggleClosedPhasesOnBoard()"
+                class="px-2.5 py-1.5 rounded-md text-xs border transition-colors"
+                [class]="
+                  store.showClosedPhasesOnBoard()
+                    ? 'border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 bg-zinc-100 dark:bg-zinc-900'
+                    : 'border-zinc-200 dark:border-zinc-800 text-zinc-400 dark:text-zinc-500'
+                "
+                title="Show or hide tasks linked to achieved or dropped objectives on the active board"
+              >
+                Closed phases
+              </button>
+            }
           }
         </div>
       }
@@ -311,6 +333,15 @@ export class TopbarComponent {
   readonly store = inject(FlowskStore);
   readonly statusColumns = CANONICAL_STATUS_COLUMNS;
   readonly activityOpen = signal<boolean>(false);
+
+  readonly selectedClosedObjective = computed<ObjectiveModel | null>(() => {
+    const filterId = this.store.objectiveFilterId();
+    if (filterId === 'all') {
+      return null;
+    }
+    const match = this.store.scopedObjectives().find((o) => o.id === filterId);
+    return match && !isObjectiveOpen(match) ? match : null;
+  });
 
   readonly openNewTask = output<void>();
   readonly openProjectCharter = output<void>();

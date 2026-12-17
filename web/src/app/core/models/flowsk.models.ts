@@ -29,7 +29,9 @@ export type ObjectiveStatus = 'planned' | 'active' | 'at_risk' | 'achieved' | 'd
 
 export type ViewMode = 'kanban' | 'grid';
 
-export type ScopeTab = 'board' | 'goals' | 'backlog' | 'all' | 'archived';
+export type ScopeTab = 'board' | 'goals' | 'questions' | 'backlog' | 'all' | 'archived';
+
+export type QuestionStatus = 'open' | 'answered' | 'dismissed';
 
 export type StreamConnectionState = 'connecting' | 'live' | 'reconnecting' | 'paused';
 
@@ -199,6 +201,26 @@ export interface TaskCommentModel {
   readonly kind: string;
   readonly body: string;
   readonly createdAt: string;
+}
+
+export interface QuestionModel {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly objectiveId?: string;
+  readonly taskId?: string;
+  readonly identifier: string;
+  readonly sequenceNumber: number;
+  readonly title: string;
+  readonly context: string;
+  readonly status: QuestionStatus;
+  readonly priorityRank: number;
+  readonly answer: string;
+  readonly askedByActorId: string;
+  readonly answeredByActorId?: string;
+  readonly answeredAt?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
 export interface OrphanResourcesReport {
@@ -400,4 +422,69 @@ export function formatObjectiveStatusLabel(status: ObjectiveStatus): string {
     default:
       return 'Active';
   }
+}
+
+/**
+ * Returns true when an objective is still open (`planned`, `active`, or `at_risk`),
+ * excluding closed terminal statuses (`achieved` and `dropped`).
+ */
+export function isObjectiveOpen(obj: Pick<ObjectiveModel, 'status'>): boolean {
+  return obj.status !== 'achieved' && obj.status !== 'dropped';
+}
+
+/**
+ * Formats a compact priority badge (`P1`..`P4`, or `—` when unprioritized) for a question's 0..4 rank.
+ */
+export function formatQuestionShortPriority(priorityRank: number): string {
+  switch (priorityRank) {
+    case 1:
+      return 'P1';
+    case 2:
+      return 'P2';
+    case 3:
+      return 'P3';
+    case 4:
+      return 'P4';
+    default:
+      return '—';
+  }
+}
+
+/**
+ * Formats a human-readable priority label for a question's 0..4 rank.
+ */
+export function formatQuestionPriorityLabel(priorityRank: number): string {
+  switch (priorityRank) {
+    case 1:
+      return 'P1 · Urgent';
+    case 2:
+      return 'P2 · High';
+    case 3:
+      return 'P3 · Medium';
+    case 4:
+      return 'P4 · Low';
+    default:
+      return 'Unprioritized';
+  }
+}
+
+/**
+ * Formats a display label for a question resolution status.
+ */
+export function formatQuestionStatusLabel(status: QuestionStatus): string {
+  switch (status) {
+    case 'answered':
+      return 'Answered';
+    case 'dismissed':
+      return 'Dismissed';
+    default:
+      return 'Open';
+  }
+}
+
+/**
+ * Normalizes question priority rank into a display sort order (`1..4` first, `0=none` last).
+ */
+export function questionPrioritySortOrder(priorityRank: number): number {
+  return priorityRank >= 1 && priorityRank <= 4 ? priorityRank : 5;
 }

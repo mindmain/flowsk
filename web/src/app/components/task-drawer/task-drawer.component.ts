@@ -12,14 +12,19 @@ import {
 import { FormsModule } from '@angular/forms';
 import {
   CANONICAL_STATUS_COLUMNS,
+  QuestionModel,
   TaskKind,
+  TaskModel,
   TaskPriority,
   TaskRelationModel,
   TaskStatus,
   formatStatusLabel,
+  isObjectiveOpen,
+  questionPrioritySortOrder,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
 import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.component';
+import { QuestionCardComponent } from '../question-card/question-card.component';
 
 interface ResolvedTaskRelationView {
   readonly id: string;
@@ -39,7 +44,7 @@ interface ResolvedTaskRelationView {
 @Component({
   selector: 'app-task-drawer',
   standalone: true,
-  imports: [FormsModule, MarkdownViewerComponent],
+  imports: [FormsModule, MarkdownViewerComponent, QuestionCardComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     @if (store.selectedTask(); as task) {
@@ -90,18 +95,6 @@ interface ResolvedTaskRelationView {
             </div>
 
             <div class="flex items-center gap-2 shrink-0">
-              @if (store.isTaskGlowing(task)) {
-                <span
-                  class="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 flex items-center gap-1.5"
-                  [title]="'Agent/CLI/MCP signal received ' + store.taskSignalAgeLabel(task)"
-                >
-                  <span class="relative flex h-2 w-2 shrink-0">
-                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                    <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                  </span>
-                  <span>Signal · {{ store.taskSignalAgeLabel(task) }}</span>
-                </span>
-              }
               @if (store.activeClaimHolderId(task); as holderId) {
                 @if (holderId === store.actorId()) {
                   <button
@@ -207,6 +200,25 @@ interface ResolvedTaskRelationView {
             >
               Timeline ({{ store.selectedTaskComments().length }})
             </button>
+            <button
+              type="button"
+              (click)="activeTab.set('questions')"
+              class="py-2.5 border-b-2 transition-colors flex items-center gap-1.5"
+              [class]="
+                activeTab() === 'questions'
+                  ? 'border-zinc-900 dark:border-zinc-100 text-zinc-900 dark:text-zinc-100 font-medium'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-300'
+              "
+            >
+              <span>Questions ({{ taskQuestions().length }})</span>
+              @if (openTaskQuestionsCount() > 0) {
+                <span
+                  class="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35"
+                >
+                  {{ openTaskQuestionsCount() }}
+                </span>
+              }
+            </button>
           </div>
 
           <!-- Drawer Body -->
@@ -275,7 +287,7 @@ interface ResolvedTaskRelationView {
                   >
                     <option value="">None</option>
                     @for (obj of projectObjectives(); track obj.id) {
-                      <option [value]="obj.id">{{ obj.title }}</option>
+                      <option [value]="obj.id">{{ obj.title }}{{ isObjectiveOpen(obj) ? '' : ' (' + obj.status + ')' }}</option>
                     }
                   </select>
                 </div>
@@ -538,6 +550,75 @@ interface ResolvedTaskRelationView {
                 </div>
               </div>
             }
+
+            @if (activeTab() === 'questions') {
+              <div class="space-y-4">
+                @if (taskQuestions().length > 0) {
+                  <div class="space-y-3">
+                    @for (q of taskQuestions(); track q.id) {
+                      <app-question-card
+                        [question]="q"
+                        [compact]="true"
+                        [showTaskChip]="false"
+                        (goalClick)="jumpToGoalQuestions($event)"
+                      />
+                    }
+                  </div>
+                } @else {
+                  <div class="py-6 rounded-lg border border-dashed border-zinc-200 dark:border-zinc-800 text-center text-xs text-zinc-400">
+                    No questions linked to {{ task.identifier }} yet.
+                  </div>
+                }
+
+                <!-- Quick Inline Ask Question Form -->
+                <div class="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                      Ask a question on {{ task.identifier }}
+                    </span>
+                    <select
+                      aria-label="Question priority"
+                      [ngModel]="newQuestionPriority()"
+                      (ngModelChange)="onNewQuestionPriorityChange($event)"
+                      class="px-2 py-1 rounded text-[11px] bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300"
+                    >
+                      <option [ngValue]="1">P1 · Urgent</option>
+                      <option [ngValue]="2">P2 · High</option>
+                      <option [ngValue]="3">P3 · Medium</option>
+                      <option [ngValue]="4">P4 · Low</option>
+                      <option [ngValue]="0">Unprioritized</option>
+                    </select>
+                  </div>
+
+                  <input
+                    type="text"
+                    [ngModel]="newQuestionTitle()"
+                    (ngModelChange)="newQuestionTitle.set($event)"
+                    placeholder="Concise question headline (e.g. Should retry backoff reset after lease takeover?)"
+                    class="w-full px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400"
+                  />
+
+                  <textarea
+                    rows="3"
+                    [ngModel]="newQuestionContext()"
+                    (ngModelChange)="newQuestionContext.set($event)"
+                    placeholder="Optional Markdown context, options considered, or tradeoffs..."
+                    class="w-full p-2.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400"
+                  ></textarea>
+
+                  <div class="flex justify-end">
+                    <button
+                      type="button"
+                      (click)="askQuestionForTask(task)"
+                      [disabled]="!newQuestionTitle().trim() || store.saving()"
+                      class="px-3.5 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium hover:bg-zinc-800 dark:hover:bg-zinc-200 disabled:opacity-50 transition-colors"
+                    >
+                      Ask Question
+                    </button>
+                  </div>
+                </div>
+              </div>
+            }
           </div>
         </aside>
       </div>
@@ -547,8 +628,9 @@ interface ResolvedTaskRelationView {
 export class TaskDrawerComponent {
   readonly store = inject(FlowskStore);
   private readonly platformId = inject(PLATFORM_ID);
+  protected readonly isObjectiveOpen = isObjectiveOpen;
   readonly statusColumns = CANONICAL_STATUS_COLUMNS;
-  readonly activeTab = signal<'details' | 'markdown' | 'comments'>('details');
+  readonly activeTab = signal<'details' | 'markdown' | 'comments' | 'questions'>('details');
   readonly markdownViewMode = signal<'preview' | 'edit'>('preview');
   private markdownModeChosen = false;
 
@@ -563,6 +645,10 @@ export class TaskDrawerComponent {
   readonly commentKind = signal<string>('TASK_COMMENT_KIND_COMMENT');
   readonly commentBody = signal<string>('');
 
+  readonly newQuestionTitle = signal<string>('');
+  readonly newQuestionContext = signal<string>('');
+  readonly newQuestionPriority = signal<number>(2);
+
   readonly detailsDirty = signal<boolean>(false);
   readonly markdownDirty = signal<boolean>(false);
 
@@ -573,7 +659,9 @@ export class TaskDrawerComponent {
     if (!task) {
       return [];
     }
-    return this.store.objectives().filter((o) => o.projectId === task.projectId);
+    return this.store
+      .objectives()
+      .filter((o) => o.projectId === task.projectId && (isObjectiveOpen(o) || o.id === task.objectiveId));
   });
 
   readonly resolvedRelations = computed<readonly ResolvedTaskRelationView[]>(() => {
@@ -585,6 +673,39 @@ export class TaskDrawerComponent {
     return this.store.selectedTaskRelations().map((rel, idx) =>
       formatRelationForTask(rel, task.id, byId, idx),
     );
+  });
+
+  readonly taskQuestions = computed<readonly QuestionModel[]>(() => {
+    const task = this.store.selectedTask();
+    if (!task) {
+      return [];
+    }
+    const statusOrder = (status: QuestionModel['status']): number => {
+      if (status === 'open') return 0;
+      if (status === 'answered') return 1;
+      return 2;
+    };
+    return this.store
+      .questions()
+      .filter((q) => q.taskId === task.id)
+      .slice()
+      .sort((a, b) => {
+        const sa = statusOrder(a.status);
+        const sb = statusOrder(b.status);
+        if (sa !== sb) return sa - sb;
+        const pa = questionPrioritySortOrder(a.priorityRank);
+        const pb = questionPrioritySortOrder(b.priorityRank);
+        if (pa !== pb) return pa - pb;
+        return b.sequenceNumber - a.sequenceNumber;
+      });
+  });
+
+  readonly openTaskQuestionsCount = computed<number>(() => {
+    const task = this.store.selectedTask();
+    if (!task) {
+      return 0;
+    }
+    return this.store.openQuestionCountByTaskId()[task.id] ?? 0;
   });
 
   constructor() {
@@ -610,6 +731,9 @@ export class TaskDrawerComponent {
         this.markdownDirty.set(false);
         this.commentKind.set('TASK_COMMENT_KIND_COMMENT');
         this.commentBody.set('');
+        this.newQuestionTitle.set('');
+        this.newQuestionContext.set('');
+        this.newQuestionPriority.set(2);
 
         this.draftTitle.set(t.title);
         this.draftDescription.set(t.description);
@@ -794,6 +918,38 @@ export class TaskDrawerComponent {
         this.commentBody.set('');
       },
     });
+  }
+
+  onNewQuestionPriorityChange(raw: number | string): void {
+    const parsed = Number(raw);
+    this.newQuestionPriority.set(Number.isFinite(parsed) ? parsed : 2);
+  }
+
+  askQuestionForTask(task: TaskModel): void {
+    const title = this.newQuestionTitle().trim();
+    if (!title) {
+      return;
+    }
+    this.store.createQuestion({
+      payload: {
+        projectId: task.projectId,
+        taskId: task.id,
+        objectiveId: task.objectiveId || undefined,
+        title,
+        context: this.newQuestionContext(),
+        priorityRank: this.newQuestionPriority(),
+      },
+      onSuccess: () => {
+        this.newQuestionTitle.set('');
+        this.newQuestionContext.set('');
+        this.newQuestionPriority.set(2);
+      },
+    });
+  }
+
+  jumpToGoalQuestions(objectiveId: string): void {
+    this.store.closeTaskInspector();
+    this.store.openQuestionsForObjective(objectiveId);
   }
 }
 
