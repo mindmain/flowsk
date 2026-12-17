@@ -1,7 +1,7 @@
 # Protobuf & ConnectRPC Contracts Governance (`proto/AGENTS.md`)
 
 ## 1. Scope & Stack Reference
-Owns all Protobuf v3 service and message schemas in `proto/flowsk/{workspace,project,objective,task,language,audit}/v1/*.proto`, governed by `buf.yaml`, `buf.gen.yaml`, and generated into `gen/go/flowsk/*/v1/`. See [STACK.md](../STACK.md) for Buf v2 plugins, `protovalidate`, and ConnectRPC versions.
+Owns all Protobuf v3 service and message schemas in `proto/flowsk/{workspace,project,objective,task,question,language,audit}/v1/*.proto`, governed by `buf.yaml`, `buf.gen.yaml`, and generated into `gen/go/flowsk/*/v1/`. See [STACK.md](../STACK.md) for Buf v2 plugins, `protovalidate`, and ConnectRPC versions.
 
 ## 2. Architecture & Style Invariants
 - **Pure Wire Contracts for Network Sharing**: Schemas define Buf Connect (`ConnectRPC`) DTOs, enums (always prefixed with `*_UNSPECIFIED = 0`), dedicated `<RpcName>Request`/`<RpcName>Response` pairs, and cursor pagination tokens enabling remote workstations, containers, and servers to share a `flowsk serve` instance over the network; never leak SQL column internals or server storage details into `.proto` files.
