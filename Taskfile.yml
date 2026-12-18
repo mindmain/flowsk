@@ -112,6 +112,8 @@ tasks:
 
   test:
     desc: Run all Go unit and integration tests with the race detector enabled and caching disabled.
+    env:
+      CGO_ENABLED: '1'
     cmds:
       - go test -race -count=1 ./...
 
