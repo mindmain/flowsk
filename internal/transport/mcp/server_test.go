@@ -311,6 +311,19 @@ func TestStreamableHTTPJSONRPCAndErrorHandling(t *testing.T) {
 		errCh <- srv.Serve(ctx)
 	}()
 
+	bindDeadline := time.Now().Add(5 * time.Second)
+	for srv.Addr() == "127.0.0.1:0" {
+		select {
+		case serveErr := <-errCh:
+			t.Fatalf("HTTP Serve exited before binding listener: %v", serveErr)
+		default:
+		}
+		if time.Now().After(bindDeadline) {
+			t.Fatal("timed out waiting for HTTP MCP server listener to bind")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Wait briefly for listener bind via HTTPHandler and live socket check.
 	postRPC := func(handler http.Handler, body string) (*http.Response, jsonRPCResponseEnvelope) {
 		t.Helper()
