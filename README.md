@@ -15,25 +15,34 @@
 Install the single static `flowsk` binary (`CGO_ENABLED=0`) on macOS, Linux, or Windows:
 
 ```sh
-# 1. Install via Go toolchain (requires Go 1.26+)
+# 1. Single-command binary install from GitHub Releases (macOS/Linux; verifies SHA-256)
+curl -fsSL https://raw.githubusercontent.com/mindmain/flowsk/main/scripts/install.sh | sh
+
+# Optional: pin a release version or target directory
+# curl -fsSL https://raw.githubusercontent.com/mindmain/flowsk/main/scripts/install.sh | FLOWSK_VERSION=v1.0.0 FLOWSK_INSTALL_DIR=/usr/local/bin sh
+
+# 2. OR install via Go toolchain (requires Go 1.26+, works even before the first GitHub Release tag)
 go install github.com/mindmain/flowsk/cmd/flowsk@latest
 
-# OR build & install from a local clone using Task
+# 3. OR build & install from a local clone using Task
 git clone https://github.com/mindmain/flowsk.git && cd flowsk
 task install   # installs into GOBIN / GOPATH/bin (or 'task build' -> ./bin/flowsk)
 
-# OR download a prebuilt archive from GitHub Releases (linux/darwin/windows x amd64/arm64)
+# 4. OR download a prebuilt archive manually from GitHub Releases (linux/darwin/windows x amd64/arm64)
 ```
+
+> **Note:** Prebuilt GitHub Release archives (for `scripts/install.sh`) and `ghcr.io/mindmain/flowsk` container tags are published automatically when a `v*` release tag is pushed. Before the first tagged release, install from source with `go install` or `task install`.
 
 Then register the 3 embedded AI operational skills (`flowsk-plan`, `flowsk-dev`, `flowsk-review`) and the `flowsk` stdio MCP server (defaults to Universal `~/.agents`):
 
 ```sh
+# Installs embedded AI skills + stdio MCP configuration (separate from Docker provisioning below)
 flowsk install
 ```
 
 ### Option B — Automated Docker Provisioning (`ghcr.io/mindmain/flowsk`) or Local Compose
 
-Deploy Flowsk as a hardened non-root container from `ghcr.io/mindmain/flowsk` and automatically register a ready-to-use `docker` profile in `~/.flowsk/config.yaml` with one command:
+Once the `flowsk` CLI binary is installed, `flowsk docker install` handles full automated Docker setup in one command: it discovers the latest `ghcr.io/mindmain/flowsk` image tag, writes a hardened `docker-compose.yml` + `.env` under `~/.flowsk/docker/<profile>/`, pulls and boots the container stack, waits for `/healthz`, captures `instance_id`, and registers the `docker` profile in `~/.flowsk/config.yaml`:
 
 ```sh
 # Inspect published GHCR image tags & verify container status
@@ -43,7 +52,10 @@ flowsk docker images
 flowsk docker install
 
 # Or provision a Docker Compose stack backed by PostgreSQL 17 and switch CLI default to it
-flowsk docker install --name docker --db postgres --port 8080 --use
+flowsk docker install docker --db-driver postgres --port 8080 --use
+
+# Optionally register the 3 embedded AI skills + MCP server for your AI agents
+flowsk install
 
 # Manage lifecycle (start | stop | remove) or upgrade container image later
 flowsk docker status

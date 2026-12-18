@@ -77,11 +77,11 @@ Single source of truth mapping every language, execution topology, upper transpo
 | Buf CLI (`buf`) | Protobuf v3 linting (`STANDARD` + `COMMENTS`), breaking-change detection, Go/Connect stub generation | `task proto:lint`, `task proto:breaking`, `task proto:gen` |
 | SQLC v2 (`sqlc`) | Compile-time SQL verification & dual-engine Go repository generation | `task sqlc:compile`, `task sqlc:gen` |
 | Goose v3 (`goose`) | Reversible SQLite and PostgreSQL schema migrations | `task db:migrate:sqlite`, `task db:migrate:postgres` |
-| Go Toolchain (`Go 1.26.0` / `go1.26.12`) | Static binary compilation (`CGO_ENABLED=0`), installation (`GOBIN`), and race-enabled testing | `task build`, `task install`, `task test` |
+| Go Toolchain (`Go 1.26.0` / `go1.26.12`) | Static binary compilation (`CGO_ENABLED=0`), installation (`GOBIN`), and race-enabled testing (`CGO_ENABLED=1`) | `task build`, `task install`, `task test` |
 | `golangci-lint` | Static analysis, style, and defensive security linting | `task lint` |
 | `govulncheck` | Call-graph vulnerability scanning against the Go vulnerability database | `task vuln` |
 | Docker, Compose & Postgres E2E | Hardened multi-stage container build, `.dockerignore`, SQLite / PostgreSQL 17 multi-profile stack, and live ConnectRPC/SSE/WebUI/MCP E2E (`scripts/e2e-postgres.sh`, `internal/app/e2e_postgres_test.go`) | `docker compose up -d` / `task test:e2e:postgres` |
-| CI & Multi-Arch Release | GitHub Actions verification & Postgres E2E workflows + GoReleaser v2 static `CGO_ENABLED=0` binaries (`linux`/`darwin`/`windows` x `amd64`/`arm64`) + multi-arch `linux/amd64,linux/arm64` GHCR container images (`ghcr.io/mindmain/flowsk`) | `.github/workflows/{ci,release}.yml`, `.goreleaser.yaml` |
+| CI & Multi-Arch Release | GitHub Actions verification & Postgres E2E workflows + GoReleaser v2 static `CGO_ENABLED=0` binaries (`linux`/`darwin`/`windows` x `amd64`/`arm64`) + POSIX binary installer (`scripts/install.sh`) + multi-arch `linux/amd64,linux/arm64` GHCR container images (`ghcr.io/mindmain/flowsk`) | `.github/workflows/{ci,release}.yml`, `.goreleaser.yaml`, `scripts/install.sh` |
 
 ## 7. Governance & Operational Task Memory
 
