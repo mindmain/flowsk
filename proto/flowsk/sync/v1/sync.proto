@@ -167,6 +167,8 @@ message InstanceEntityCounts {
   int64 project_docs = 13;
   // Number of extended task Markdown documents in mdstore.
   int64 task_docs = 14;
+  // Number of rows in question_tasks.
+  int64 question_tasks = 15;
 }
 
 // SyncEntityDiffCounts captures created, updated, and deleted counts for one mirrored collection.
@@ -218,6 +220,8 @@ message SyncDiffSummary {
   SyncEntityDiffCounts task_docs = 17;
   // Bounded sample of affected entity identifiers/keys (up to 50 items, prefixed with +, ~, or -).
   repeated string sample_keys = 18;
+  // Per-collection diff counts for question_tasks.
+  SyncEntityDiffCounts question_tasks = 19;
 }
 
 // MarkdownDocRecord represents one extended Markdown file stored in mdstore under
@@ -573,6 +577,26 @@ message SyncQuestion {
   google.protobuf.Timestamp updated_at = 17;
   // Optional UTC soft-deletion timestamp (unset when active).
   google.protobuf.Timestamp deleted_at = 18;
+  // Expected answer interaction mode (`text`, `single_select`, or `multi_select`).
+  string answer_mode = 19;
+  // Canonicalized JSON array of structured options.
+  string options_json = 20;
+  // True when custom answers or supplemental notes are permitted alongside options.
+  bool allow_custom_answer = 21;
+  // Canonicalized JSON array of selected option identifiers.
+  string selected_option_ids_json = 22;
+}
+
+// SyncQuestionTask represents one row from the `question_tasks` join table.
+message SyncQuestionTask {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target question UUID.
+  string question_id = 2 [(buf.validate.field).string.uuid = true];
+  // Linked task UUID.
+  string task_id = 3 [(buf.validate.field).string.uuid = true];
+  // UTC link creation timestamp.
+  google.protobuf.Timestamp created_at = 4;
 }
 
 // InstanceSnapshot captures the complete canonicalized state of a Flowsk instance
@@ -616,4 +640,6 @@ message InstanceSnapshot {
   repeated MarkdownDocRecord project_docs = 18;
   // Extended task Markdown documents from mdstore.
   repeated MarkdownDocRecord task_docs = 19;
+  // Exported question_tasks join rows.
+  repeated SyncQuestionTask question_tasks = 20;
 }

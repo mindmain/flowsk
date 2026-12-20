@@ -22,6 +22,36 @@ enum QuestionStatus {
   QUESTION_STATUS_DISMISSED = 3;
 }
 
+// QuestionAnswerMode defines how a Question expects to be answered in UI, CLI, and agent flows.
+enum QuestionAnswerMode {
+  // Default unspecified mode; server infers SINGLE_SELECT when options are provided or TEXT otherwise.
+  QUESTION_ANSWER_MODE_UNSPECIFIED = 0;
+  // Free-form Markdown text answer.
+  QUESTION_ANSWER_MODE_TEXT = 1;
+  // Single-choice option box (radio) selecting at most one option (plus optional custom note).
+  QUESTION_ANSWER_MODE_SINGLE_SELECT = 2;
+  // Multi-choice checkbox group selecting one or more options (plus optional custom note).
+  QUESTION_ANSWER_MODE_MULTI_SELECT = 3;
+}
+
+// QuestionOption defines one structured selectable choice on a SINGLE_SELECT or MULTI_SELECT Question.
+message QuestionOption {
+  // Stable machine-readable option identifier unique within the question (e.g., "opt-1", "grpc").
+  string id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 64
+  }];
+  // Short, crisp label rendered beside the radio button or checkbox.
+  string label = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 160
+  }];
+  // Optional one-line trade-off or impact hint clarifying this option.
+  string description = 3 [(buf.validate.field).string.max_len = 400];
+  // Marks this option as the agent's recommended default choice.
+  bool recommended = 4;
+}
+
 // Question models an open ambiguity, specification gap, or decision prompt
 // scoped to a Project and optionally linked to an Objective or Task.
 message Question {
@@ -72,6 +102,16 @@ message Question {
   google.protobuf.Timestamp created_at = 16;
   // UTC timestamp when the question was last modified.
   google.protobuf.Timestamp updated_at = 17;
+  // Ordered list of all task UUIDs linked to this question (first item mirrors legacy task_id).
+  repeated string task_ids = 18 [(buf.validate.field).repeated.items.string.uuid = true];
+  // Expected answer interaction mode (TEXT, SINGLE_SELECT, or MULTI_SELECT).
+  QuestionAnswerMode answer_mode = 19 [(buf.validate.field).enum.defined_only = true];
+  // Structured selectable choices when answer_mode is SINGLE_SELECT or MULTI_SELECT.
+  repeated QuestionOption options = 20 [(buf.validate.field).repeated.max_items = 12];
+  // Allows free-form custom answers or supplemental notes alongside structured options.
+  bool allow_custom_answer = 21;
+  // Option identifiers selected when the question was answered in a structured mode.
+  repeated string selected_option_ids = 22 [(buf.validate.field).repeated.max_items = 12];
 }
 
 // QuestionService manages open questions, answers, dismissals, and reopenings
@@ -146,6 +186,16 @@ message CreateQuestionRequest {
     gte: 0
     lte: 4
   }];
+  // Optional list of task UUIDs linked to this question (merged with legacy task_id).
+  repeated string task_ids = 9 [(buf.validate.field).repeated.items.string.uuid = true];
+  // Optional expected answer interaction mode (defaults to SINGLE_SELECT when options exist, else TEXT).
+  QuestionAnswerMode answer_mode = 10 [(buf.validate.field).enum.defined_only = true];
+  // Optional selectable choices (2..12 required for SINGLE_SELECT and MULTI_SELECT).
+  repeated QuestionOption options = 11 [(buf.validate.field).repeated.max_items = 12];
+  // Optional override controlling whether free-form notes/custom answers are allowed (defaults to true).
+  optional bool allow_custom_answer = 12;
+  // When true, bypasses the soft server-side deduplication check against similar open/answered questions.
+  bool force = 13;
 }
 
 // CreateQuestionResponse wraps the newly opened Question.
@@ -231,6 +281,22 @@ message UpdateQuestionRequest {
   optional string task_id = 9 [(buf.validate.field).string.uuid = true];
   // When true, detaches the question from its current task.
   bool clear_task = 10;
+  // Replacement list of linked task UUIDs when replace_task_ids is true.
+  repeated string task_ids = 11 [(buf.validate.field).repeated.items.string.uuid = true];
+  // When true, replaces all linked task UUIDs with task_ids.
+  bool replace_task_ids = 12;
+  // Additional task UUIDs to link without removing existing links.
+  repeated string add_task_ids = 13 [(buf.validate.field).repeated.items.string.uuid = true];
+  // Existing task UUIDs to unlink from this question.
+  repeated string remove_task_ids = 14 [(buf.validate.field).repeated.items.string.uuid = true];
+  // Optional updated answer interaction mode (rejected while question is ANSWERED).
+  QuestionAnswerMode answer_mode = 15 [(buf.validate.field).enum.defined_only = true];
+  // Replacement structured choices when replace_options is true.
+  repeated QuestionOption options = 16 [(buf.validate.field).repeated.max_items = 12];
+  // When true, replaces stored options with options.
+  bool replace_options = 17;
+  // Optional updated flag controlling whether custom notes/answers are permitted.
+  optional bool allow_custom_answer = 18;
 }
 
 // UpdateQuestionResponse wraps the updated Question entity.
@@ -247,11 +313,10 @@ message AnswerQuestionRequest {
   string actor_id = 2 [(buf.validate.field).string.uuid = true];
   // Target question UUID to answer.
   string question_id = 3 [(buf.validate.field).string.uuid = true];
-  // Non-empty Markdown answer or decision text.
-  string answer = 4 [(buf.validate.field).string = {
-    min_len: 1
-    max_len: 16000
-  }];
+  // Optional Markdown answer or supplemental note (required unless selected_option_ids is non-empty).
+  string answer = 4 [(buf.validate.field).string.max_len = 16000];
+  // Optional option identifiers selected for SINGLE_SELECT or MULTI_SELECT questions.
+  repeated string selected_option_ids = 5 [(buf.validate.field).repeated.max_items = 12];
 }
 
 // AnswerQuestionResponse wraps the answered Question entity.
