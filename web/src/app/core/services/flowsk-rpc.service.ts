@@ -11,7 +11,9 @@ import {
   ProjectModel,
   PruneResourcesResult,
   PurgeArchivedResult,
+  QuestionAnswerMode,
   QuestionModel,
+  QuestionOptionModel,
   QuestionStatus,
   RuntimeBootstrapConfig,
   TaskCommentModel,
@@ -134,18 +136,30 @@ interface RawTaskDto {
   externalUpstreamDrifted?: boolean;
 }
 
+export interface RawQuestionOptionDto {
+  id?: string;
+  label?: string;
+  description?: string;
+  recommended?: boolean;
+}
+
 export interface RawQuestionDto {
   id?: string;
   workspaceId?: string;
   projectId?: string;
   objectiveId?: string;
   taskId?: string;
+  taskIds?: string[];
   identifier?: string;
   sequenceNumber?: string | number;
   title?: string;
   context?: string;
   status?: string;
   priorityRank?: number;
+  answerMode?: string;
+  options?: RawQuestionOptionDto[];
+  allowCustomAnswer?: boolean;
+  selectedOptionIds?: string[];
   answer?: string;
   askedByActorId?: string;
   answeredByActorId?: string;
@@ -881,9 +895,14 @@ export class FlowskRpcService {
     projectId: string;
     objectiveId?: string;
     taskId?: string;
+    taskIds?: readonly string[];
     title: string;
     context?: string;
     priorityRank?: number;
+    answerMode?: QuestionAnswerMode;
+    options?: readonly QuestionOptionModel[];
+    allowCustomAnswer?: boolean;
+    force?: boolean;
   }): Observable<QuestionModel> {
     return defer(() => {
       const body: Record<string, unknown> = {
@@ -897,12 +916,40 @@ export class FlowskRpcService {
       if (optObjectiveId) {
         body['objectiveId'] = optObjectiveId;
       }
-      const optTaskId = optionalUuid('taskId', params.taskId);
-      if (optTaskId) {
-        body['taskId'] = optTaskId;
+      const normalizedTaskIds: string[] = [];
+      const pushTaskId = (raw?: string): void => {
+        const clean = optionalUuid('taskId', raw);
+        if (clean && !normalizedTaskIds.includes(clean)) {
+          normalizedTaskIds.push(clean);
+        }
+      };
+      pushTaskId(params.taskId);
+      for (const tid of params.taskIds ?? []) {
+        pushTaskId(tid);
+      }
+      if (normalizedTaskIds.length > 0) {
+        body['taskId'] = normalizedTaskIds[0];
+        body['taskIds'] = normalizedTaskIds;
       }
       if (params.priorityRank !== undefined) {
         body['priorityRank'] = params.priorityRank;
+      }
+      if (params.answerMode) {
+        body['answerMode'] = toQuestionAnswerModeEnum(params.answerMode);
+      }
+      if (params.options && params.options.length > 0) {
+        body['options'] = params.options.map((opt) => ({
+          id: opt.id.trim(),
+          label: opt.label.trim(),
+          description: opt.description.trim(),
+          recommended: Boolean(opt.recommended),
+        }));
+      }
+      if (params.allowCustomAnswer !== undefined) {
+        body['allowCustomAnswer'] = Boolean(params.allowCustomAnswer);
+      }
+      if (params.force) {
+        body['force'] = true;
       }
       return this.http
         .post<{ question?: RawQuestionDto }>(
@@ -924,6 +971,14 @@ export class FlowskRpcService {
     clearObjective?: boolean;
     taskId?: string;
     clearTask?: boolean;
+    taskIds?: readonly string[];
+    replaceTaskIds?: boolean;
+    addTaskIds?: readonly string[];
+    removeTaskIds?: readonly string[];
+    answerMode?: QuestionAnswerMode;
+    options?: readonly QuestionOptionModel[];
+    replaceOptions?: boolean;
+    allowCustomAnswer?: boolean;
   }): Observable<QuestionModel> {
     return defer(() => {
       const body: Record<string, unknown> = {
@@ -956,6 +1011,31 @@ export class FlowskRpcService {
           body['taskId'] = optTaskId;
         }
       }
+      if (params.replaceTaskIds) {
+        body['replaceTaskIds'] = true;
+        body['taskIds'] = (params.taskIds ?? []).map((id) => requireUuid('taskId', id));
+      }
+      if (params.addTaskIds && params.addTaskIds.length > 0) {
+        body['addTaskIds'] = params.addTaskIds.map((id) => requireUuid('taskId', id));
+      }
+      if (params.removeTaskIds && params.removeTaskIds.length > 0) {
+        body['removeTaskIds'] = params.removeTaskIds.map((id) => requireUuid('taskId', id));
+      }
+      if (params.answerMode) {
+        body['answerMode'] = toQuestionAnswerModeEnum(params.answerMode);
+      }
+      if (params.replaceOptions) {
+        body['replaceOptions'] = true;
+        body['options'] = (params.options ?? []).map((opt) => ({
+          id: opt.id.trim(),
+          label: opt.label.trim(),
+          description: opt.description.trim(),
+          recommended: Boolean(opt.recommended),
+        }));
+      }
+      if (params.allowCustomAnswer !== undefined) {
+        body['allowCustomAnswer'] = Boolean(params.allowCustomAnswer);
+      }
       return this.http
         .post<{ question?: RawQuestionDto }>(
           '/flowsk.question.v1.QuestionService/UpdateQuestion',
@@ -970,20 +1050,25 @@ export class FlowskRpcService {
     actorId: string,
     questionId: string,
     answer: string,
+    selectedOptionIds?: readonly string[],
   ): Observable<QuestionModel> {
-    return defer(() =>
-      this.http
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', workspaceId),
+        actorId: requireUuid('actorId', actorId),
+        questionId: requireUuid('questionId', questionId),
+        answer: (answer ?? '').trim(),
+      };
+      if (selectedOptionIds && selectedOptionIds.length > 0) {
+        body['selectedOptionIds'] = [...selectedOptionIds];
+      }
+      return this.http
         .post<{ question?: RawQuestionDto }>(
           '/flowsk.question.v1.QuestionService/AnswerQuestion',
-          {
-            workspaceId: requireUuid('workspaceId', workspaceId),
-            actorId: requireUuid('actorId', actorId),
-            questionId: requireUuid('questionId', questionId),
-            answer: answer.trim(),
-          },
+          body,
         )
-        .pipe(map((res) => mapQuestionDto(res.question))),
-    );
+        .pipe(map((res) => mapQuestionDto(res.question)));
+    });
   }
 
   reopenQuestion(
@@ -1470,6 +1555,17 @@ function mapTask(raw?: RawTaskDto): TaskModel {
   };
 }
 
+function toQuestionAnswerModeEnum(mode?: QuestionAnswerMode): string {
+  switch (mode) {
+    case 'single_select':
+      return 'QUESTION_ANSWER_MODE_SINGLE_SELECT';
+    case 'multi_select':
+      return 'QUESTION_ANSWER_MODE_MULTI_SELECT';
+    default:
+      return 'QUESTION_ANSWER_MODE_TEXT';
+  }
+}
+
 export function mapQuestionDto(raw?: RawQuestionDto): QuestionModel {
   const statusNorm = (raw?.status ?? 'QUESTION_STATUS_OPEN')
     .replace('QUESTION_STATUS_', '')
@@ -1480,6 +1576,32 @@ export function mapQuestionDto(raw?: RawQuestionDto): QuestionModel {
   } else if (statusNorm === 'dismissed') {
     status = 'dismissed';
   }
+  const modeNorm = (raw?.answerMode ?? 'QUESTION_ANSWER_MODE_TEXT')
+    .replace('QUESTION_ANSWER_MODE_', '')
+    .toLowerCase();
+  let answerMode: QuestionAnswerMode = 'text';
+  if (modeNorm === 'single_select') {
+    answerMode = 'single_select';
+  } else if (modeNorm === 'multi_select') {
+    answerMode = 'multi_select';
+  }
+  const taskIds: string[] = [];
+  for (const tid of raw?.taskIds ?? []) {
+    if (tid && !taskIds.includes(tid)) {
+      taskIds.push(tid);
+    }
+  }
+  if (taskIds.length === 0 && raw?.taskId) {
+    taskIds.push(raw.taskId);
+  }
+  const options: QuestionOptionModel[] = (raw?.options ?? [])
+    .filter((opt): opt is RawQuestionOptionDto => Boolean(opt && (opt.label ?? '').trim().length > 0))
+    .map((opt) => ({
+      id: (opt.id ?? '').trim(),
+      label: (opt.label ?? '').trim(),
+      description: (opt.description ?? '').trim(),
+      recommended: Boolean(opt.recommended),
+    }));
   const rankNum = Number(raw?.priorityRank ?? 0);
   const priorityRank = Number.isFinite(rankNum) ? Math.min(Math.max(Math.trunc(rankNum), 0), 4) : 0;
 
@@ -1488,13 +1610,18 @@ export function mapQuestionDto(raw?: RawQuestionDto): QuestionModel {
     workspaceId: raw?.workspaceId ?? '',
     projectId: raw?.projectId ?? '',
     objectiveId: raw?.objectiveId || undefined,
-    taskId: raw?.taskId || undefined,
+    taskId: taskIds[0] || undefined,
+    taskIds,
     identifier: raw?.identifier ?? 'PRJ-Q0',
     sequenceNumber: Number(raw?.sequenceNumber ?? 0),
     title: raw?.title ?? '',
     context: raw?.context ?? '',
     status,
     priorityRank,
+    answerMode,
+    options,
+    allowCustomAnswer: answerMode === 'text' ? true : Boolean(raw?.allowCustomAnswer),
+    selectedOptionIds: [...(raw?.selectedOptionIds ?? [])],
     answer: raw?.answer ?? '',
     askedByActorId: raw?.askedByActorId ?? '',
     answeredByActorId: raw?.answeredByActorId || undefined,

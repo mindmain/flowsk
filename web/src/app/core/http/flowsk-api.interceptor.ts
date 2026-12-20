@@ -74,7 +74,7 @@ function sanitizeHttpError(err: unknown, correlationId: string): SanitizedApiErr
             ? body.error
             : '';
       if (rawMsg.trim().length > 0) {
-        const cleanMsg = rawMsg.trim().slice(0, 240);
+        const cleanMsg = rawMsg.trim().slice(0, 480);
         return new SanitizedApiError(cleanMsg, err.status, correlationId);
       }
     }

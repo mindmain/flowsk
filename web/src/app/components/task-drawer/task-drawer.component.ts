@@ -654,7 +654,7 @@ interface ResolvedTaskRelationView {
                   <input
                     type="text"
                     [ngModel]="newQuestionTitle()"
-                    (ngModelChange)="newQuestionTitle.set($event)"
+                    (ngModelChange)="onNewQuestionTitleChange($event)"
                     placeholder="Concise question headline (e.g. Should retry backoff reset after lease takeover?)"
                     class="w-full px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400"
                   />
@@ -663,9 +663,34 @@ interface ResolvedTaskRelationView {
                     rows="3"
                     [ngModel]="newQuestionContext()"
                     (ngModelChange)="newQuestionContext.set($event)"
-                    placeholder="Optional Markdown context, options considered, or tradeoffs..."
+                    placeholder="Optional terse context (max 2-4 factual bullets)..."
                     class="w-full p-2.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400"
                   ></textarea>
+
+                  @if (questionConflictMessage(); as conflictMsg) {
+                    <div
+                      class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-2 text-[11px] text-amber-800 dark:text-amber-200"
+                    >
+                      <div class="font-medium leading-snug">{{ conflictMsg }}</div>
+                      <div class="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          (click)="questionConflictMessage.set(null)"
+                          class="px-2 py-1 rounded text-[11px] hover:bg-amber-500/10"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          (click)="askQuestionForTask(task, true)"
+                          [disabled]="store.saving()"
+                          class="px-2.5 py-1 rounded-md bg-amber-500 text-zinc-950 font-semibold hover:bg-amber-400 disabled:opacity-50"
+                        >
+                          Create Anyway
+                        </button>
+                      </div>
+                    </div>
+                  }
 
                   <div class="flex justify-end">
                     <button
@@ -710,6 +735,7 @@ export class TaskDrawerComponent {
   readonly newQuestionTitle = signal<string>('');
   readonly newQuestionContext = signal<string>('');
   readonly newQuestionPriority = signal<number>(2);
+  readonly questionConflictMessage = signal<string | null>(null);
 
   readonly detailsDirty = signal<boolean>(false);
   readonly markdownDirty = signal<boolean>(false);
@@ -749,7 +775,7 @@ export class TaskDrawerComponent {
     };
     return this.store
       .questions()
-      .filter((q) => q.taskId === task.id)
+      .filter((q) => (q.taskIds.length > 0 ? q.taskIds.includes(task.id) : q.taskId === task.id))
       .slice()
       .sort((a, b) => {
         const sa = statusOrder(a.status);
@@ -796,6 +822,7 @@ export class TaskDrawerComponent {
         this.newQuestionTitle.set('');
         this.newQuestionContext.set('');
         this.newQuestionPriority.set(2);
+        this.questionConflictMessage.set(null);
 
         this.draftTitle.set(t.title);
         this.draftDescription.set(t.description);
@@ -982,12 +1009,19 @@ export class TaskDrawerComponent {
     });
   }
 
+  onNewQuestionTitleChange(value: string): void {
+    this.newQuestionTitle.set(value);
+    if (this.questionConflictMessage()) {
+      this.questionConflictMessage.set(null);
+    }
+  }
+
   onNewQuestionPriorityChange(raw: number | string): void {
     const parsed = Number(raw);
     this.newQuestionPriority.set(Number.isFinite(parsed) ? parsed : 2);
   }
 
-  askQuestionForTask(task: TaskModel): void {
+  askQuestionForTask(task: TaskModel, force = false): void {
     const title = this.newQuestionTitle().trim();
     if (!title) {
       return;
@@ -996,15 +1030,23 @@ export class TaskDrawerComponent {
       payload: {
         projectId: task.projectId,
         taskId: task.id,
+        taskIds: [task.id],
         objectiveId: task.objectiveId || undefined,
         title,
         context: this.newQuestionContext(),
         priorityRank: this.newQuestionPriority(),
+        force,
       },
       onSuccess: () => {
         this.newQuestionTitle.set('');
         this.newQuestionContext.set('');
         this.newQuestionPriority.set(2);
+        this.questionConflictMessage.set(null);
+      },
+      onError: (msg) => {
+        if (msg.toLowerCase().includes('similar question')) {
+          this.questionConflictMessage.set(msg);
+        }
       },
     });
   }

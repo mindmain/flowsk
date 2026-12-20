@@ -13,10 +13,10 @@ description: Audit implemented code and git diffs against composed Flowsk goal b
 ## 2. Flowsk MCP Interface (Primary)
 Always drive Flowsk through its MCP server tools before falling back to the CLI:
 1. `flowsk_digest` — Inspect active goals, tasks awaiting review, active peer leases, and blockers.
-2. `flowsk_search` — Query review candidates and related items (`state:review`, `obj:<goal-slug>`, `ext:CU-869abc`, `is:md`, `type:sdk`).
+2. `flowsk_search` — Query review candidates, existing questions, and related items (`type:questions status:open token`, `state:review`, `obj:<goal-slug>`, `ext:CU-869abc`, `is:md`, `type:sdk`).
 3. `flowsk_execute` — Run ES6 JavaScript against the `flowsk` SDK inside **one atomic ACID transaction**:
-   - **Blueprint & Question Context**: `flowsk.goals.bundle("<goal-slug>")`, `flowsk.tasks.get("<KEY>")`, `flowsk.questions.list({ objective: "<goal-slug>" })`
-   - **Review Findings & Transitions**: `flowsk.tasks.comment(key, body, "decision" | "blocker")`, `flowsk.questions.ask({ title, context, task, objective })`, `flowsk.tasks.done(key, note)`, `flowsk.tasks.move(key, "in_progress", note)`, `flowsk.tasks.release(key, { state: "in_progress", note })`.
+   - **Blueprint & Question Context**: `flowsk.goals.bundle("<goal-slug>")`, `flowsk.tasks.get("<KEY>")`, `flowsk.questions.search("<topic>")`, `flowsk.questions.list({ objective: "<goal-slug>" })`
+   - **Review Findings & Transitions**: `flowsk.tasks.comment(key, body, "decision" | "blocker")`, `flowsk.questions.linkTask(qKey, taskKey)`, `flowsk.questions.ask({ title, mode, options, tasks, objective })`, `flowsk.tasks.done(key, note)`, `flowsk.tasks.move(key, "in_progress", note)`, `flowsk.tasks.release(key, { state: "in_progress", note })`.
 4. `flowsk_language_guide` — Retrieve exact `flowsk.*` TypeScript declarations on demand.
 
 *(If MCP tools are unavailable in your session, run `flowsk install --yes` or use `flowsk goal bundle <slug>` / `flowsk code -c '...'`.)*
@@ -50,15 +50,27 @@ Record objective, file-referenced evidence in Flowsk before transitioning state:
   ```js
   flowsk.tasks.comment("<KEY>", "internal/skill/skill.go:180 missing catalog hash check; go test failed: ...", "blocker");
   ```
-- **Spec Ambiguity or Missing Product/Architecture Decision**: Do not guess or edit `task.markdown` — open a question for `flowsk-plan` / the user:
+- **Spec Ambiguity or Missing Product/Architecture Decision**: Do not guess or edit `task.markdown` — run Search-Before-Ask, reuse/link existing questions, or open ONE compact structured question for `flowsk-plan` / the user:
   ```js
+  const hits = flowsk.questions.search("partial skill set");
+  if (hits.length > 0) return flowsk.questions.linkTask(hits[0].key, "<KEY>");
   flowsk.questions.ask({
-    title: "Clarify expected behavior when partial skill set exists",
-    context: "task.markdown does not specify whether Installed should be true when only 2 of 3 skills are present.",
-    task: "<KEY>",
+    title: "Should partial skill installs report Installed=true?",
+    mode: "single_select",
+    options: [
+      { id: "partial_true", label: "Yes, Installed=true / UpToDate=false", recommended: true },
+      { id: "all_or_nothing", label: "No, Installed=false until all 3 exist" }
+    ],
+    tasks: ["<KEY>"],
     objective: "<goal-slug>"
   });
   ```
+
+### Clarification Question Discipline (Zero Duplicates, Zero Preambles)
+- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open` AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
+- **Reuse & Link — Zero Duplicates**: Apply **answered** decisions directly; attach the reviewed task to an existing **open** question via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")`; pass `tasks: ["KEY-1", "KEY-2"]` for shared questions. Server soft duplicate guard returns `ErrConflict` unless `force: true` is passed.
+- **Compact, Precise, Zero Preambles**: One decision per question; single-sentence `title`; omit `context` unless needed (max 2–4 terse factual bullets, never restate options or `"Covers TASK-1..."` walls of text).
+- **Structured Answer Modes by Default**: Default to `mode: "single_select"` (option box) or `mode: "multi_select"` (checkboxes) with 2–6 concise `options: [{ id, label, description?, recommended? }]`; reserve `mode: "text"` strictly for open-ended answers.
 
 ### Step 4 — Approve (`done`) or Bounce Back (`in_progress`)
 - **Approve** (all acceptance criteria, governance rules, and verification commands pass with zero unresolved blocking questions):

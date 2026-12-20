@@ -28,7 +28,9 @@ import {
   TrackerTestResultModel,
   PruneResourcesResult,
   PurgeArchivedResult,
+  QuestionAnswerMode,
   QuestionModel,
+  QuestionOptionModel,
   ScopeTab,
   StreamConnectionState,
   TaskCommentModel,
@@ -386,8 +388,12 @@ export const FlowskStore = signalStore(
     const openQuestionCountByTaskId = computed(() => {
       const counts: Record<string, number> = {};
       for (const q of store.questions()) {
-        if (q.status === 'open' && q.taskId) {
-          counts[q.taskId] = (counts[q.taskId] ?? 0) + 1;
+        if (q.status !== 'open') {
+          continue;
+        }
+        const tids = q.taskIds.length > 0 ? q.taskIds : q.taskId ? [q.taskId] : [];
+        for (const tid of tids) {
+          counts[tid] = (counts[tid] ?? 0) + 1;
         }
       }
       return counts;
@@ -2399,16 +2405,22 @@ export const FlowskStore = signalStore(
           projectId?: string;
           objectiveId?: string;
           taskId?: string;
+          taskIds?: readonly string[];
           title: string;
           context?: string;
           priorityRank?: number;
+          answerMode?: QuestionAnswerMode;
+          options?: readonly QuestionOptionModel[];
+          allowCustomAnswer?: boolean;
+          force?: boolean;
         },
         QuestionModel
       >
     >(
       pipe(
         concatMap(({ payload, onSuccess, onError }) => {
-          const linkedTask = payload.taskId ? store.taskMapById()[payload.taskId] : undefined;
+          const primaryTaskId = payload.taskId || payload.taskIds?.[0];
+          const linkedTask = primaryTaskId ? store.taskMapById()[primaryTaskId] : undefined;
           const linkedObj = payload.objectiveId ? store.objectiveMapById()[payload.objectiveId] : undefined;
           const pid =
             payload.projectId ||
@@ -2430,9 +2442,14 @@ export const FlowskStore = signalStore(
               projectId: pid,
               objectiveId: payload.objectiveId || undefined,
               taskId: payload.taskId || undefined,
+              taskIds: payload.taskIds,
               title: payload.title.trim(),
               context: payload.context ?? '',
               priorityRank: payload.priorityRank,
+              answerMode: payload.answerMode,
+              options: payload.options,
+              allowCustomAnswer: payload.allowCustomAnswer,
+              force: payload.force,
             })
             .pipe(
               tapResponse({
@@ -2459,8 +2476,28 @@ export const FlowskStore = signalStore(
       ),
     );
 
-    const answerQuestion = rxMethod<
-      UiActionPayload<{ questionId: string; answer: string }, QuestionModel>
+    const updateQuestion = rxMethod<
+      UiActionPayload<
+        {
+          questionId: string;
+          title?: string;
+          context?: string;
+          priorityRank?: number;
+          objectiveId?: string;
+          clearObjective?: boolean;
+          taskId?: string;
+          clearTask?: boolean;
+          taskIds?: readonly string[];
+          replaceTaskIds?: boolean;
+          addTaskIds?: readonly string[];
+          removeTaskIds?: readonly string[];
+          answerMode?: QuestionAnswerMode;
+          options?: readonly QuestionOptionModel[];
+          replaceOptions?: boolean;
+          allowCustomAnswer?: boolean;
+        },
+        QuestionModel
+      >
     >(
       pipe(
         concatMap(({ payload, onSuccess, onError }) => {
@@ -2471,7 +2508,61 @@ export const FlowskStore = signalStore(
             return of(null);
           }
           patchState(store, { saving: true, errorBanner: null });
-          return rpc.answerQuestion(wsId, actorId, payload.questionId, payload.answer).pipe(
+          return rpc
+            .updateQuestion({
+              workspaceId: wsId,
+              actorId,
+              ...payload,
+            })
+            .pipe(
+              tapResponse({
+                next: (updated) => {
+                  patchState(store, {
+                    saving: false,
+                    questions: store.questions().map((q) => (q.id === updated.id ? updated : q)),
+                    toastMessage: `Updated ${updated.identifier}`,
+                  });
+                  flushPendingStreamSync();
+                  onSuccess?.(updated);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, { saving: false, errorBanner: msg });
+                    flushPendingStreamSync();
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
+    const answerQuestion = rxMethod<
+      UiActionPayload<
+        { questionId: string; answer?: string; selectedOptionIds?: readonly string[] },
+        QuestionModel
+      >
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          const actorId = store.actorId();
+          if (!wsId || !actorId) {
+            onError?.('Workspace context is unavailable.');
+            return of(null);
+          }
+          patchState(store, { saving: true, errorBanner: null });
+          return rpc
+            .answerQuestion(
+              wsId,
+              actorId,
+              payload.questionId,
+              payload.answer ?? '',
+              payload.selectedOptionIds,
+            )
+            .pipe(
             tapResponse({
               next: (updated) => {
                 patchState(store, {
@@ -3023,6 +3114,7 @@ export const FlowskStore = signalStore(
       pruneOrphans,
       pruneOrphanResources: pruneOrphans,
       createQuestion,
+      updateQuestion,
       answerQuestion,
       reopenQuestion,
       dismissQuestion,

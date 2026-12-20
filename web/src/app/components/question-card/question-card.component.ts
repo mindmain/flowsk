@@ -12,6 +12,7 @@ import { FormsModule } from '@angular/forms';
 import {
   ObjectiveModel,
   ProjectModel,
+  QuestionAnswerMode,
   QuestionModel,
   QuestionStatus,
   TaskModel,
@@ -61,6 +62,14 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
               {{ statusLabel(q.status) }}
             </span>
 
+            @if (q.answerMode !== 'text') {
+              <span
+                class="text-[10px] font-mono px-1.5 py-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+              >
+                {{ answerModeLabel(q.answerMode) }}
+              </span>
+            }
+
             @if (showProjectBadge() && linkedProject(); as proj) {
               <span
                 class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"
@@ -85,7 +94,7 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
         </h3>
 
         <!-- Linked Goal & Task Chips -->
-        @if ((showGoalChip() && linkedObjective()) || (showTaskChip() && linkedTask())) {
+        @if ((showGoalChip() && linkedObjective()) || (showTaskChip() && linkedTasks().length > 0)) {
           <div class="flex flex-wrap items-center gap-2">
             @if (showGoalChip() && linkedObjective(); as obj) {
               <button
@@ -99,16 +108,18 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
               </button>
             }
 
-            @if (showTaskChip() && linkedTask(); as task) {
-              <button
-                type="button"
-                (click)="taskClick.emit(task.id)"
-                class="text-[11px] px-2 py-0.5 rounded-md bg-sky-500/10 border border-sky-500/30 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 transition-colors flex items-center gap-1.5 max-w-sm"
-                title="Open task inspector for {{ task.identifier }}"
-              >
-                <span class="font-mono font-medium shrink-0">{{ task.identifier }}</span>
-                <span class="truncate">{{ task.title }}</span>
-              </button>
+            @if (showTaskChip()) {
+              @for (task of linkedTasks(); track task.id) {
+                <button
+                  type="button"
+                  (click)="taskClick.emit(task.id)"
+                  class="text-[11px] px-2 py-0.5 rounded-md bg-sky-500/10 border border-sky-500/30 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 transition-colors flex items-center gap-1.5 max-w-sm"
+                  title="Open task inspector for {{ task.identifier }}"
+                >
+                  <span class="font-mono font-medium shrink-0">{{ task.identifier }}</span>
+                  <span class="truncate">{{ task.title }}</span>
+                </button>
+              }
             }
           </div>
         }
@@ -182,7 +193,23 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
               </div>
             </div>
 
-            @if (q.answer.trim().length > 0) {
+            @if (q.status === 'answered' && isStructured(q)) {
+              @if (q.selectedOptionIds.length > 0) {
+                <div class="flex flex-wrap items-center gap-1.5">
+                  @for (optId of q.selectedOptionIds; track optId) {
+                    <span
+                      class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-500/15 border border-emerald-500/40 text-emerald-800 dark:text-emerald-200"
+                    >
+                      <span>{{ q.answerMode === 'multi_select' ? '☑' : '◉' }}</span>
+                      <span>{{ optionLabelById(q, optId) }}</span>
+                    </span>
+                  }
+                </div>
+              }
+              @if (extractCustomNote(q).length > 0) {
+                <app-markdown-viewer [markdown]="extractCustomNote(q)" />
+              }
+            } @else if (q.answer.trim().length > 0) {
               <app-markdown-viewer [markdown]="q.answer" />
             } @else if (q.status === 'dismissed') {
               <p class="text-xs text-zinc-500 dark:text-zinc-400 italic">
@@ -191,9 +218,114 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
             }
           </div>
         } @else {
-          <!-- Open Question / Active Answer Markdown Editor -->
+          <!-- Open Question / Active Answer Editor -->
           <div class="pt-1 space-y-2.5">
-            @if (answerEditorOpen()) {
+            @if (isStructured(q)) {
+              <!-- Inline Option Box / Checkboxes Picker -->
+              <div class="space-y-2">
+                <div class="grid grid-cols-1 gap-1.5">
+                  @for (opt of q.options; track opt.id) {
+                    @let checked = isOptionSelected(opt.id);
+                    <button
+                      type="button"
+                      (click)="toggleOption(q, opt.id)"
+                      [disabled]="store.saving()"
+                      class="w-full text-left px-3 py-2 rounded-lg border transition-colors flex items-start gap-2.5 disabled:opacity-50"
+                      [class]="
+                        checked
+                          ? 'border-emerald-500/60 bg-emerald-500/10 text-zinc-900 dark:text-zinc-50'
+                          : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 text-zinc-800 dark:text-zinc-200 hover:border-zinc-300 dark:hover:border-zinc-700'
+                      "
+                    >
+                      <span
+                        class="mt-0.5 shrink-0 w-4 h-4 flex items-center justify-center border text-[10px] font-bold"
+                        [class]="
+                          (q.answerMode === 'multi_select' ? 'rounded ' : 'rounded-full ') +
+                          (checked
+                            ? 'border-emerald-500 bg-emerald-500 text-white'
+                            : 'border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-900')
+                        "
+                      >
+                        @if (checked) {
+                          <span>{{ q.answerMode === 'multi_select' ? '✓' : '•' }}</span>
+                        }
+                      </span>
+                      <span class="min-w-0 flex-1 space-y-0.5">
+                        <span class="flex flex-wrap items-center gap-1.5">
+                          <span class="text-xs font-medium leading-tight">{{ opt.label }}</span>
+                          @if (opt.recommended) {
+                            <span
+                              class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300"
+                            >
+                              Recommended
+                            </span>
+                          }
+                        </span>
+                        @if (opt.description) {
+                          <span class="block text-[11px] text-zinc-500 dark:text-zinc-400 leading-snug">
+                            {{ opt.description }}
+                          </span>
+                        }
+                      </span>
+                    </button>
+                  }
+                </div>
+
+                @if (q.allowCustomAnswer) {
+                  <input
+                    type="text"
+                    [ngModel]="answerDraft()"
+                    (ngModelChange)="answerDraft.set($event)"
+                    placeholder="Optional note or custom answer..."
+                    class="w-full px-3 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600"
+                  />
+                }
+
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div class="flex items-center gap-1.5">
+                    @if (q.status === 'open') {
+                      <button
+                        type="button"
+                        (click)="toggleDismissBox()"
+                        [disabled]="store.saving()"
+                        class="px-2.5 py-1 rounded-md text-xs border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 transition-colors"
+                      >
+                        Dismiss
+                      </button>
+                    }
+                    <button
+                      type="button"
+                      (click)="removeQuestion(q.id)"
+                      [disabled]="store.saving()"
+                      class="px-2.5 py-1 rounded-md text-xs border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50 transition-colors"
+                    >
+                      Delete
+                    </button>
+                  </div>
+
+                  <div class="flex items-center gap-2">
+                    @if (answerEditorOpen() && q.status === 'answered') {
+                      <button
+                        type="button"
+                        (click)="cancelAnswerEditor()"
+                        [disabled]="store.saving()"
+                        class="px-2.5 py-1 rounded text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                      >
+                        Cancel
+                      </button>
+                    }
+                    <button
+                      type="button"
+                      (click)="submitStructuredAnswer(q)"
+                      [disabled]="store.saving() || !canSubmitStructured(q)"
+                      class="px-3 py-1 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium hover:bg-zinc-800 dark:hover:bg-zinc-200 disabled:opacity-50 transition-colors"
+                    >
+                      Submit Answer
+                    </button>
+                  </div>
+                </div>
+              </div>
+            } @else if (answerEditorOpen()) {
               <div
                 class="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/75 dark:bg-zinc-950/60 p-3 space-y-2.5"
               >
@@ -377,6 +509,7 @@ export class QuestionCardComponent {
   readonly answerEditorOpen = signal<boolean>(false);
   readonly answerViewMode = signal<'edit' | 'preview'>('edit');
   readonly answerDraft = signal<string>('');
+  readonly selectedOptionIds = signal<string[]>([]);
   readonly dismissBoxOpen = signal<boolean>(false);
   readonly dismissReason = signal<string>('');
 
@@ -390,9 +523,18 @@ export class QuestionCardComponent {
     return oid ? (this.store.objectiveMapById()[oid] ?? null) : null;
   });
 
-  readonly linkedTask = computed<TaskModel | null>(() => {
-    const tid = this.question().taskId;
-    return tid ? (this.store.taskMapById()[tid] ?? null) : null;
+  readonly linkedTasks = computed<readonly TaskModel[]>(() => {
+    const q = this.question();
+    const tids = q.taskIds.length > 0 ? q.taskIds : q.taskId ? [q.taskId] : [];
+    const byId = this.store.taskMapById();
+    const resolved: TaskModel[] = [];
+    for (const tid of tids) {
+      const t = byId[tid];
+      if (t) {
+        resolved.push(t);
+      }
+    }
+    return resolved;
   });
 
   private trackedQuestionId: string | null = null;
@@ -407,29 +549,107 @@ export class QuestionCardComponent {
         this.answerEditorOpen.set(false);
         this.answerViewMode.set('edit');
         this.answerDraft.set('');
+        this.selectedOptionIds.set([]);
         this.dismissBoxOpen.set(false);
         this.dismissReason.set('');
       }
     });
   }
 
+  isStructured(q: QuestionModel): boolean {
+    return q.answerMode !== 'text' && q.options.length > 0;
+  }
+
+  answerModeLabel(mode: QuestionAnswerMode): string {
+    return mode === 'multi_select' ? 'Checkboxes' : 'Option Box';
+  }
+
+  isOptionSelected(optionId: string): boolean {
+    return this.selectedOptionIds().includes(optionId);
+  }
+
+  toggleOption(q: QuestionModel, optionId: string): void {
+    const current = this.selectedOptionIds();
+    if (q.answerMode === 'multi_select') {
+      if (current.includes(optionId)) {
+        this.selectedOptionIds.set(current.filter((id) => id !== optionId));
+      } else {
+        this.selectedOptionIds.set([...current, optionId]);
+      }
+      return;
+    }
+    this.selectedOptionIds.set(current.includes(optionId) ? [] : [optionId]);
+  }
+
+  optionLabelById(q: QuestionModel, optionId: string): string {
+    const match = q.options.find((opt) => opt.id.toLowerCase() === optionId.toLowerCase());
+    return match ? match.label : optionId;
+  }
+
+  extractCustomNote(q: QuestionModel): string {
+    if (q.selectedOptionIds.length === 0) {
+      return q.answer.trim();
+    }
+    const marker = '\n\nNote: ';
+    const idx = q.answer.indexOf(marker);
+    if (idx === -1) {
+      return '';
+    }
+    return q.answer.slice(idx + marker.length).trim();
+  }
+
+  canSubmitStructured(q: QuestionModel): boolean {
+    if (this.selectedOptionIds().length > 0) {
+      return true;
+    }
+    return q.allowCustomAnswer && this.answerDraft().trim().length > 0;
+  }
+
   openNewAnswerEditor(): void {
     this.dismissBoxOpen.set(false);
     this.answerViewMode.set('edit');
     this.answerDraft.set('');
+    this.selectedOptionIds.set([]);
     this.answerEditorOpen.set(true);
   }
 
   startEditAnswer(q: QuestionModel): void {
     this.dismissBoxOpen.set(false);
     this.answerViewMode.set('edit');
-    this.answerDraft.set(q.answer);
+    if (this.isStructured(q)) {
+      this.selectedOptionIds.set([...q.selectedOptionIds]);
+      this.answerDraft.set(this.extractCustomNote(q));
+    } else {
+      this.selectedOptionIds.set([]);
+      this.answerDraft.set(q.answer);
+    }
     this.answerEditorOpen.set(true);
   }
 
   cancelAnswerEditor(): void {
     this.answerEditorOpen.set(false);
     this.answerDraft.set('');
+    this.selectedOptionIds.set([]);
+  }
+
+  submitStructuredAnswer(q: QuestionModel): void {
+    if (!this.canSubmitStructured(q)) {
+      return;
+    }
+    const selected = this.selectedOptionIds();
+    const note = q.allowCustomAnswer ? this.answerDraft().trim() : '';
+    this.store.answerQuestion({
+      payload: {
+        questionId: q.id,
+        answer: note,
+        selectedOptionIds: selected,
+      },
+      onSuccess: () => {
+        this.answerEditorOpen.set(false);
+        this.answerDraft.set('');
+        this.selectedOptionIds.set([]);
+      },
+    });
   }
 
   submitAnswer(questionId: string): void {

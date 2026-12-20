@@ -33,6 +33,15 @@ export type ScopeTab = 'board' | 'goals' | 'questions' | 'backlog' | 'all' | 'ar
 
 export type QuestionStatus = 'open' | 'answered' | 'dismissed';
 
+export type QuestionAnswerMode = 'text' | 'single_select' | 'multi_select';
+
+export interface QuestionOptionModel {
+  readonly id: string;
+  readonly label: string;
+  readonly description: string;
+  readonly recommended: boolean;
+}
+
 export type StreamConnectionState = 'connecting' | 'live' | 'reconnecting' | 'paused';
 
 export interface LiveStreamEventModel {
@@ -257,12 +266,17 @@ export interface QuestionModel {
   readonly projectId: string;
   readonly objectiveId?: string;
   readonly taskId?: string;
+  readonly taskIds: readonly string[];
   readonly identifier: string;
   readonly sequenceNumber: number;
   readonly title: string;
   readonly context: string;
   readonly status: QuestionStatus;
   readonly priorityRank: number;
+  readonly answerMode: QuestionAnswerMode;
+  readonly options: readonly QuestionOptionModel[];
+  readonly allowCustomAnswer: boolean;
+  readonly selectedOptionIds: readonly string[];
   readonly answer: string;
   readonly askedByActorId: string;
   readonly answeredByActorId?: string;

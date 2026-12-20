@@ -256,7 +256,12 @@ export class QuestionsViewComponent {
   readonly visibleQuestions = computed<readonly QuestionModel[]>(() => {
     const sf = this.statusFilter();
     const objFilter = this.store.questionObjectiveFilterId();
-    const qLower = this.query().trim().toLowerCase();
+    const tokens = this.query()
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((tok) => tok.length > 0);
+    const tasksById = this.store.taskMapById();
 
     return this.store
       .scopedQuestions()
@@ -267,10 +272,15 @@ export class QuestionsViewComponent {
         if (objFilter !== 'all' && item.objectiveId !== objFilter) {
           return false;
         }
-        if (qLower.length > 0) {
-          const hay = `${item.identifier} ${item.title} ${item.context} ${item.answer}`.toLowerCase();
-          if (!hay.includes(qLower)) {
-            return false;
+        if (tokens.length > 0) {
+          const optText = item.options.map((o) => `${o.label} ${o.description}`).join(' ');
+          const tids = item.taskIds.length > 0 ? item.taskIds : item.taskId ? [item.taskId] : [];
+          const taskKeys = tids.map((tid) => tasksById[tid]?.identifier ?? '').join(' ');
+          const hay = `${item.identifier} ${item.title} ${item.context} ${item.answer} ${optText} ${taskKeys}`.toLowerCase();
+          for (const tok of tokens) {
+            if (!hay.includes(tok)) {
+              return false;
+            }
           }
         }
         return true;

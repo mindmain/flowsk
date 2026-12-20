@@ -13,11 +13,11 @@ description: Architect strategic goals, audit technical constraints, interview t
 ## 2. Flowsk MCP Interface (Primary)
 Always drive Flowsk through its MCP server tools before falling back to the CLI:
 1. `flowsk_digest` — Inspect project state counts, active goals, live peer leases, ready queue, and blockers.
-2. `flowsk_search` — Query tasks, goals, or SDK signatures (`state:ready`, `ext:CU-869abc`, `is:md`, `#backend`, `type:sdk`).
+2. `flowsk_search` — Query tasks, goals, questions, or SDK signatures (`type:questions status:open token`, `state:ready`, `ext:CU-869abc`, `is:md`, `#backend`, `type:sdk`).
 3. `flowsk_execute` — Execute ES6 JavaScript against the `flowsk` SDK inside **one atomic ACID transaction** (`dry_run: true` to simulate):
    - **Top-down blueprint inspection**: `flowsk.projects.bundle()` and `flowsk.goals.bundle("<goal-slug>")` (alias `flowsk.goals.getDoc("<goal-slug>")`) return the single composed Markdown document of project charter + goal criteria + DAG table + every task's `.md` spec.
    - **Authoring**: `flowsk.projects.setDoc(markdown)`, `flowsk.goals.{create,update,close}`, `flowsk.tasks.{create,upsertExternal,update,setDoc,block,unblock,comment}`.
-   - **Clarification Queue**: `flowsk.questions.{ask,list,answer}` — check open/answered questions before planning, log unresolved ambiguities durably instead of leaving them in chat, and persist user decisions so `flowsk-dev` and `flowsk-review` stay aligned.
+   - **Clarification Queue**: `flowsk.questions.{search,ask,list,linkTask,unlinkTask,answer}` — always search project-wide (`open` + `answered`) before asking, link duplicate tasks to existing questions, ask compact structured option questions, and persist user decisions so `flowsk-dev` and `flowsk-review` stay aligned.
 4. `flowsk_language_guide` — Retrieve the full TypeScript declaration (`flowsk.*`) and Code Mode recipes on demand.
 
 *(If MCP tools are unavailable in your session, run `flowsk install --yes` or use `flowsk goal bundle <slug>` / `flowsk code -c '...'`.)*
@@ -35,10 +35,44 @@ Always drive Flowsk through its MCP server tools before falling back to the CLI:
    - **Use Cases & Actors**: Concrete user/API/agent workflows to support;
    - **Edge Cases & Failure Modes**: Error handling, backwards compatibility, concurrency, permissions, and limits;
    - **Technical Direction**: Any architectural choice that materially changes the design.
-3. **Persist Open & Answered Questions in Flowsk**:
-   - Whenever an open ambiguity needs asynchronous follow-up or affects downstream `flowsk-dev` / `flowsk-review` work, record it via `flowsk.questions.ask({ title, context, objective, task })` instead of losing it in chat.
-   - When the user resolves a question (new or previously opened), persist the answer via `flowsk.questions.answer(questionId, answerText)` before locking in the final task breakdown.
+3. **Persist Open & Answered Questions in Flowsk (Follow Clarification Question Discipline below)**:
+   - Before calling `flowsk.questions.ask(...)`, always run `flowsk.questions.search("<topic keywords>")` across the entire project (`open` + `answered`).
+   - Whenever an open ambiguity needs asynchronous follow-up or affects downstream `flowsk-dev` / `flowsk-review` work, record ONE compact structured question (`mode: "single_select"` or `"multi_select"` by default) via `flowsk.questions.ask({ title, mode, options, objective, tasks })` instead of losing it in chat.
+   - When the user resolves a question (new or previously opened), persist the answer via `flowsk.questions.answer(questionId, { selected: ["opt-id"], note: "..." })` (or plain string for `mode: "text"`) before locking in the final task breakdown.
 4. Wait for blocking answers before finalizing the task breakdown.
+
+### Clarification Question Discipline (Zero Duplicates, Zero Preambles)
+- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open` AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
+- **Reuse & Link — Zero Duplicates**:
+  - If an **answered** question already settles the topic, apply that decision directly — do NOT ask again.
+  - If an **open** question already covers the topic, attach the affected task via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")` instead of opening a duplicate.
+  - When a new question spans multiple tasks, pass `tasks: ["KEY-1", "KEY-2"]` in one shared question. The server enforces a soft duplicate guard (`ErrConflict`) listing similar questions unless `force: true` is passed for a genuinely distinct decision.
+- **Compact, Precise, Zero Preambles**:
+  - One decision per question; concise single-sentence `title` (no greetings, filler, or `"Covers TASK-1, TASK-2..."` preambles).
+  - Omit `context` unless needed; when needed, limit to 2–4 terse factual bullets (`file:symbol` or concrete delta). Never restate selectable options inside `context`.
+- **Structured Answer Modes by Default**:
+  - Default to `mode: "single_select"` (option box) or `mode: "multi_select"` (checkboxes) with 2–6 concise `options: [{ id, label, description?, recommended? }]` whenever choices are enumerable.
+  - Reserve `mode: "text"` strictly for genuinely open-ended input (names, URLs, credentials, arbitrary prose).
+```js
+// 1. Search project-wide (open + answered) before asking:
+const hits = flowsk.questions.search("refresh token grace");
+if (hits.length > 0) return flowsk.questions.linkTask(hits[0].key, "CORE-12");
+
+// 2. Ask ONE compact structured question shared across tasks:
+const q = flowsk.questions.ask({
+  title: "Refresh token rotation grace window?",
+  mode: "single_select",
+  options: [
+    { id: "60s", label: "60s sliding grace", description: "Prevents concurrent tab logouts", recommended: true },
+    { id: "0s", label: "Immediate revoke", description: "Strictest single-use security" }
+  ],
+  objective: "auth-v2",
+  tasks: ["CORE-12", "CORE-13"]
+});
+
+// 3. Persist structured user decision:
+return flowsk.questions.answer(q.key, { selected: ["60s"], note: "Log reuse events." });
+```
 
 ### Step 3 — Author Self-Contained, Gap-Free Task `.md` Specifications
 Never create vague tasks (e.g., `"Implement feature X"`) that force `flowsk-dev` agents to re-explore the codebase or `flowsk-review` agents to guess acceptance standards. Structure work cleanly in one `flowsk_execute` call:

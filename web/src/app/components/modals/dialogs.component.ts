@@ -15,6 +15,8 @@ import {
   ObjectiveKind,
   ObjectiveModel,
   ObjectiveStatus,
+  QuestionAnswerMode,
+  QuestionOptionModel,
   TaskKind,
   TaskModel,
   TaskPriority,
@@ -511,9 +513,9 @@ export type ActiveDialogType =
               <input
                 type="text"
                 [ngModel]="qTitle()"
-                (ngModelChange)="qTitle.set($event)"
+                (ngModelChange)="onQuestionTitleChange($event)"
                 maxlength="300"
-                placeholder="Question headline (e.g. Should claim lease expiry emit a stream frame?)"
+                placeholder="Compact single-decision headline (zero preamble)..."
                 class="w-full px-3 py-2 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none"
               />
 
@@ -532,6 +534,17 @@ export type ActiveDialogType =
                 </select>
 
                 <select
+                  aria-label="Answer mode"
+                  [ngModel]="qAnswerMode()"
+                  (ngModelChange)="onQuestionAnswerModeChange($event)"
+                  class="px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200"
+                >
+                  <option value="single_select">Option Box (Single Select)</option>
+                  <option value="multi_select">Checkboxes (Multi Select)</option>
+                  <option value="text">Free Text</option>
+                </select>
+
+                <select
                   aria-label="Linked goal or phase"
                   [ngModel]="qObjectiveId()"
                   (ngModelChange)="qObjectiveId.set($event)"
@@ -542,27 +555,147 @@ export type ActiveDialogType =
                     <option [value]="obj.id">{{ obj.title }}{{ isObjectiveOpen(obj) ? '' : ' (' + obj.status + ')' }}</option>
                   }
                 </select>
+              </div>
 
+              <!-- Multi-task Link Picker -->
+              <div class="space-y-1.5">
                 <select
-                  aria-label="Linked task"
-                  [ngModel]="qTaskId()"
-                  (ngModelChange)="qTaskId.set($event)"
-                  class="px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200"
+                  aria-label="Add linked task"
+                  [ngModel]="''"
+                  (ngModelChange)="addQuestionTask($event)"
+                  class="w-full px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200"
                 >
-                  <option value="">No linked task</option>
-                  @for (t of tasksForQuestionForm(); track t.id) {
+                  <option value="">+ Link a task to this question...</option>
+                  @for (t of availableTasksForQuestionForm(); track t.id) {
                     <option [value]="t.id">{{ t.identifier }} — {{ t.title }}</option>
                   }
                 </select>
+
+                @if (selectedQuestionTasks().length > 0) {
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    @for (t of selectedQuestionTasks(); track t.id) {
+                      <span
+                        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-sky-500/10 border border-sky-500/30 text-sky-700 dark:text-sky-300"
+                      >
+                        <span class="font-mono font-medium">{{ t.identifier }}</span>
+                        <button
+                          type="button"
+                          (click)="removeQuestionTask(t.id)"
+                          class="hover:text-rose-500 ml-0.5"
+                          title="Remove {{ t.identifier }}"
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    }
+                  </div>
+                }
               </div>
 
+              <!-- Dynamic Options Editor (single_select / multi_select) -->
+              @if (qAnswerMode() !== 'text') {
+                <div class="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3 space-y-2.5">
+                  <div class="flex items-center justify-between">
+                    <span class="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                      Choices (2–12 options)
+                    </span>
+                    <button
+                      type="button"
+                      (click)="addQuestionOption()"
+                      [disabled]="qOptions().length >= 12"
+                      class="px-2 py-0.5 rounded text-[11px] border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                    >
+                      + Add Option
+                    </button>
+                  </div>
+
+                  <div class="space-y-2 max-h-56 overflow-y-auto pr-0.5">
+                    @for (opt of qOptions(); track $index; let idx = $index) {
+                      <div class="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto_auto] gap-1.5 items-center">
+                        <input
+                          type="text"
+                          [ngModel]="opt.label"
+                          (ngModelChange)="updateQuestionOption(idx, 'label', $event)"
+                          placeholder="Option label"
+                          class="px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          [ngModel]="opt.description"
+                          (ngModelChange)="updateQuestionOption(idx, 'description', $event)"
+                          placeholder="Short description (optional)"
+                          class="px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          (click)="toggleQuestionOptionRecommended(idx)"
+                          class="px-2 py-1 rounded text-[10px] font-mono border transition-colors"
+                          [class]="
+                            opt.recommended
+                              ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'border-zinc-200 dark:border-zinc-700 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                          "
+                          title="Mark as recommended choice"
+                        >
+                          ★ Rec
+                        </button>
+                        <button
+                          type="button"
+                          (click)="removeQuestionOption(idx)"
+                          [disabled]="qOptions().length <= 2"
+                          class="px-2 py-1 rounded text-xs text-zinc-400 hover:text-rose-500 disabled:opacity-30"
+                          title="Remove option"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    }
+                  </div>
+
+                  <label class="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-300 cursor-pointer pt-0.5">
+                    <input
+                      type="checkbox"
+                      [ngModel]="qAllowCustomAnswer()"
+                      (ngModelChange)="qAllowCustomAnswer.set($event)"
+                      class="rounded border-zinc-300 dark:border-zinc-700"
+                    />
+                    <span>Allow custom note / "Other" answer</span>
+                  </label>
+                </div>
+              }
+
               <textarea
-                rows="4"
+                rows="3"
                 [ngModel]="qContext()"
                 (ngModelChange)="qContext.set($event)"
-                placeholder="Background context, candidate options, or impact notes in Markdown (optional)..."
+                placeholder="Optional terse context (avoid restating options)..."
                 class="w-full px-3 py-2 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none"
               ></textarea>
+
+              @if (qDuplicateWarning(); as warn) {
+                <div
+                  class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2 text-xs text-amber-800 dark:text-amber-200"
+                >
+                  <div class="leading-snug">{{ warn }}</div>
+                  <div class="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      (click)="qDuplicateWarning.set(null)"
+                      class="px-2.5 py-1 rounded text-[11px] hover:bg-amber-500/10"
+                    >
+                      Edit Question
+                    </button>
+                    <button
+                      type="button"
+                      (click)="submitNewQuestion(true)"
+                      [disabled]="!canSubmitNewQuestion() || store.saving()"
+                      class="px-3 py-1 rounded-md bg-amber-500 text-zinc-950 text-[11px] font-semibold hover:bg-amber-400 disabled:opacity-50"
+                    >
+                      Create Anyway
+                    </button>
+                  </div>
+                </div>
+              }
             </div>
 
             <div class="flex justify-end gap-2">
@@ -572,7 +705,7 @@ export type ActiveDialogType =
               <button
                 type="button"
                 (click)="submitNewQuestion()"
-                [disabled]="!qTitle().trim() || store.saving()"
+                [disabled]="!canSubmitNewQuestion() || store.saving()"
                 class="px-4 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium disabled:opacity-50"
               >
                 Ask Question
@@ -753,8 +886,15 @@ export class DialogsComponent {
 
   readonly qProjectId = signal<string>('');
   readonly qObjectiveId = signal<string>('');
-  readonly qTaskId = signal<string>('');
+  readonly qTaskIds = signal<string[]>([]);
   readonly qPriorityRank = signal<number>(2);
+  readonly qAnswerMode = signal<QuestionAnswerMode>('single_select');
+  readonly qOptions = signal<QuestionOptionModel[]>([
+    { id: '', label: '', description: '', recommended: false },
+    { id: '', label: '', description: '', recommended: false },
+  ]);
+  readonly qAllowCustomAnswer = signal<boolean>(true);
+  readonly qDuplicateWarning = signal<string | null>(null);
   readonly qTitle = signal<string>('');
   readonly qContext = signal<string>('');
 
@@ -784,6 +924,34 @@ export class DialogsComponent {
       )
       .slice()
       .sort((a, b) => a.sequenceNumber - b.sequenceNumber);
+  });
+
+  readonly availableTasksForQuestionForm = computed<TaskModel[]>(() => {
+    const selected = new Set(this.qTaskIds());
+    return this.tasksForQuestionForm().filter((t) => !selected.has(t.id));
+  });
+
+  readonly selectedQuestionTasks = computed<TaskModel[]>(() => {
+    const byId = this.store.taskMapById();
+    const out: TaskModel[] = [];
+    for (const tid of this.qTaskIds()) {
+      const t = byId[tid];
+      if (t) {
+        out.push(t);
+      }
+    }
+    return out;
+  });
+
+  readonly canSubmitNewQuestion = computed<boolean>(() => {
+    if (!this.qTitle().trim()) {
+      return false;
+    }
+    if (this.qAnswerMode() !== 'text') {
+      const nonEmptyCount = this.qOptions().filter((o) => o.label.trim().length > 0).length;
+      return nonEmptyCount >= 2;
+    }
+    return true;
   });
 
   private lastDialog: ActiveDialogType = null;
@@ -886,8 +1054,15 @@ export class DialogsComponent {
             : '';
         this.qProjectId.set(resolvedProj);
         this.qObjectiveId.set(validObj);
-        this.qTaskId.set(validTask);
+        this.qTaskIds.set(validTask ? [validTask] : []);
         this.qPriorityRank.set(2);
+        this.qAnswerMode.set('single_select');
+        this.qOptions.set([
+          { id: '', label: '', description: '', recommended: false },
+          { id: '', label: '', description: '', recommended: false },
+        ]);
+        this.qAllowCustomAnswer.set(true);
+        this.qDuplicateWarning.set(null);
         this.qTitle.set('');
         this.qContext.set('');
       }
@@ -964,15 +1139,69 @@ export class DialogsComponent {
         this.qObjectiveId.set('');
       }
     }
-    const currentTaskId = this.qTaskId();
-    if (currentTaskId) {
-      const stillMatchesTask = this.store
-        .workspaceTasks()
-        .some((t) => t.id === currentTaskId && t.projectId === projectId);
-      if (!stillMatchesTask) {
-        this.qTaskId.set('');
-      }
+    const validIds = this.qTaskIds().filter((tid) =>
+      this.store.workspaceTasks().some((t) => t.id === tid && t.projectId === projectId),
+    );
+    this.qTaskIds.set(validIds);
+  }
+
+  onQuestionTitleChange(value: string): void {
+    this.qTitle.set(value);
+    if (this.qDuplicateWarning()) {
+      this.qDuplicateWarning.set(null);
     }
+  }
+
+  onQuestionAnswerModeChange(mode: QuestionAnswerMode): void {
+    this.qAnswerMode.set(mode);
+    if (mode !== 'text' && this.qOptions().length < 2) {
+      this.qOptions.set([
+        { id: '', label: '', description: '', recommended: false },
+        { id: '', label: '', description: '', recommended: false },
+      ]);
+    }
+  }
+
+  addQuestionTask(taskId: string): void {
+    if (!taskId) {
+      return;
+    }
+    const cur = this.qTaskIds();
+    if (!cur.includes(taskId)) {
+      this.qTaskIds.set([...cur, taskId]);
+    }
+  }
+
+  removeQuestionTask(taskId: string): void {
+    this.qTaskIds.set(this.qTaskIds().filter((id) => id !== taskId));
+  }
+
+  addQuestionOption(): void {
+    const cur = this.qOptions();
+    if (cur.length >= 12) {
+      return;
+    }
+    this.qOptions.set([...cur, { id: '', label: '', description: '', recommended: false }]);
+  }
+
+  removeQuestionOption(index: number): void {
+    const cur = this.qOptions();
+    if (cur.length <= 2) {
+      return;
+    }
+    this.qOptions.set(cur.filter((_, i) => i !== index));
+  }
+
+  updateQuestionOption(index: number, field: 'label' | 'description', value: string): void {
+    this.qOptions.set(
+      this.qOptions().map((opt, i) => (i === index ? { ...opt, [field]: value } : opt)),
+    );
+  }
+
+  toggleQuestionOptionRecommended(index: number): void {
+    this.qOptions.set(
+      this.qOptions().map((opt, i) => (i === index ? { ...opt, recommended: !opt.recommended } : opt)),
+    );
   }
 
   onQuestionPriorityChange(raw: number | string): void {
@@ -1077,25 +1306,56 @@ export class DialogsComponent {
     });
   }
 
-  submitNewQuestion(): void {
+  submitNewQuestion(force = false): void {
     const title = this.qTitle().trim();
-    if (!title) {
+    if (!title || !this.canSubmitNewQuestion()) {
       return;
     }
+    const mode = this.qAnswerMode();
+    const cleanedOptions: QuestionOptionModel[] =
+      mode === 'text'
+        ? []
+        : this.qOptions()
+            .filter((o) => o.label.trim().length > 0)
+            .map((o) => ({
+              id: o.id.trim(),
+              label: o.label.trim(),
+              description: o.description.trim(),
+              recommended: o.recommended,
+            }));
+    const taskIds = this.qTaskIds();
     this.store.createQuestion({
       payload: {
         projectId: this.store.activeProjectId() || this.qProjectId() || undefined,
         objectiveId: this.qObjectiveId() || undefined,
-        taskId: this.qTaskId() || undefined,
+        taskId: taskIds[0] || undefined,
+        taskIds,
         title,
         context: this.qContext(),
         priorityRank: this.qPriorityRank(),
+        answerMode: mode,
+        options: cleanedOptions,
+        allowCustomAnswer: mode === 'text' ? true : this.qAllowCustomAnswer(),
+        force,
       },
       onSuccess: () => {
         this.qTitle.set('');
         this.qContext.set('');
+        this.qTaskIds.set([]);
         this.qPriorityRank.set(2);
+        this.qAnswerMode.set('single_select');
+        this.qOptions.set([
+          { id: '', label: '', description: '', recommended: false },
+          { id: '', label: '', description: '', recommended: false },
+        ]);
+        this.qAllowCustomAnswer.set(true);
+        this.qDuplicateWarning.set(null);
         this.close.emit();
+      },
+      onError: (msg) => {
+        if (msg.toLowerCase().includes('similar question')) {
+          this.qDuplicateWarning.set(msg);
+        }
       },
     });
   }

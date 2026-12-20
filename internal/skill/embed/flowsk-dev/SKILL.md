@@ -13,7 +13,7 @@ description: Validate composed goal blueprints, acquire exclusive claim leases, 
 ## 2. Flowsk MCP Interface (Primary)
 Always use the **`flowsk` MCP server** tools before falling back to the CLI:
 1. `flowsk_digest` — Inspect project state counts, active peer leases, ready queue, and blockers in one low-token call.
-2. `flowsk_search` — Filter ready/leased tasks or SDK docs (`state:ready is:unclaimed`, `obj:<goal-slug>`, `ext:CU-869abc`, `type:sdk`).
+2. `flowsk_search` — Filter ready/leased tasks, existing questions, or SDK docs (`type:questions status:open token`, `state:ready is:unclaimed`, `obj:<goal-slug>`, `ext:CU-869abc`, `type:sdk`).
 3. `flowsk_execute` — Run ES6 JavaScript against the `flowsk` SDK in **one atomic ACID transaction**:
    ```js
    // 1. Download the entire composed Goal blueprint + answered/open questions in one call:
@@ -28,11 +28,17 @@ Always use the **`flowsk` MCP server** tools before falling back to the CLI:
    // return flowsk.tasks.next({ claim: true, ttlSeconds: 1800 });
    ```
    ```js
-   // 3. Log a spec ambiguity/gap without mutating task.markdown:
+   // 3. Search-Before-Ask, reuse/link, or log ONE compact structured question:
+   const hits = flowsk.questions.search("token rotation grace");
+   if (hits.length > 0) return flowsk.questions.linkTask(hits[0].key, "CORE-12");
    return flowsk.questions.ask({
-     title: "Clarify token rotation grace window",
-     context: "CORE-12 spec omits whether old refresh tokens expire immediately or after 60s.",
-     task: "CORE-12",
+     title: "Refresh token rotation grace window?",
+     mode: "single_select",
+     options: [
+       { id: "60s", label: "60s sliding grace", description: "Prevents concurrent tab logouts", recommended: true },
+       { id: "0s", label: "Immediate revoke", description: "Strictest single-use security" }
+     ],
+     tasks: ["CORE-12"],
      objective: "auth-session-hardening"
    });
    ```
@@ -71,6 +77,15 @@ Always use the **`flowsk` MCP server** tools before falling back to the CLI:
 
 ### Step 5 — Clean Handoff on Blockers or Early Stop
 - If an external impediment or mid-flight plan flaw blocks completion, record context via `flowsk.tasks.comment("<KEY>", "<impediment details>", "blocker")` (and `flowsk.questions.ask({ title, context, task: "<KEY>", objective: "<goal-slug>" })` if a spec decision is missing), then release the lease cleanly (`flowsk.tasks.release("<KEY>", { state: "in_progress", note: "<handoff>" })` or `state: "blocked"` for external impediments) and report to the user.
+
+### Clarification Question Discipline (Zero Duplicates, Zero Preambles)
+- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open` AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
+- **Reuse & Link — Zero Duplicates**:
+  - If an **answered** question already settles the topic, apply that decision directly — do NOT ask again.
+  - If an **open** question already covers the topic, attach the current task via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")` instead of opening a duplicate.
+  - Pass `tasks: ["KEY-1", "KEY-2"]` when a new question spans multiple tasks. The server enforces a soft duplicate guard (`ErrConflict`) listing similar questions unless `force: true` is passed for a genuinely distinct decision.
+- **Compact, Precise, Zero Preambles**: One decision per question; single-sentence `title` (no filler or `"Covers TASK-1..."` preambles); omit `context` unless needed (max 2–4 terse factual bullets like `file:symbol`, never restate options).
+- **Structured Answer Modes by Default**: Default to `mode: "single_select"` (option box) or `mode: "multi_select"` (checkboxes) with 2–6 concise `options: [{ id, label, description?, recommended? }]`; reserve `mode: "text"` strictly for genuinely open-ended answers.
 
 ## 4. CLI Fallback Reference
 ```sh
