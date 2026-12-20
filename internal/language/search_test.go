@@ -135,9 +135,12 @@ func TestCodeModeSDKCatalogAndSpecCompleteness(t *testing.T) {
 		"flowsk.tasks.deleteDoc",
 		"flowsk.questions.ask",
 		"flowsk.questions.create",
+		"flowsk.questions.search",
 		"flowsk.questions.get",
 		"flowsk.questions.list",
 		"flowsk.questions.update",
+		"flowsk.questions.linkTask",
+		"flowsk.questions.unlinkTask",
 		"flowsk.questions.answer",
 		"flowsk.questions.reopen",
 		"flowsk.questions.dismiss",
@@ -200,9 +203,12 @@ func TestSearchCodeModeSDK_QuestionsDiscovery(t *testing.T) {
 	for _, want := range []string{
 		"flowsk.questions.ask",
 		"flowsk.questions.create",
+		"flowsk.questions.search",
 		"flowsk.questions.get",
 		"flowsk.questions.list",
 		"flowsk.questions.update",
+		"flowsk.questions.linkTask",
+		"flowsk.questions.unlinkTask",
 		"flowsk.questions.answer",
 		"flowsk.questions.reopen",
 		"flowsk.questions.dismiss",
@@ -211,6 +217,25 @@ func TestSearchCodeModeSDK_QuestionsDiscovery(t *testing.T) {
 		if !hitNames[want] {
 			t.Errorf("SearchCodeModeSDK(\"questions\") missing %q", want)
 		}
+	}
+
+	qType := language.ParseSearchQuery("type:questions status:open,answered task:FLW-12 obj:auth-v2 token rotation")
+	if qType.Scope != language.SearchScopeQuestions {
+		t.Fatalf("expected SearchScopeQuestions, got %q", qType.Scope)
+	}
+	if !slices.Equal(qType.QuestionStatuses, []string{"open", "answered"}) {
+		t.Fatalf("expected QuestionStatuses [open answered], got %v", qType.QuestionStatuses)
+	}
+	if qType.Task != "FLW-12" || qType.Objective != "auth-v2" {
+		t.Fatalf("expected task=FLW-12 objective=auth-v2, got task=%q obj=%q", qType.Task, qType.Objective)
+	}
+	if !slices.Equal(qType.Terms, []string{"token", "rotation"}) {
+		t.Fatalf("expected Terms [token rotation], got %v", qType.Terms)
+	}
+
+	qShort := language.ParseSearchQuery("type:q status:dismissed legacy")
+	if qShort.Scope != language.SearchScopeQuestions || !slices.Equal(qShort.QuestionStatuses, []string{"dismissed"}) {
+		t.Fatalf("unexpected short type:q parse: %+v", qShort)
 	}
 
 	reopenHits := language.SearchCodeModeSDK("reopen")

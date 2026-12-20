@@ -592,10 +592,33 @@ func writeBundleQuestionMeta(b *strings.Builder, q question.Question, objSlugByI
 			parts = append(parts, fmt.Sprintf("**Goal**: `%s`", slug))
 		}
 	}
-	if q.TaskID != nil && *q.TaskID != uuid.Nil {
-		if key := taskKeyByID[*q.TaskID]; key != "" {
-			parts = append(parts, fmt.Sprintf("**Task**: `%s`", key))
+	var taskKeys []string
+	seen := make(map[uuid.UUID]struct{}, len(q.TaskIDs)+1)
+	addTask := func(tid uuid.UUID) {
+		if tid == uuid.Nil {
+			return
 		}
+		if _, dup := seen[tid]; dup {
+			return
+		}
+		seen[tid] = struct{}{}
+		if key := taskKeyByID[tid]; key != "" {
+			taskKeys = append(taskKeys, fmt.Sprintf("`%s`", key))
+		}
+	}
+	for _, tid := range q.TaskIDs {
+		addTask(tid)
+	}
+	if len(taskKeys) == 0 && q.TaskID != nil {
+		addTask(*q.TaskID)
+	}
+	if len(taskKeys) == 1 {
+		parts = append(parts, fmt.Sprintf("**Task**: %s", taskKeys[0]))
+	} else if len(taskKeys) > 1 {
+		parts = append(parts, fmt.Sprintf("**Tasks**: %s", strings.Join(taskKeys, ", ")))
+	}
+	if q.AnswerMode == question.AnswerModeSingleSelect || q.AnswerMode == question.AnswerModeMultiSelect {
+		parts = append(parts, fmt.Sprintf("**Mode**: `%s`", q.AnswerMode))
 	}
 	if q.Status == question.StatusAnswered && q.AnsweredAt != nil && !q.AnsweredAt.IsZero() {
 		parts = append(parts, fmt.Sprintf("**Answered**: `%s`", q.AnsweredAt.UTC().Format(time.RFC3339)))
@@ -603,6 +626,38 @@ func writeBundleQuestionMeta(b *strings.Builder, q question.Question, objSlugByI
 	if len(parts) > 0 {
 		fmt.Fprintf(b, "- %s\n\n", strings.Join(parts, " | "))
 	}
+}
+
+func writeBundleQuestionOptions(b *strings.Builder, q question.Question) {
+	if len(q.Options) == 0 {
+		return
+	}
+	selSet := make(map[string]struct{}, len(q.SelectedOptionIDs))
+	for _, sid := range q.SelectedOptionIDs {
+		selSet[strings.ToLower(strings.TrimSpace(sid))] = struct{}{}
+	}
+	for _, opt := range q.Options {
+		_, selected := selSet[strings.ToLower(strings.TrimSpace(opt.ID))]
+		marker := "( )"
+		if q.AnswerMode == question.AnswerModeMultiSelect {
+			marker = "[ ]"
+			if selected {
+				marker = "[x]"
+			}
+		} else if selected {
+			marker = "(x)"
+		}
+		rec := ""
+		if opt.Recommended {
+			rec = " *(recommended)*"
+		}
+		desc := ""
+		if strings.TrimSpace(opt.Description) != "" {
+			desc = " — " + strings.TrimSpace(opt.Description)
+		}
+		fmt.Fprintf(b, "- %s `%s` **%s**%s%s\n", marker, opt.ID, strings.TrimSpace(opt.Label), rec, desc)
+	}
+	b.WriteString("\n")
 }
 
 func writeBundleQuestionsSections(
@@ -620,6 +675,7 @@ func writeBundleQuestionsSections(
 			if ctx := strings.TrimSpace(q.Context); ctx != "" {
 				fmt.Fprintf(b, "%s\n\n", ctx)
 			}
+			writeBundleQuestionOptions(b, q)
 		}
 	}
 	if len(answeredQ) > 0 {
@@ -630,6 +686,7 @@ func writeBundleQuestionsSections(
 			if ctx := strings.TrimSpace(q.Context); ctx != "" {
 				fmt.Fprintf(b, "**Context:**\n\n%s\n\n", ctx)
 			}
+			writeBundleQuestionOptions(b, q)
 			if ans := strings.TrimSpace(q.Answer); ans != "" {
 				fmt.Fprintf(b, "**Answer / Decision:**\n\n%s\n\n", ans)
 			}

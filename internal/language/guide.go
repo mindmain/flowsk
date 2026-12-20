@@ -218,9 +218,9 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
 	"4. **External Tracker Sync (`externalId`)**: Link ClickUp, Linear, Jira, or GitHub tickets deterministically per project via `flowsk.tasks.upsertExternal`, `flowsk.tasks.getByExternal`, and `ext:<id>` search filters.\n\n" +
 	"---\n\n" +
 	"## 1. Search Qualifiers (`flowsk_search` / `flowsk search`)\n" +
-	"- **State filters**: `state:done`, `state:in_progress`, `state:todo`, `state:review`, `state:blocked`, `state:archived`, `is:open`, `is:done`, `is:claimed`, `is:unclaimed`, `is:blocked`, `is:archived`, `is:md`\n" +
-	"- **Metadata**: `#tag` / `label:rpc`, `@actor` / `assignee:claude`, `obj:v1`, `parent:FLW-1`, `ext:CU-869abc`, `prio:urgent|high|medium|low`\n" +
-	"- **SDK discovery**: `scope=\"sdk\"` or `type:sdk claim` (lists matching `flowsk.*` JavaScript methods)\n\n" +
+	"- **State filters**: `state:done`, `state:in_progress`, `state:todo`, `state:review`, `state:blocked`, `state:archived`, `status:open|answered|dismissed`, `is:open`, `is:done`, `is:claimed`, `is:unclaimed`, `is:blocked`, `is:archived`, `is:md`\n" +
+	"- **Metadata**: `#tag` / `label:rpc`, `@actor` / `assignee:claude`, `obj:v1`, `parent:FLW-1`, `task:FLW-1`, `ext:CU-869abc`, `prio:urgent|high|medium|low`\n" +
+	"- **Entity scope**: `type:questions` (`scope=\"questions\"` checks open & answered clarification questions via FTS5/GIN), `type:tasks`, `type:goals`, `type:sdk`\n\n" +
 	"---\n\n" +
 	"## 2. JavaScript SDK Syntax & Verbs (`flowsk_execute` / `flowsk code`)\n\n" +
 	"```ts\n" +
@@ -326,20 +326,37 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
   questions: {
     ask(in: {
       title: string;
-      context?: string;
+      context?: string; // Keep ultra-compact (0-4 factual bullets, NO prose preambles)
+      mode?: "text" | "single_select" | "multi_select";
+      options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>;
+      allowCustom?: boolean; // default true
       priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low";
       project?: string;
       objective?: string;
       task?: string;
+      tasks?: string[]; // Attach multiple tasks to one shared question
+      force?: boolean; // Bypass soft duplicate check only when truly distinct
     }): Question;
     create(in: {
       title: string;
       context?: string;
+      mode?: "text" | "single_select" | "multi_select";
+      options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>;
+      allowCustom?: boolean;
       priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low";
       project?: string;
       objective?: string;
       task?: string;
+      tasks?: string[];
+      force?: boolean;
     }): Question;
+    search(query: string, opts?: {
+      project?: string;
+      objective?: string;
+      task?: string;
+      status?: "open" | "answered" | "dismissed";
+      limit?: number;
+    }): Question[];
     get(idOrKey: string): Question;
     list(filter?: {
       project?: string;
@@ -354,9 +371,17 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       context?: string;
       priority?: number | string;
       objective?: string | null; // "" or null clears objective link
-      task?: string | null; // "" or null clears task link
+      task?: string | null; // "" or null clears task link(s)
+      tasks?: string[];
+      addTasks?: string[];
+      removeTasks?: string[];
+      mode?: "text" | "single_select" | "multi_select";
+      options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>;
+      allowCustom?: boolean;
     }): Question;
-    answer(idOrKey: string, answer: string): Question;
+    linkTask(idOrKey: string, taskOrTasks: string | string[]): Question;
+    unlinkTask(idOrKey: string, taskOrTasks: string | string[]): Question;
+    answer(idOrKey: string, answer: string | { selected?: string | string[]; selectedOptionIds?: string[]; answer?: string; note?: string }): Question;
     reopen(idOrKey: string, note?: string): Question;
     dismiss(idOrKey: string, reason?: string): Question;
     delete(idOrKey: string): { id: string; key: string; identifier: string; deleted: boolean };
@@ -375,8 +400,8 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
 };
 // Task & TaskDetail expose externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, externalUpstreamDrifted, markdown (when hasMarkdownDoc is true), and lastSignalAt.
 // TrackerConnection returns redacted metadata only (hasApiToken, apiTokenHint) and NEVER exposes raw API tokens; outer dry_run: true forces flowsk.integrations.sync({ dryRun: true }).
-// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, title, context, status ("open" | "answered" | "dismissed"), priority (0..4), answer, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
-// Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).` + "\n```\n\n---\n\n## 3. Multi-Step Atomic JavaScript Recipes & Examples\n\n### Plan a Goal with Self-Contained Task `.md` Specifications (`flowsk-plan`)\n```js\nconst goal = flowsk.goals.create({\n  title: \"Ship Storage & MCP v1\",\n  slug: \"storage-mcp-v1\",\n  priority: \"urgent\",\n  targetDate: \"2026-12-31\",\n  successCriteria: [\"Zero lock contention under -race\", \"Cross-tenant isolation verified\"]\n});\nconst t1 = flowsk.tasks.create({\n  title: \"Implement SQLite WAL pool & Goose runner\",\n  objective: goal.slug,\n  priority: \"urgent\",\n  tags: [\"db\", \"golang\"],\n  markdown: \"# SQLite WAL & Goose\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/sqlite/...`\"\n});\nconst t2 = flowsk.tasks.create({\n  title: \"Add cross-tenant isolation integration tests\",\n  objective: goal.slug,\n  priority: \"high\",\n  dependsOn: [t1.key],\n  markdown: \"# Cross-Tenant Isolation Tests\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter_test.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/...`\"\n});\nreturn flowsk.goals.bundle(goal.slug).markdown;\n```\n\n### Validate Goal Blueprint, Claim Ready Task & Complete (`flowsk-dev`)\n```js\n// 1. Download composed Goal blueprint (charter + criteria + DAG + all task .md specs) before coding:\nconst blueprint = flowsk.goals.bundle(\"storage-mcp-v1\");\n// 2. Claim ready task (returns TaskDetail with inline `markdown`):\nconst active = flowsk.tasks.claim(\"FLW-1\", 1800);\nreturn { blueprintMarkdown: blueprint.markdown, taskSpec: active.markdown };\n```\n\n### Ask, Inspect & Resolve Clarification Questions (`flowsk.questions.*`)\n```js\nconst q = flowsk.questions.ask({\n  title: \"Clarify refresh token grace window\",\n  context: \"Spec does not specify whether old refresh tokens expire immediately on rotation.\",\n  objective: \"storage-mcp-v1\",\n  task: \"FLW-1\",\n  priority: \"urgent\"\n});\nconst open = flowsk.questions.list({ objective: \"storage-mcp-v1\", status: \"open\" });\nflowsk.questions.answer(q.key, \"Expire previous refresh tokens after a 60s clock-skew grace window.\");\nreturn { askedKey: q.key, openBeforeAnswer: open.length, blueprint: flowsk.goals.bundle(\"storage-mcp-v1\").markdown };\n```\n"
+// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
+// Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).` + "\n```\n\n---\n\n## 3. Multi-Step Atomic JavaScript Recipes & Examples\n\n### Plan a Goal with Self-Contained Task `.md` Specifications (`flowsk-plan`)\n```js\nconst goal = flowsk.goals.create({\n  title: \"Ship Storage & MCP v1\",\n  slug: \"storage-mcp-v1\",\n  priority: \"urgent\",\n  targetDate: \"2026-12-31\",\n  successCriteria: [\"Zero lock contention under -race\", \"Cross-tenant isolation verified\"]\n});\nconst t1 = flowsk.tasks.create({\n  title: \"Implement SQLite WAL pool & Goose runner\",\n  objective: goal.slug,\n  priority: \"urgent\",\n  tags: [\"db\", \"golang\"],\n  markdown: \"# SQLite WAL & Goose\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/sqlite/...`\"\n});\nconst t2 = flowsk.tasks.create({\n  title: \"Add cross-tenant isolation integration tests\",\n  objective: goal.slug,\n  priority: \"high\",\n  dependsOn: [t1.key],\n  markdown: \"# Cross-Tenant Isolation Tests\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter_test.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/...`\"\n});\nreturn flowsk.goals.bundle(goal.slug).markdown;\n```\n\n### Validate Goal Blueprint, Claim Ready Task & Complete (`flowsk-dev`)\n```js\n// 1. Download composed Goal blueprint (charter + criteria + DAG + all task .md specs) before coding:\nconst blueprint = flowsk.goals.bundle(\"storage-mcp-v1\");\n// 2. Claim ready task (returns TaskDetail with inline `markdown`):\nconst active = flowsk.tasks.claim(\"FLW-1\", 1800);\nreturn { blueprintMarkdown: blueprint.markdown, taskSpec: active.markdown };\n```\n\n### Search-Before-Ask, Link & Structured Option Questions (`flowsk.questions.*`)\n```js\n// 1. ALWAYS search project-wide questions (open + answered) before asking:\nconst existing = flowsk.questions.search(\"refresh token grace\");\nif (existing.length > 0) {\n  // Reuse open question by attaching this task instead of creating a duplicate:\n  return flowsk.questions.linkTask(existing[0].key, \"FLW-2\");\n}\n// 2. Ask ONE compact decision with option box (zero preambles):\nconst q = flowsk.questions.ask({\n  title: \"Refresh token rotation grace window?\",\n  mode: \"single_select\",\n  options: [\n    { id: \"60s\", label: \"60s grace window\", description: \"Handles parallel tabs\", recommended: true },\n    { id: \"immediate\", label: \"Immediate expiry\", description: \"Strictest revocation\" }\n  ],\n  objective: \"storage-mcp-v1\",\n  tasks: [\"FLW-1\", \"FLW-2\"],\n  priority: \"urgent\"\n});\nreturn flowsk.questions.answer(q.key, { selected: \"60s\" });\n```\n"
 
 var defaultExamples = []Example{
 	{

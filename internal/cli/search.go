@@ -16,24 +16,27 @@ import (
 type searchCommandDeps interface {
 	ObjectiveDependency
 	TaskDependency
+	QuestionDependency
 	LocalPathDependency
 	FormatterDependency
 }
 
 // newSearchCommand constructs `flowsk search [query...]` (aliases: `find`, `s`)
 // supporting GitHub/Linear-style filters (`state:done`, `state:in_progress`,
-// `is:open`, `is:blocked`, `#tag`, `@actor`, free text) plus `--type sdk` to
-// inspect `flowsk.*` Code Mode JavaScript methods.
+// `status:open`, `task:CORE-1`, `is:open`, `is:blocked`, `#tag`, `@actor`, free text)
+// plus `--type questions|tasks|goals|sdk`.
 func newSearchCommand(opts *GlobalOptions, deps searchCommandDeps) *cobra.Command {
 	var (
 		objectives ObjectiveClient
 		tasks      TaskClient
+		questions  QuestionClient
 		localPaths LocalPathRegistry
 		formatter  OutputFormatter
 	)
 	if deps != nil {
 		objectives = deps.ObjectiveClient()
 		tasks = deps.TaskClient()
+		questions = deps.QuestionClient()
 		localPaths = deps.LocalPathRegistry()
 		formatter = deps.OutputFormatter()
 	}
@@ -102,9 +105,9 @@ natural GitHub/Linear-style filters and free-text keywords:
 					Scope:      "sdk",
 					SDKMethods: sdkOut,
 				})
-			case "all", "tasks", "task", "goals", "goal", "objectives":
+			case "all", "tasks", "task", "goals", "goal", "objectives", "questions", "question", "q":
 			default:
-				return fmt.Errorf("invalid --type %q: must be all, tasks, goals, or sdk", scopeFlag)
+				return fmt.Errorf("invalid --type %q: must be all, tasks, goals, questions, or sdk", scopeFlag)
 			}
 
 			effState, stateErr := resolveExclusiveStateFilter(stateFlag, onlyDone, onlyInProg, onlyTodo, false)
@@ -127,6 +130,8 @@ natural GitHub/Linear-style filters and free-text keywords:
 				normScope = "tasks"
 			case "goals", "goal", "objectives":
 				normScope = "goals"
+			case "questions", "question", "q":
+				normScope = "questions"
 			}
 
 			out := SearchView{
@@ -153,7 +158,7 @@ natural GitHub/Linear-style filters and free-text keywords:
 				out.Tasks = tRes.Items
 			}
 
-			if (normScope == "all" && effState == "" && !onlyBlock && len(labelFlags) == 0 && len(parsed.Statuses) == 0 && len(parsed.Tags) == 0) || normScope == "goals" {
+			if (normScope == "all" && effState == "" && !onlyBlock && len(labelFlags) == 0 && !parsed.HasTaskOnlyStatus && len(parsed.Tags) == 0) || normScope == "goals" {
 				oRes, oErr := objectives.ListObjectives(ctx, ListObjectivesInput{
 					Workspace: ws,
 					Project:   proj,
@@ -169,12 +174,49 @@ natural GitHub/Linear-style filters and free-text keywords:
 				}
 			}
 
+			if questions != nil && (normScope == "questions" || (normScope == "all" && effState == "" && !onlyBlock && len(labelFlags) == 0 && !parsed.HasTaskOnlyStatus && len(parsed.Tags) == 0 && parsed.Blocked == nil && parsed.Claimed == nil && parsed.ExternalID == "" && parsed.Parent == "" && parsed.HasMarkdownDoc == nil && parsed.Actor == "")) {
+				qStatus := ""
+				if len(parsed.QuestionStatuses) == 1 {
+					qStatus = parsed.QuestionStatuses[0]
+				}
+				qRes, qErr := questions.ListQuestions(ctx, ListQuestionsInput{
+					Workspace: ws,
+					Project:   proj,
+					Objective: firstNonEmptyCLI(strings.TrimSpace(objFlag), parsed.Objective),
+					Task:      parsed.Task,
+					Status:    qStatus,
+					Query:     strings.Join(parsed.Terms, " "),
+					Limit:     limit,
+				})
+				if qErr != nil {
+					return qErr
+				}
+				for _, q := range qRes.Items {
+					if len(parsed.QuestionStatuses) > 1 {
+						matched := false
+						for _, st := range parsed.QuestionStatuses {
+							if strings.EqualFold(st, q.Status) {
+								matched = true
+								break
+							}
+						}
+						if !matched {
+							continue
+						}
+					}
+					if parsed.Priority != nil && q.Priority != int(*parsed.Priority) {
+						continue
+					}
+					out.Questions = append(out.Questions, q)
+				}
+			}
+
 			return renderPayload(cmd.OutOrStdout(), formatter, opts, out)
 		},
 	}
 
 	flags := cmd.Flags()
-	flags.StringVar(&scopeFlag, "type", "", "Search domain: all|tasks|goals|sdk")
+	flags.StringVar(&scopeFlag, "type", "", "Search domain: all|tasks|goals|questions|sdk")
 	flags.StringVar(&stateFlag, "state", "", "Filter tasks by state (done, in_progress, todo, review, blocked, backlog)")
 	flags.BoolVar(&onlyDone, "done", false, "Show only completed (Done) tasks")
 	flags.BoolVar(&onlyInProg, "in-progress", false, "Show only In Progress tasks")

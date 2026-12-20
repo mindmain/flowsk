@@ -26,6 +26,9 @@ const (
 	// SearchScopeGoals restricts search results to strategic objectives/goals.
 	SearchScopeGoals SearchScope = "goals"
 
+	// SearchScopeQuestions restricts search results to clarification questions.
+	SearchScopeQuestions SearchScope = "questions"
+
 	// SearchScopeSDK searches the Flowsk Code Mode JavaScript SDK method catalog
 	// (Cloudflare Code Mode progressive discovery).
 	SearchScopeSDK SearchScope = "sdk"
@@ -38,11 +41,17 @@ type SearchQuery struct {
 	// Raw preserves the original query string passed by the caller.
 	Raw string
 
-	// Scope selects whether to search tasks, goals, SDK methods, or all entities.
+	// Scope selects whether to search tasks, goals, questions, SDK methods, or all entities.
 	Scope SearchScope
 
 	// Statuses restricts tasks to one or more canonical workflow states.
 	Statuses []task.Status
+
+	// QuestionStatuses restricts questions to one or more lifecycle statuses ("open", "answered", "dismissed").
+	QuestionStatuses []string
+
+	// HasTaskOnlyStatus reports whether a task-only state filter (done, in_progress, todo, blocked, etc.) was specified.
+	HasTaskOnlyStatus bool
 
 	// Tags requires all listed capability tags/labels to be present on a task.
 	Tags []string
@@ -50,8 +59,11 @@ type SearchQuery struct {
 	// Actor filters tasks by active lease holder or assignee handle.
 	Actor string
 
-	// Objective filters tasks or objectives by objective slug, key, or UUID.
+	// Objective filters tasks, objectives, or questions by objective slug, key, or UUID.
 	Objective string
+
+	// Task filters questions by linked task key or UUID.
+	Task string
 
 	// Parent filters tasks by parent task key or UUID.
 	Parent string
@@ -258,12 +270,15 @@ declare const flowsk: {
     deleteDoc(keyOrId: string): TaskDetail;
   };
   questions: {
-    ask(in: { title: string; context?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string }): Question;
-    create(in: { title: string; context?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string }): Question;
+    ask(in: { title: string; context?: string; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string; tasks?: string[]; force?: boolean }): Question;
+    create(in: { title: string; context?: string; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string; tasks?: string[]; force?: boolean }): Question;
+    search(query: string, opts?: { project?: string; objective?: string; task?: string; status?: "open" | "answered" | "dismissed"; limit?: number }): Question[];
     get(idOrKey: string): Question;
     list(filter?: { project?: string; objective?: string; task?: string; status?: "open" | "answered" | "dismissed"; query?: string; limit?: number }): Question[];
-    update(idOrKey: string, patch: { title?: string; context?: string; priority?: number | string; objective?: string | null; task?: string | null }): Question;
-    answer(idOrKey: string, answer: string): Question;
+    update(idOrKey: string, patch: { title?: string; context?: string; priority?: number | string; objective?: string | null; task?: string | null; tasks?: string[]; addTasks?: string[]; removeTasks?: string[]; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean }): Question;
+    linkTask(idOrKey: string, taskOrTasks: string | string[]): Question;
+    unlinkTask(idOrKey: string, taskOrTasks: string | string[]): Question;
+    answer(idOrKey: string, answerOrInput: string | { selected?: string | string[]; selectedOptionIds?: string[]; answer?: string; note?: string }): Question;
     reopen(idOrKey: string, note?: string): Question;
     dismiss(idOrKey: string, reason?: string): Question;
     delete(idOrKey: string): { id: string; key: string; identifier: string; deleted: boolean };
@@ -281,7 +296,7 @@ declare const flowsk: {
   };
 };
 // Task & TaskDetail expose externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, and externalUpstreamDrifted.
-// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, title, context, status ("open" | "answered" | "dismissed"), priority (0..4), answer, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
+// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
 // Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).`
 }
 
@@ -558,16 +573,23 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 		{
 			Name:      "flowsk.questions.ask",
 			Category:  "questions",
-			Signature: "flowsk.questions.ask({ title, context?, priority?, project?, objective?, task? }): Question",
-			Summary:   "Opens a clarification question (minting PREFIX-Q<N>) optionally linked to a strategic goal and/or task inside the active transaction.",
-			Example:   `const q = flowsk.questions.ask({ title: "Clarify token TTL", objective: "auth-v1", task: "FLW-1", priority: "urgent" });`,
+			Signature: "flowsk.questions.ask({ title, context?, mode?, options?, allowCustom?, priority?, project?, objective?, task?, tasks?, force? }): Question",
+			Summary:   "Opens a compact clarification question (rejecting near-duplicates unless force=true), optionally linking multiple tasks and using single_select/multi_select option modes.",
+			Example:   `const q = flowsk.questions.ask({ title: "Token rotation grace window?", mode: "single_select", options: [{ label: "60s grace", recommended: true }, { label: "Immediate expiry" }], objective: "auth-v1", tasks: ["FLW-1", "FLW-2"] });`,
 		},
 		{
 			Name:      "flowsk.questions.create",
 			Category:  "questions",
-			Signature: "flowsk.questions.create({ title, context?, priority?, project?, objective?, task? }): Question",
+			Signature: "flowsk.questions.create({ title, context?, mode?, options?, allowCustom?, priority?, project?, objective?, task?, tasks?, force? }): Question",
 			Summary:   "Alias for flowsk.questions.ask that opens a new project-scoped clarification question.",
-			Example:   `const q = flowsk.questions.create({ title: "Choose retry backoff strategy", context: "Exponential vs jittered" });`,
+			Example:   `const q = flowsk.questions.create({ title: "Choose retry backoff", mode: "single_select", options: ["Exponential", "Linear"] });`,
+		},
+		{
+			Name:      "flowsk.questions.search",
+			Category:  "questions",
+			Signature: "flowsk.questions.search(query: string, opts?: { project?, objective?, task?, status?, limit? }): Question[]",
+			Summary:   "Runs full-text search (FTS5/GIN) across open, answered, and dismissed questions to avoid duplicates before asking.",
+			Example:   `return flowsk.questions.search("token rotation");`,
 		},
 		{
 			Name:      "flowsk.questions.get",
@@ -586,16 +608,30 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 		{
 			Name:      "flowsk.questions.update",
 			Category:  "questions",
-			Signature: "flowsk.questions.update(idOrKey: string, { title?, context?, priority?, objective?: string | null, task?: string | null }): Question",
-			Summary:   "Applies partial metadata updates or attaches/clears objective and task links on a non-dismissed question.",
-			Example:   `flowsk.questions.update("FLW-Q1", { priority: "high", task: null });`,
+			Signature: "flowsk.questions.update(idOrKey: string, { title?, context?, priority?, objective?: string | null, task?: string | null, tasks?, addTasks?, removeTasks?, mode?, options?, allowCustom? }): Question",
+			Summary:   "Applies partial metadata, multi-task link, or option/mode updates on a non-dismissed question (mode/options require open status).",
+			Example:   `flowsk.questions.update("FLW-Q1", { priority: "high", addTasks: ["FLW-3"] });`,
+		},
+		{
+			Name:      "flowsk.questions.linkTask",
+			Category:  "questions",
+			Signature: "flowsk.questions.linkTask(idOrKey: string, taskOrTasks: string | string[]): Question",
+			Summary:   "Attaches one or more additional tasks to an existing shared question instead of opening a duplicate.",
+			Example:   `flowsk.questions.linkTask("FLW-Q1", ["FLW-2", "FLW-3"]);`,
+		},
+		{
+			Name:      "flowsk.questions.unlinkTask",
+			Category:  "questions",
+			Signature: "flowsk.questions.unlinkTask(idOrKey: string, taskOrTasks: string | string[]): Question",
+			Summary:   "Detaches one or more tasks from a shared question without deleting the question.",
+			Example:   `flowsk.questions.unlinkTask("FLW-Q1", "FLW-3");`,
 		},
 		{
 			Name:      "flowsk.questions.answer",
 			Category:  "questions",
-			Signature: "flowsk.questions.answer(idOrKey: string, answer: string): Question",
-			Summary:   "Records an authoritative Markdown answer/decision and transitions a question to answered status.",
-			Example:   `flowsk.questions.answer("FLW-Q1", "Use 15-minute access tokens with 30s clock skew.");`,
+			Signature: "flowsk.questions.answer(idOrKey: string, answer: string | { selected?, selectedOptionIds?, answer?, note? }): Question",
+			Summary:   "Records an authoritative Markdown or structured option answer and transitions a question to answered status.",
+			Example:   `flowsk.questions.answer("FLW-Q1", { selected: ["opt-1"], note: "Apply to mobile too" });`,
 		},
 		{
 			Name:      "flowsk.questions.reopen",
@@ -734,28 +770,44 @@ func applyQualifier(q *SearchQuery, key, val string) bool {
 	switch key {
 	case "state", "status":
 		for _, part := range strings.Split(val, ",") {
-			if st, ok := NormalizeStatusToken(part); ok {
-				addUniqueStatus(&q.Statuses, st)
+			norm := strings.ToLower(strings.TrimSpace(part))
+			switch norm {
+			case "open", "answered", "dismissed":
+				addUniqueString(&q.QuestionStatuses, norm)
+			default:
+				if st, ok := NormalizeStatusToken(part); ok {
+					addUniqueStatus(&q.Statuses, st)
+					q.HasTaskOnlyStatus = true
+				}
 			}
 		}
 		return true
 	case "is":
 		for _, part := range strings.Split(strings.ToLower(val), ",") {
-			switch strings.ReplaceAll(strings.TrimSpace(part), "-", "_") {
+			norm := strings.ReplaceAll(strings.TrimSpace(part), "-", "_")
+			switch norm {
+			case "answered", "dismissed":
+				addUniqueString(&q.QuestionStatuses, norm)
 			case "open", "active", "unfinished":
+				addUniqueString(&q.QuestionStatuses, "open")
 				for _, st := range []task.Status{task.StatusBacklog, task.StatusReady, task.StatusInProgress, task.StatusInReview, task.StatusBlocked} {
 					addUniqueStatus(&q.Statuses, st)
 				}
 			case "done", "closed", "completed":
 				addUniqueStatus(&q.Statuses, task.StatusDone)
+				q.HasTaskOnlyStatus = true
 			case "in_progress", "wip":
 				addUniqueStatus(&q.Statuses, task.StatusInProgress)
+				q.HasTaskOnlyStatus = true
 			case "todo", "ready":
 				addUniqueStatus(&q.Statuses, task.StatusReady)
+				q.HasTaskOnlyStatus = true
 			case "review", "in_review":
 				addUniqueStatus(&q.Statuses, task.StatusInReview)
+				q.HasTaskOnlyStatus = true
 			case "archived":
 				addUniqueStatus(&q.Statuses, task.StatusArchived)
+				q.HasTaskOnlyStatus = true
 			case "blocked":
 				b := true
 				q.Blocked = &b
@@ -798,6 +850,9 @@ func applyQualifier(q *SearchQuery, key, val string) bool {
 	case "parent":
 		q.Parent = strings.TrimSpace(val)
 		return true
+	case "task":
+		q.Task = strings.TrimSpace(val)
+		return true
 	case "ext", "external", "external_id", "externalid":
 		q.ExternalID = strings.TrimSpace(val)
 		return true
@@ -817,6 +872,9 @@ func applyQualifier(q *SearchQuery, key, val string) bool {
 			return true
 		case "goal", "goals", "objective", "objectives", "milestone", "milestones":
 			q.Scope = SearchScopeGoals
+			return true
+		case "question", "questions", "q":
+			q.Scope = SearchScopeQuestions
 			return true
 		case "all":
 			q.Scope = SearchScopeAll

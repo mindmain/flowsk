@@ -324,8 +324,13 @@ func compactQuestionLine(q QuestionView) string {
 	if q.ObjectiveKey != "" {
 		extras = append(extras, "~"+singleLine(q.ObjectiveKey))
 	}
-	if q.TaskKey != "" {
+	if len(q.TaskKeys) > 1 {
+		extras = append(extras, "tasks="+strings.Join(q.TaskKeys, ","))
+	} else if q.TaskKey != "" {
 		extras = append(extras, "task="+singleLine(q.TaskKey))
+	}
+	if q.AnswerMode == "single_select" || q.AnswerMode == "multi_select" {
+		extras = append(extras, "mode="+q.AnswerMode)
 	}
 	if q.AskedBy != "" {
 		extras = append(extras, "@"+singleLine(q.AskedBy))
@@ -345,7 +350,9 @@ func formatQuestionLink(q QuestionView) string {
 	if strings.TrimSpace(q.ObjectiveKey) != "" {
 		parts = append(parts, "~"+strings.TrimSpace(q.ObjectiveKey))
 	}
-	if strings.TrimSpace(q.TaskKey) != "" {
+	if len(q.TaskKeys) > 0 {
+		parts = append(parts, strings.Join(q.TaskKeys, ","))
+	} else if strings.TrimSpace(q.TaskKey) != "" {
 		parts = append(parts, strings.TrimSpace(q.TaskKey))
 	}
 	if len(parts) == 0 {
@@ -916,10 +923,13 @@ func renderCompactSearchAt(w io.Writer, v SearchView, now time.Time) error {
 	for _, g := range v.Goals {
 		_, _ = fmt.Fprintf(w, "GOAL %s\n", compactObjectiveLine(g))
 	}
+	for _, q := range v.Questions {
+		_, _ = fmt.Fprintf(w, "QUESTION %s\n", compactQuestionLine(q))
+	}
 	for _, t := range v.Tasks {
 		_, _ = fmt.Fprintln(w, compactTaskLineAt(t, now))
 	}
-	if len(v.Goals) == 0 && len(v.Tasks) == 0 {
+	if len(v.Goals) == 0 && len(v.Questions) == 0 && len(v.Tasks) == 0 {
 		_, _ = fmt.Fprintf(w, "search(%q) matches=0\n", v.Query)
 	}
 	return nil
@@ -1413,8 +1423,13 @@ func renderMarkdownQuestion(w io.Writer, v QuestionView) error {
 	if v.ObjectiveKey != "" {
 		_, _ = fmt.Fprintf(w, "- **Objective**: `%s`\n", v.ObjectiveKey)
 	}
-	if v.TaskKey != "" {
+	if len(v.TaskKeys) > 1 {
+		_, _ = fmt.Fprintf(w, "- **Tasks**: %s\n", strings.Join(v.TaskKeys, ", "))
+	} else if v.TaskKey != "" {
 		_, _ = fmt.Fprintf(w, "- **Task**: `%s`\n", v.TaskKey)
+	}
+	if v.AnswerMode == "single_select" || v.AnswerMode == "multi_select" {
+		_, _ = fmt.Fprintf(w, "- **Mode**: `%s`\n", v.AnswerMode)
 	}
 	if v.AskedBy != "" {
 		_, _ = fmt.Fprintf(w, "- **Asked By**: `@%s`\n", v.AskedBy)
@@ -1427,6 +1442,34 @@ func renderMarkdownQuestion(w io.Writer, v QuestionView) error {
 	}
 	if strings.TrimSpace(v.Context) != "" {
 		_, _ = fmt.Fprintf(w, "\n### Context\n\n%s\n", strings.TrimSpace(v.Context))
+	}
+	if len(v.Options) > 0 {
+		_, _ = fmt.Fprintln(w, "\n### Options")
+		sel := make(map[string]struct{}, len(v.SelectedOptionIDs))
+		for _, id := range v.SelectedOptionIDs {
+			sel[strings.ToLower(strings.TrimSpace(id))] = struct{}{}
+		}
+		for _, opt := range v.Options {
+			_, checked := sel[strings.ToLower(strings.TrimSpace(opt.ID))]
+			box := "( )"
+			if v.AnswerMode == "multi_select" {
+				box = "[ ]"
+				if checked {
+					box = "[x]"
+				}
+			} else if checked {
+				box = "(x)"
+			}
+			rec := ""
+			if opt.Recommended {
+				rec = " *(recommended)*"
+			}
+			desc := ""
+			if strings.TrimSpace(opt.Description) != "" {
+				desc = " — " + strings.TrimSpace(opt.Description)
+			}
+			_, _ = fmt.Fprintf(w, "- %s `%s` **%s**%s%s\n", box, opt.ID, opt.Label, rec, desc)
+		}
 	}
 	if strings.TrimSpace(v.Answer) != "" {
 		_, _ = fmt.Fprintf(w, "\n### Answer\n\n%s\n", strings.TrimSpace(v.Answer))
@@ -1677,13 +1720,22 @@ func renderHumanSearch(w io.Writer, v SearchView) error {
 		}
 		return tw.Flush()
 	}
-	if len(v.Goals) == 0 && len(v.Tasks) == 0 {
+	if len(v.Goals) == 0 && len(v.Questions) == 0 && len(v.Tasks) == 0 {
 		_, err := fmt.Fprintf(w, "No matches found for query %q.\n", v.Query)
 		return err
 	}
 	if len(v.Goals) > 0 {
 		_, _ = fmt.Fprintf(w, "Goals (%d):\n", len(v.Goals))
 		if err := renderHuman(w, ObjectiveListResult{Items: v.Goals}); err != nil {
+			return err
+		}
+		if len(v.Questions) > 0 || len(v.Tasks) > 0 {
+			_, _ = fmt.Fprintln(w)
+		}
+	}
+	if len(v.Questions) > 0 {
+		_, _ = fmt.Fprintf(w, "Questions (%d):\n", len(v.Questions))
+		if err := renderHuman(w, QuestionListResult{Items: v.Questions}); err != nil {
 			return err
 		}
 		if len(v.Tasks) > 0 {
@@ -1741,9 +1793,16 @@ func renderHumanQuestionDetail(w io.Writer, v QuestionView) error {
 	key := firstNonEmptyCLI(v.Key, v.ID, "-")
 	status := strings.ToUpper(firstNonEmptyCLI(v.Status, "open"))
 	_, _ = fmt.Fprintf(w, "Question:    %s — %s\nStatus:      [%s] | Priority: P%d\n", key, v.Title, status, v.Priority)
-	if v.ObjectiveKey != "" || v.TaskKey != "" {
-		_, _ = fmt.Fprintf(w, "Links:       objective=%s task=%s\n",
-			firstNonEmptyCLI(v.ObjectiveKey, "-"), firstNonEmptyCLI(v.TaskKey, "-"))
+	if v.ObjectiveKey != "" || v.TaskKey != "" || len(v.TaskKeys) > 0 {
+		taskDisp := firstNonEmptyCLI(v.TaskKey, "-")
+		if len(v.TaskKeys) > 0 {
+			taskDisp = strings.Join(v.TaskKeys, ", ")
+		}
+		_, _ = fmt.Fprintf(w, "Links:       objective=%s tasks=%s\n",
+			firstNonEmptyCLI(v.ObjectiveKey, "-"), taskDisp)
+	}
+	if v.AnswerMode == "single_select" || v.AnswerMode == "multi_select" {
+		_, _ = fmt.Fprintf(w, "Mode:        %s (allow_custom=%t)\n", v.AnswerMode, v.AllowCustomAnswer)
 	}
 	if v.AskedBy != "" {
 		_, _ = fmt.Fprintf(w, "Asked By:    @%s\n", v.AskedBy)
@@ -1760,6 +1819,34 @@ func renderHumanQuestionDetail(w io.Writer, v QuestionView) error {
 	}
 	if strings.TrimSpace(v.Context) != "" {
 		_, _ = fmt.Fprintf(w, "Context:     %s\n", strings.TrimSpace(v.Context))
+	}
+	if len(v.Options) > 0 {
+		_, _ = fmt.Fprintln(w, "Options:")
+		sel := make(map[string]struct{}, len(v.SelectedOptionIDs))
+		for _, id := range v.SelectedOptionIDs {
+			sel[strings.ToLower(strings.TrimSpace(id))] = struct{}{}
+		}
+		for _, opt := range v.Options {
+			_, checked := sel[strings.ToLower(strings.TrimSpace(opt.ID))]
+			box := "( )"
+			if v.AnswerMode == "multi_select" {
+				box = "[ ]"
+				if checked {
+					box = "[x]"
+				}
+			} else if checked {
+				box = "(x)"
+			}
+			rec := ""
+			if opt.Recommended {
+				rec = " (recommended)"
+			}
+			desc := ""
+			if strings.TrimSpace(opt.Description) != "" {
+				desc = " — " + strings.TrimSpace(opt.Description)
+			}
+			_, _ = fmt.Fprintf(w, "  %s %s: %s%s%s\n", box, opt.ID, opt.Label, rec, desc)
+		}
 	}
 	if strings.TrimSpace(v.Answer) != "" {
 		_, _ = fmt.Fprintf(w, "Answer:      %s\n", strings.TrimSpace(v.Answer))
@@ -2448,6 +2535,7 @@ func syncCountRows(src, dst SyncEntityCountsView) []syncCountRow {
 		{name: "task_relations", src: src.TaskRelations, dst: dst.TaskRelations},
 		{name: "task_comments", src: src.TaskComments, dst: dst.TaskComments},
 		{name: "questions", src: src.Questions, dst: dst.Questions},
+		{name: "question_tasks", src: src.QuestionTasks, dst: dst.QuestionTasks},
 		{name: "project_docs", src: src.ProjectDocs, dst: dst.ProjectDocs},
 		{name: "task_docs", src: src.TaskDocs, dst: dst.TaskDocs},
 	}
@@ -2472,6 +2560,7 @@ func syncDiffRows(d SyncDiffSummaryView) []syncDiffRow {
 		{name: "task_relations", counts: d.TaskRelations},
 		{name: "task_comments", counts: d.TaskComments},
 		{name: "questions", counts: d.Questions},
+		{name: "question_tasks", counts: d.QuestionTasks},
 		{name: "project_docs", counts: d.ProjectDocs},
 		{name: "task_docs", counts: d.TaskDocs},
 	}

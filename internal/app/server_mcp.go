@@ -1045,7 +1045,7 @@ func (b *mcpDepsBridge) Search(ctx context.Context, in mcp.SearchInput) (mcp.Sea
 		}
 		view.Tasks = tRes.Items
 	}
-	if (scope == "all" && in.State == "" && len(parsed.Statuses) == 0 && len(parsed.Tags) == 0) || scope == "goals" {
+	if (scope == "all" && in.State == "" && !parsed.HasTaskOnlyStatus && len(parsed.Tags) == 0) || scope == "goals" {
 		oRes, err := b.client.ListObjectives(ctx, cli.ListObjectivesInput{
 			Workspace: in.WorkspaceID,
 			Project:   in.ProjectID,
@@ -1060,13 +1060,62 @@ func (b *mcpDepsBridge) Search(ctx context.Context, in mcp.SearchInput) (mcp.Sea
 			}
 		}
 	}
+	includeQuestions := scope == "questions" || (scope == "all" && !parsed.HasTaskOnlyStatus && len(parsed.Tags) == 0 && parsed.Blocked == nil && parsed.Claimed == nil && parsed.ExternalID == "" && parsed.Parent == "" && parsed.HasMarkdownDoc == nil && parsed.Actor == "")
+	if includeQuestions && (in.State == "" || scope == "questions" || isQuestionStatusAlias(in.State)) {
+		qStatus := ""
+		if len(parsed.QuestionStatuses) == 1 {
+			qStatus = parsed.QuestionStatuses[0]
+		} else if isQuestionStatusAlias(in.State) {
+			qStatus = strings.ToLower(strings.TrimSpace(in.State))
+		}
+		qRes, err := b.client.ListQuestions(ctx, cli.ListQuestionsInput{
+			Workspace: in.WorkspaceID,
+			Project:   in.ProjectID,
+			Objective: parsed.Objective,
+			Task:      parsed.Task,
+			Status:    qStatus,
+			Query:     strings.Join(parsed.Terms, " "),
+			Limit:     in.Limit,
+		})
+		if err != nil {
+			return mcp.SearchOutput{}, err
+		}
+		for _, q := range qRes.Items {
+			if len(parsed.QuestionStatuses) > 1 && !sliceContainsFold(parsed.QuestionStatuses, q.Status) {
+				continue
+			}
+			if parsed.Priority != nil && q.Priority != int(*parsed.Priority) {
+				continue
+			}
+			view.Questions = append(view.Questions, q)
+		}
+	}
 	var buf bytes.Buffer
 	_ = cli.Render(&buf, cli.FormatCompact, in.MaxTokens, view)
 	return mcp.SearchOutput{
 		FormattedResults: buf.String(),
 		TaskMatches:      len(view.Tasks),
 		GoalMatches:      len(view.Goals),
+		QuestionMatches:  len(view.Questions),
 	}, nil
+}
+
+func isQuestionStatusAlias(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "open", "answered", "dismissed":
+		return true
+	default:
+		return false
+	}
+}
+
+func sliceContainsFold(list []string, target string) bool {
+	for _, s := range list {
+		if strings.EqualFold(s, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *mcpDepsBridge) Execute(ctx context.Context, in mcp.ExecuteScriptInput) (mcp.ExecuteScriptOutput, error) {

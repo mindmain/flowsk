@@ -4,10 +4,12 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/mindmain/flowsk/internal/language"
 	"github.com/spf13/cobra"
 )
 
@@ -63,8 +65,11 @@ authoritative decisions persist alongside execution state.`,
 	qCmd.AddCommand(
 		h.newAskSubcommand(),
 		h.newListSubcommand(),
+		h.newSearchSubcommand(),
 		h.newGetSubcommand(),
 		h.newUpdateSubcommand(),
+		h.newLinkTaskSubcommand(),
+		h.newUnlinkTaskSubcommand(),
 		h.newAnswerSubcommand(),
 		h.newReopenSubcommand(),
 		h.newDismissSubcommand(),
@@ -81,6 +86,12 @@ func (h *questionHandler) newAskSubcommand() *cobra.Command {
 		fromStdin   bool
 		objective   string
 		taskRef     string
+		tasksSlice  []string
+		mode        string
+		optionSpecs []string
+		optionsJSON string
+		noCustom    bool
+		force       bool
 		priority    int
 	)
 
@@ -89,6 +100,7 @@ func (h *questionHandler) newAskSubcommand() *cobra.Command {
 		Aliases: []string{"create"},
 		Short:   "Raise a new open clarification question inside the active project",
 		Example: `  flowsk question ask "Should token rotation support grace windows?" --objective auth-v2 --priority 1
+  flowsk q ask "Which grace window?" --tasks CORE-12,CORE-13 --mode single_select --option "*60s | Keeps active sessions alive" --option "0s | Revoke immediately"
   flowsk q create "Which retention policy applies?" --task CORE-12 --file ./notes.md`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -104,15 +116,34 @@ func (h *questionHandler) newAskSubcommand() *cobra.Command {
 				return fmt.Errorf("--priority must be between 0 and 4, got %d", priority)
 			}
 
+			parsedOpts, hasOpts, err := parseQuestionOptionsFlags(cmd, optionSpecs, optionsJSON)
+			if err != nil {
+				return err
+			}
+			normMode := ""
+			if strings.TrimSpace(mode) != "" {
+				normMode, err = validateQuestionAnswerMode(mode)
+				if err != nil {
+					return err
+				}
+			} else if hasOpts && len(parsedOpts) > 0 {
+				normMode = "single_select"
+			}
+
 			ctxChanged := cmd.Flags().Changed("context") || contextText != ""
 			fileChanged := strings.TrimSpace(filePath) != ""
 			ctxBody := ""
 			if ctxChanged || fileChanged || fromStdin {
-				var err error
 				ctxBody, err = readExclusiveFlagTextInput(cmd, "context", contextText, filePath, fromStdin, "context")
 				if err != nil {
 					return err
 				}
+			}
+
+			var allowCustomPtr *bool
+			if noCustom {
+				v := false
+				allowCustomPtr = &v
 			}
 
 			if h.client == nil {
@@ -123,14 +154,19 @@ func (h *questionHandler) newAskSubcommand() *cobra.Command {
 				return err
 			}
 			qv, err := h.client.CreateQuestion(ctx, CreateQuestionInput{
-				Workspace: ws,
-				Project:   proj,
-				Objective: strings.TrimSpace(objective),
-				Task:      strings.TrimSpace(taskRef),
-				Title:     title,
-				Context:   strings.TrimSpace(ctxBody),
-				Priority:  priority,
-				Actor:     strings.TrimSpace(h.opts.Actor),
+				Workspace:         ws,
+				Project:           proj,
+				Objective:         strings.TrimSpace(objective),
+				Task:              strings.TrimSpace(taskRef),
+				Tasks:             cleanStringSlice(tasksSlice),
+				Title:             title,
+				Context:           strings.TrimSpace(ctxBody),
+				Priority:          priority,
+				AnswerMode:        normMode,
+				Options:           parsedOpts,
+				AllowCustomAnswer: allowCustomPtr,
+				Force:             force,
+				Actor:             strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
 				return err
@@ -140,11 +176,17 @@ func (h *questionHandler) newAskSubcommand() *cobra.Command {
 	}
 
 	flags := cmd.Flags()
-	flags.StringVar(&contextText, "context", "", "Optional Markdown background details and candidate options")
+	flags.StringVar(&contextText, "context", "", "Optional terse Markdown context (avoid restating options)")
 	flags.StringVarP(&filePath, "file", "f", "", "Local path to a Markdown context file (read locally; path never sent to server)")
 	flags.BoolVar(&fromStdin, "stdin", false, "Read Markdown context from standard input")
 	flags.StringVar(&objective, "objective", "", "Optional linked goal/objective UUID, slug, or key")
 	flags.StringVar(&taskRef, "task", "", "Optional linked task UUID or key (e.g. CORE-12)")
+	flags.StringSliceVar(&tasksSlice, "tasks", nil, "Optional linked task UUIDs or keys (repeatable or comma-separated)")
+	flags.StringVar(&mode, "mode", "", "Answer mode: text|single_select|multi_select (defaults to single_select when options are passed)")
+	flags.StringArrayVar(&optionSpecs, "option", nil, `Repeatable choice: "Label" or "Label | Description" (prefix "*" marks recommended)`)
+	flags.StringVar(&optionsJSON, "options-json", "", "JSON array of question option objects ([{\"id\",\"label\",\"description\",\"recommended\"}])")
+	flags.BoolVar(&noCustom, "no-custom", false, "Disallow free-text custom answers or supplemental notes")
+	flags.BoolVar(&force, "force", false, "Bypass soft duplicate-question detection and create anyway")
 	flags.IntVar(&priority, "priority", 2, "Priority rank: 0=none, 1=urgent, 2=high, 3=medium, 4=low")
 	return cmd
 }
@@ -241,6 +283,160 @@ func (h *questionHandler) newGetSubcommand() *cobra.Command {
 	}
 }
 
+func (h *questionHandler) newSearchSubcommand() *cobra.Command {
+	var (
+		objective string
+		taskRef   string
+		status    string
+		limit     int
+	)
+
+	cmd := &cobra.Command{
+		Use:   "search [query...]",
+		Short: "Full-text search clarification questions across open, answered, and dismissed states",
+		Example: `  flowsk question search token rotation
+  flowsk q search "status:answered obj:auth-v2 grace"`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("question search context canceled: %w", err)
+			}
+			if limit <= 0 {
+				return fmt.Errorf("--limit must be > 0, got %d", limit)
+			}
+			rawQuery := strings.TrimSpace(strings.Join(args, " "))
+			parsed := language.ParseSearchQuery(rawQuery)
+
+			normStatus := ""
+			if strings.TrimSpace(status) != "" {
+				var err error
+				normStatus, err = validateQuestionStatus(status)
+				if err != nil {
+					return err
+				}
+			} else if len(parsed.QuestionStatuses) == 1 {
+				normStatus = parsed.QuestionStatuses[0]
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			res, err := h.client.ListQuestions(ctx, ListQuestionsInput{
+				Workspace: ws,
+				Project:   proj,
+				Objective: firstNonEmptyCLI(strings.TrimSpace(objective), parsed.Objective),
+				Task:      firstNonEmptyCLI(strings.TrimSpace(taskRef), parsed.Task),
+				Status:    normStatus,
+				Query:     strings.Join(parsed.Terms, " "),
+				Limit:     limit,
+			})
+			if err != nil {
+				return err
+			}
+			if normStatus == "" && len(parsed.QuestionStatuses) > 1 || parsed.Priority != nil {
+				filtered := make([]QuestionView, 0, len(res.Items))
+				for _, q := range res.Items {
+					if normStatus == "" && len(parsed.QuestionStatuses) > 1 {
+						matched := false
+						for _, st := range parsed.QuestionStatuses {
+							if strings.EqualFold(st, q.Status) {
+								matched = true
+								break
+							}
+						}
+						if !matched {
+							continue
+						}
+					}
+					if parsed.Priority != nil && q.Priority != int(*parsed.Priority) {
+						continue
+					}
+					filtered = append(filtered, q)
+				}
+				res.Items = filtered
+			}
+			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, res)
+		},
+	}
+
+	flags := cmd.Flags()
+	flags.StringVar(&objective, "objective", "", "Filter by linked objective UUID, slug, or key")
+	flags.StringVar(&taskRef, "task", "", "Filter by linked task UUID or key")
+	flags.StringVar(&status, "status", "", "Optional status filter: open|answered|dismissed (searches all states by default)")
+	flags.IntVar(&limit, "limit", 50, "Maximum questions to return")
+	return cmd
+}
+
+func (h *questionHandler) newLinkTaskSubcommand() *cobra.Command {
+	return &cobra.Command{
+		Use:     "link-task <question-id-or-key> <task-id-or-key...>",
+		Aliases: []string{"link"},
+		Short:   "Attach one or more additional tasks to an existing question",
+		Args:    cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("question link-task context canceled: %w", err)
+			}
+			ref := strings.TrimSpace(args[0])
+			tasks := cleanStringSlice(args[1:])
+			if ref == "" || len(tasks) == 0 {
+				return errors.New("question identifier and at least one task identifier are required")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			qv, err := h.client.UpdateQuestion(ctx, UpdateQuestionInput{
+				Workspace: ws,
+				Project:   proj,
+				Question:  ref,
+				AddTasks:  tasks,
+				Actor:     strings.TrimSpace(h.opts.Actor),
+			})
+			if err != nil {
+				return err
+			}
+			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, qv)
+		},
+	}
+}
+
+func (h *questionHandler) newUnlinkTaskSubcommand() *cobra.Command {
+	return &cobra.Command{
+		Use:     "unlink-task <question-id-or-key> <task-id-or-key...>",
+		Aliases: []string{"unlink"},
+		Short:   "Detach one or more tasks from an existing question",
+		Args:    cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("question unlink-task context canceled: %w", err)
+			}
+			ref := strings.TrimSpace(args[0])
+			tasks := cleanStringSlice(args[1:])
+			if ref == "" || len(tasks) == 0 {
+				return errors.New("question identifier and at least one task identifier are required")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			qv, err := h.client.UpdateQuestion(ctx, UpdateQuestionInput{
+				Workspace:   ws,
+				Project:     proj,
+				Question:    ref,
+				RemoveTasks: tasks,
+				Actor:       strings.TrimSpace(h.opts.Actor),
+			})
+			if err != nil {
+				return err
+			}
+			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, qv)
+		},
+	}
+}
+
 func (h *questionHandler) newUpdateSubcommand() *cobra.Command {
 	var (
 		title          string
@@ -250,11 +446,19 @@ func (h *questionHandler) newUpdateSubcommand() *cobra.Command {
 		clearObjective bool
 		taskRef        string
 		clearTask      bool
+		tasksSlice     []string
+		addTasks       []string
+		removeTasks    []string
+		mode           string
+		optionSpecs    []string
+		optionsJSON    string
+		allowCustom    bool
+		noCustom       bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "update <question-id-or-key>",
-		Short: "Update question title, context, priority, or linked goal/task",
+		Short: "Update question title, context, priority, answer mode, options, or linked goal/tasks",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -270,6 +474,17 @@ func (h *questionHandler) newUpdateSubcommand() *cobra.Command {
 			}
 			if cmd.Flags().Changed("task") && clearTask {
 				return errors.New("--task and --clear-task cannot be used together")
+			}
+			if clearTask && (cmd.Flags().Changed("tasks") || len(addTasks) > 0) {
+				return errors.New("--clear-task cannot be used together with --tasks or --add-task")
+			}
+			if allowCustom && noCustom {
+				return errors.New("--allow-custom and --no-custom cannot be used together")
+			}
+
+			parsedOpts, hasOpts, err := parseQuestionOptionsFlags(cmd, optionSpecs, optionsJSON)
+			if err != nil {
+				return err
 			}
 
 			in := UpdateQuestionInput{
@@ -316,6 +531,41 @@ func (h *questionHandler) newUpdateSubcommand() *cobra.Command {
 				in.Task = &v
 				changed = true
 			}
+			if cmd.Flags().Changed("tasks") {
+				in.Tasks = cleanStringSlice(tasksSlice)
+				in.ReplaceTasks = true
+				changed = true
+			}
+			if cleanedAdd := cleanStringSlice(addTasks); len(cleanedAdd) > 0 {
+				in.AddTasks = cleanedAdd
+				changed = true
+			}
+			if cleanedRem := cleanStringSlice(removeTasks); len(cleanedRem) > 0 {
+				in.RemoveTasks = cleanedRem
+				changed = true
+			}
+			if cmd.Flags().Changed("mode") {
+				normMode, mErr := validateQuestionAnswerMode(mode)
+				if mErr != nil {
+					return mErr
+				}
+				in.AnswerMode = &normMode
+				changed = true
+			}
+			if hasOpts {
+				in.Options = parsedOpts
+				in.ReplaceOptions = true
+				changed = true
+			}
+			if allowCustom {
+				v := true
+				in.AllowCustomAnswer = &v
+				changed = true
+			} else if noCustom {
+				v := false
+				in.AllowCustomAnswer = &v
+				changed = true
+			}
 			if !changed {
 				return errors.New("at least one question update flag must be specified")
 			}
@@ -342,22 +592,33 @@ func (h *questionHandler) newUpdateSubcommand() *cobra.Command {
 	flags.StringVar(&objective, "objective", "", "Reassign linked objective UUID, slug, or key")
 	flags.BoolVar(&clearObjective, "clear-objective", false, "Clear the linked objective reference")
 	flags.StringVar(&taskRef, "task", "", "Reassign linked task UUID or key")
-	flags.BoolVar(&clearTask, "clear-task", false, "Clear the linked task reference")
+	flags.BoolVar(&clearTask, "clear-task", false, "Clear all linked task references")
+	flags.StringSliceVar(&tasksSlice, "tasks", nil, "Replace all linked tasks (repeatable or comma-separated)")
+	flags.StringSliceVar(&addTasks, "add-task", nil, "Attach additional task UUIDs or keys")
+	flags.StringSliceVar(&removeTasks, "remove-task", nil, "Detach task UUIDs or keys")
+	flags.StringVar(&mode, "mode", "", "Updated answer mode: text|single_select|multi_select")
+	flags.StringArrayVar(&optionSpecs, "option", nil, `Replace options: "Label" or "Label | Description" (prefix "*" marks recommended)`)
+	flags.StringVar(&optionsJSON, "options-json", "", "Replace options with JSON array of option objects")
+	flags.BoolVar(&allowCustom, "allow-custom", false, "Allow custom free-text answers or supplemental notes")
+	flags.BoolVar(&noCustom, "no-custom", false, "Disallow custom free-text answers or supplemental notes")
 	return cmd
 }
 
 func (h *questionHandler) newAnswerSubcommand() *cobra.Command {
 	var (
-		answerText string
-		filePath   string
-		fromStdin  bool
+		answerText  string
+		filePath    string
+		fromStdin   bool
+		selectedIDs []string
 	)
 
 	cmd := &cobra.Command{
-		Use:     "answer <question-id-or-key>",
-		Short:   "Record an authoritative answer for an open or answered question",
-		Example: `  flowsk question answer FLW-Q1 -a "Use 15-minute sliding refresh grace windows."`,
-		Args:    cobra.ExactArgs(1),
+		Use:   "answer <question-id-or-key>",
+		Short: "Record an authoritative answer for an open or answered question",
+		Example: `  flowsk question answer FLW-Q1 -a "Use 15-minute sliding refresh grace windows."
+  flowsk question answer FLW-Q2 --select opt_1
+  flowsk question answer FLW-Q3 --select opt_1,opt_2 -a "Roll out gradually"`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			if err := ctx.Err(); err != nil {
@@ -367,20 +628,30 @@ func (h *questionHandler) newAnswerSubcommand() *cobra.Command {
 			if ref == "" {
 				return errors.New("question identifier must not be empty")
 			}
-			body, err := readExclusiveFlagTextInput(cmd, "answer", answerText, filePath, fromStdin, "answer")
-			if err != nil {
-				return err
+			selected := cleanStringSlice(selectedIDs)
+			hasTextInput := cmd.Flags().Changed("answer") || strings.TrimSpace(filePath) != "" || fromStdin
+			body := ""
+			if hasTextInput || len(selected) == 0 {
+				var err error
+				body, err = readExclusiveFlagTextInput(cmd, "answer", answerText, filePath, fromStdin, "answer")
+				if err != nil {
+					return err
+				}
+			}
+			if strings.TrimSpace(body) == "" && len(selected) == 0 {
+				return errors.New("answer text or --select option ID(s) required")
 			}
 			if h.client == nil {
 				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			qv, err := h.client.AnswerQuestion(ctx, AnswerQuestionInput{
-				Workspace: ws,
-				Project:   proj,
-				Question:  ref,
-				Answer:    strings.TrimSpace(body),
-				Actor:     strings.TrimSpace(h.opts.Actor),
+				Workspace:         ws,
+				Project:           proj,
+				Question:          ref,
+				Answer:            strings.TrimSpace(body),
+				SelectedOptionIDs: selected,
+				Actor:             strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
 				return err
@@ -390,9 +661,10 @@ func (h *questionHandler) newAnswerSubcommand() *cobra.Command {
 	}
 
 	flags := cmd.Flags()
-	flags.StringVarP(&answerText, "answer", "a", "", "Authoritative Markdown answer text")
+	flags.StringVarP(&answerText, "answer", "a", "", "Authoritative Markdown answer text or optional custom note")
 	flags.StringVarP(&filePath, "file", "f", "", "Local path to a Markdown answer file (read locally; path never sent to server)")
 	flags.BoolVar(&fromStdin, "stdin", false, "Read Markdown answer from standard input")
+	flags.StringSliceVar(&selectedIDs, "select", nil, "Selected option ID(s) for single_select/multi_select questions")
 	return cmd
 }
 
@@ -513,4 +785,62 @@ func validateQuestionStatus(status string) (string, error) {
 	default:
 		return "", fmt.Errorf("invalid question --status %q: must be open, answered, or dismissed", status)
 	}
+}
+
+func validateQuestionAnswerMode(mode string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	switch norm {
+	case "text", "single_select", "multi_select":
+		return norm, nil
+	default:
+		return "", fmt.Errorf("invalid question --mode %q: must be text, single_select, or multi_select", mode)
+	}
+}
+
+// parseQuestionOptionsFlags parses mutually exclusive `--option` specs and
+// `--options-json` into structured QuestionOptionView values.
+func parseQuestionOptionsFlags(cmd *cobra.Command, optionSpecs []string, optionsJSON string) ([]QuestionOptionView, bool, error) {
+	hasSpec := cmd.Flags().Changed("option") || len(optionSpecs) > 0
+	hasJSON := cmd.Flags().Changed("options-json") || strings.TrimSpace(optionsJSON) != ""
+	if hasSpec && hasJSON {
+		return nil, false, errors.New("--option and --options-json cannot be used together")
+	}
+	if hasJSON {
+		trimmed := strings.TrimSpace(optionsJSON)
+		if trimmed == "" {
+			return nil, true, nil
+		}
+		var opts []QuestionOptionView
+		if err := json.Unmarshal([]byte(trimmed), &opts); err != nil {
+			return nil, false, fmt.Errorf("invalid --options-json: %w", err)
+		}
+		return opts, true, nil
+	}
+	if !hasSpec {
+		return nil, false, nil
+	}
+	out := make([]QuestionOptionView, 0, len(optionSpecs))
+	for i, raw := range optionSpecs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return nil, false, fmt.Errorf("--option #%d must not be empty", i+1)
+		}
+		recommended := false
+		if strings.HasPrefix(s, "*") {
+			recommended = true
+			s = strings.TrimSpace(strings.TrimPrefix(s, "*"))
+		}
+		label, desc, _ := strings.Cut(s, "|")
+		label = strings.TrimSpace(label)
+		desc = strings.TrimSpace(desc)
+		if label == "" {
+			return nil, false, fmt.Errorf("--option #%d label must not be empty", i+1)
+		}
+		out = append(out, QuestionOptionView{
+			Label:       label,
+			Description: desc,
+			Recommended: recommended,
+		})
+	}
+	return out, true, nil
 }

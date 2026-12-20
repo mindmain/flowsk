@@ -1862,3 +1862,144 @@ func TestCodeModeIntegrationsSync_SharedBindingLockConflict(t *testing.T) {
 		t.Fatalf("expected committed=true mutations>0 after lock release, got committed=%t mutations=%d", okOut.Committed, okOut.Mutations)
 	}
 }
+
+// TestCodeModeEngine_QuestionsV2ModesSearchLinkingAndDedup verifies structured
+// single_select/multi_select modes, strict TypeError validation, multi-task
+// linking, search qualifier parsing, soft dedup conflict + force override,
+// structured answers, and bundle option rendering.
+func TestCodeModeEngine_QuestionsV2ModesSearchLinkingAndDedup(t *testing.T) {
+	t.Parallel()
+
+	eng, _, ctx, wsID, projID := setupCodeModeTestEnv(t)
+
+	badScripts := []string{
+		`return flowsk.questions.ask({ title: "Bad mode", mode: "radio" });`,
+		`return flowsk.questions.ask({ title: "Bad options", mode: "single_select", options: "nope" });`,
+		`return flowsk.questions.ask({ title: "Too few", mode: "single_select", options: [{ label: "Only one" }] });`,
+		`return flowsk.questions.ask({ title: "Bad tasks", tasks: 123 });`,
+		`return flowsk.questions.ask({ title: "Bad force", force: "yes" });`,
+		`return flowsk.questions.linkTask();`,
+		`return flowsk.questions.linkTask("CORE-Q1");`,
+		`return flowsk.questions.unlinkTask("CORE-Q1", 42);`,
+		`return flowsk.questions.search(123);`,
+		`return flowsk.questions.search("token", { status: "bogus" });`,
+		`return flowsk.questions.answer("CORE-Q1", {});`,
+	}
+	for _, script := range badScripts {
+		if _, err := eng.Execute(ctx, codemode.ExecuteInput{
+			WorkspaceID:      wsID,
+			DefaultProjectID: &projID,
+			Script:           script,
+		}); err == nil {
+			t.Fatalf("expected error for invalid v2 script %q", script)
+		}
+	}
+
+	res, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script: `
+			const g = flowsk.goals.create({ title: "Auth v2", slug: "auth-v2", priority: 1 });
+			const t1 = flowsk.tasks.create({ title: "Token issuer", objective: g.slug });
+			const t2 = flowsk.tasks.create({ title: "Token verifier", objective: g.slug });
+			const t3 = flowsk.tasks.create({ title: "Mobile client", objective: g.slug });
+
+			const q1 = flowsk.questions.ask({
+				title: "Which refresh rotation grace window?",
+				objective: g.slug,
+				tasks: [t1.key, t2.key],
+				mode: "single_select",
+				options: [
+					{ id: "grace_60", label: "60s sliding grace", description: "Prevents concurrent mobile logouts", recommended: true },
+					{ id: "strict_0", label: "Immediate revoke", description: "Strict single-use tokens" }
+				],
+				priority: "urgent"
+			});
+
+			let dupBlocked = false;
+			try {
+				flowsk.questions.ask({ title: "Which refresh rotation grace window?" });
+			} catch (e) {
+				dupBlocked = String(e).toLowerCase().includes("similar");
+			}
+
+			const qDup = flowsk.questions.ask({
+				title: "Which refresh rotation grace window?",
+				objective: g.slug,
+				force: true
+			});
+
+			const linked = flowsk.questions.linkTask(q1.key, t3.key);
+			const unlinked = flowsk.questions.unlinkTask(q1.key, t2.key);
+
+			const searchOpen = flowsk.questions.search("status:open obj:auth-v2 mobile");
+			const searchMulti = flowsk.questions.search("status:open,answered prio:urgent grace");
+
+			const ans = flowsk.questions.answer(q1.key, {
+				selected: ["grace_60"],
+				note: "Emit audit event on reuse."
+			});
+			const searchAnswered = flowsk.questions.search("status:answered obj:auth-v2 rotation");
+
+			const qMulti = flowsk.questions.ask({
+				title: "Which OAuth providers should ship in v1?",
+				objective: g.slug,
+				mode: "multi_select",
+				options: [
+					{ id: "google", label: "Google" },
+					{ id: "github", label: "GitHub" },
+					{ id: "apple", label: "Apple" }
+				]
+			});
+			const ansMulti = flowsk.questions.answer(qMulti.key, { selectedOptionIds: ["google", "github"] });
+
+			const bundle = flowsk.goals.bundle(g.slug);
+			return {
+				q1Mode: q1.mode,
+				q1Tasks: q1.tasks,
+				dupBlocked,
+				qDupKey: qDup.key,
+				linkedCount: linked.tasks.length,
+				unlinkedTasks: unlinked.tasks,
+				searchOpenLen: searchOpen.length,
+				searchMultiLen: searchMulti.length,
+				ansSelected: ans.selectedOptionIds,
+				ansText: ans.answer,
+				searchAnsweredLen: searchAnswered.length,
+				ansMultiSelected: ansMulti.selectedOptionIds,
+				bundleMD: bundle.markdown,
+			};
+		`,
+	})
+	if err != nil {
+		t.Fatalf("Execute v2 questions workflow failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	if m["q1Mode"] != "single_select" {
+		t.Fatalf("expected q1Mode=single_select, got %v", m["q1Mode"])
+	}
+	if m["dupBlocked"] != true {
+		t.Fatalf("expected soft dedup conflict to block duplicate question without force=true: %+v", m)
+	}
+	if m["linkedCount"] != int64(3) {
+		t.Fatalf("expected linkedCount=3 after linkTask, got %v", m["linkedCount"])
+	}
+	if m["searchOpenLen"] != int64(1) {
+		t.Fatalf("expected searchOpenLen=1 for qualifier search matching option description, got %+v", m)
+	}
+	if m["searchMultiLen"] != int64(1) {
+		t.Fatalf("expected searchMultiLen=1 for multi-status + priority search, got %+v", m)
+	}
+	if m["searchAnsweredLen"] != int64(1) {
+		t.Fatalf("expected searchAnsweredLen=1 after answer, got %+v", m)
+	}
+	if ansText, _ := m["ansText"].(string); !strings.Contains(ansText, "60s sliding grace") || !strings.Contains(ansText, "Emit audit event on reuse.") {
+		t.Fatalf("unexpected structured answer text: %q", ansText)
+	}
+	bundleMD, _ := m["bundleMD"].(string)
+	for _, want := range []string{"**Mode**: `single_select`", "(x) `grace_60` **60s sliding grace**", "*(recommended)*", "[x] `google` **Google**", "[x] `github` **GitHub**", "[ ] `apple` **Apple**"} {
+		if !strings.Contains(bundleMD, want) {
+			t.Fatalf("expected %q in bundleMD:\n%s", want, bundleMD)
+		}
+	}
+}

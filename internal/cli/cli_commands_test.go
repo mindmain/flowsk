@@ -1338,20 +1338,59 @@ func (e *inMemoryEnv) CreateQuestion(_ context.Context, in cli.CreateQuestionInp
 	projKey := strings.ToUpper(strings.TrimSpace(in.Project))
 	e.questionSeqByProj[projKey]++
 	key := fmt.Sprintf("%s-Q%d", projKey, e.questionSeqByProj[projKey])
+	var taskKeys []string
+	if strings.TrimSpace(in.Task) != "" {
+		taskKeys = append(taskKeys, e.resolveQuestionTaskKeyLocked(in.Workspace, projKey, in.Task))
+	}
+	for _, tk := range in.Tasks {
+		resolved := e.resolveQuestionTaskKeyLocked(in.Workspace, projKey, tk)
+		if resolved != "" && !slices.Contains(taskKeys, resolved) {
+			taskKeys = append(taskKeys, resolved)
+		}
+	}
+	primaryTask := ""
+	if len(taskKeys) > 0 {
+		primaryTask = taskKeys[0]
+	}
+	opts := make([]cli.QuestionOptionView, 0, len(in.Options))
+	for i, o := range in.Options {
+		id := strings.TrimSpace(o.ID)
+		if id == "" {
+			id = fmt.Sprintf("opt-%d", i+1)
+		}
+		opts = append(opts, cli.QuestionOptionView{
+			ID:          id,
+			Label:       o.Label,
+			Description: o.Description,
+			Recommended: o.Recommended,
+		})
+	}
+	allowCustom := true
+	if in.AllowCustomAnswer != nil {
+		allowCustom = *in.AllowCustomAnswer
+	}
+	mode := in.AnswerMode
+	if mode == "" {
+		mode = "text"
+	}
 	qv := &cli.QuestionView{
-		ID:           e.nextID("qst"),
-		WorkspaceID:  in.Workspace,
-		ProjectID:    projKey,
-		Key:          key,
-		ObjectiveKey: e.resolveQuestionObjKeyLocked(in.Workspace, projKey, in.Objective),
-		TaskKey:      e.resolveQuestionTaskKeyLocked(in.Workspace, projKey, in.Task),
-		Title:        in.Title,
-		Context:      in.Context,
-		Status:       "open",
-		Priority:     in.Priority,
-		AskedBy:      in.Actor,
-		CreatedAt:    e.now,
-		UpdatedAt:    e.now,
+		ID:                e.nextID("qst"),
+		WorkspaceID:       in.Workspace,
+		ProjectID:         projKey,
+		Key:               key,
+		ObjectiveKey:      e.resolveQuestionObjKeyLocked(in.Workspace, projKey, in.Objective),
+		TaskKey:           primaryTask,
+		TaskKeys:          taskKeys,
+		Title:             in.Title,
+		Context:           in.Context,
+		Status:            "open",
+		Priority:          in.Priority,
+		AnswerMode:        mode,
+		Options:           opts,
+		AllowCustomAnswer: allowCustom,
+		AskedBy:           in.Actor,
+		CreatedAt:         e.now,
+		UpdatedAt:         e.now,
 	}
 	e.questions[key] = qv
 	e.questionOrder = append(e.questionOrder, key)
@@ -1439,7 +1478,65 @@ func (e *inMemoryEnv) UpdateQuestion(_ context.Context, in cli.UpdateQuestionInp
 	}
 	if in.Task != nil {
 		e.checkNoHostPath(*in.Task)
-		qv.TaskKey = e.resolveQuestionTaskKeyLocked(in.Workspace, qv.ProjectID, *in.Task)
+		tk := e.resolveQuestionTaskKeyLocked(in.Workspace, qv.ProjectID, *in.Task)
+		qv.TaskKey = tk
+		if tk == "" {
+			qv.TaskKeys = nil
+		} else {
+			qv.TaskKeys = []string{tk}
+		}
+	}
+	if in.ReplaceTasks {
+		var next []string
+		for _, raw := range in.Tasks {
+			tk := e.resolveQuestionTaskKeyLocked(in.Workspace, qv.ProjectID, raw)
+			if tk != "" && !slices.Contains(next, tk) {
+				next = append(next, tk)
+			}
+		}
+		qv.TaskKeys = next
+		qv.TaskKey = ""
+		if len(next) > 0 {
+			qv.TaskKey = next[0]
+		}
+	}
+	for _, raw := range in.AddTasks {
+		tk := e.resolveQuestionTaskKeyLocked(in.Workspace, qv.ProjectID, raw)
+		if tk != "" && !slices.Contains(qv.TaskKeys, tk) {
+			qv.TaskKeys = append(qv.TaskKeys, tk)
+		}
+	}
+	for _, raw := range in.RemoveTasks {
+		tk := e.resolveQuestionTaskKeyLocked(in.Workspace, qv.ProjectID, raw)
+		qv.TaskKeys = slices.DeleteFunc(qv.TaskKeys, func(s string) bool { return strings.EqualFold(s, tk) })
+	}
+	if len(in.AddTasks) > 0 || len(in.RemoveTasks) > 0 {
+		qv.TaskKey = ""
+		if len(qv.TaskKeys) > 0 {
+			qv.TaskKey = qv.TaskKeys[0]
+		}
+	}
+	if in.AnswerMode != nil {
+		qv.AnswerMode = *in.AnswerMode
+	}
+	if in.ReplaceOptions {
+		opts := make([]cli.QuestionOptionView, 0, len(in.Options))
+		for i, o := range in.Options {
+			id := strings.TrimSpace(o.ID)
+			if id == "" {
+				id = fmt.Sprintf("opt-%d", i+1)
+			}
+			opts = append(opts, cli.QuestionOptionView{
+				ID:          id,
+				Label:       o.Label,
+				Description: o.Description,
+				Recommended: o.Recommended,
+			})
+		}
+		qv.Options = opts
+	}
+	if in.AllowCustomAnswer != nil {
+		qv.AllowCustomAnswer = *in.AllowCustomAnswer
 	}
 	qv.UpdatedAt = e.now.Add(time.Minute)
 	e.recordAudit(in.Workspace, qv.ProjectID, in.Actor, "question.updated", "question", qv.Key, qv.Title)
@@ -1460,7 +1557,11 @@ func (e *inMemoryEnv) AnswerQuestion(_ context.Context, in cli.AnswerQuestionInp
 	}
 	ansAt := e.now.Add(2 * time.Minute)
 	qv.Status = "answered"
+	qv.SelectedOptionIDs = append([]string(nil), in.SelectedOptionIDs...)
 	qv.Answer = in.Answer
+	if len(in.SelectedOptionIDs) > 0 && qv.Answer == "" {
+		qv.Answer = "Selected: " + strings.Join(in.SelectedOptionIDs, ", ")
+	}
 	qv.AnsweredBy = in.Actor
 	qv.AnsweredAt = &ansAt
 	qv.UpdatedAt = ansAt
@@ -2449,6 +2550,48 @@ func TestQuestionCommandLifecycleAndBundleIntegration(t *testing.T) {
 	projDocBundle := mustExecCLI(t, env, "", "--project", "CORE", "project", "doc", "--bundle", "--no-questions")
 	if strings.Contains(projDocBundle, "## Open Questions") {
 		t.Fatalf("expected project doc --bundle --no-questions to omit Open Questions:\n%s", projDocBundle)
+	}
+
+	// Questions v2 CLI: structured options, multi-task link/unlink, --select answer, and search.
+	mustExecCLI(t, env, "", "--project", "CORE", "task", "create", "Token cache", "--objective", "CORE-O1")
+	askV2JSON := mustExecCLI(t, env, "", "--format", "json", "--project", "CORE", "question", "ask", "Which cache eviction?",
+		"--tasks", "CORE-1,CORE-2",
+		"--option", "*LRU | Low memory overhead",
+		"--option", "LFU | Keeps hot entries",
+		"--no-custom", "--force")
+	var qv2 cli.QuestionView
+	if err := json.Unmarshal([]byte(askV2JSON), &qv2); err != nil {
+		t.Fatalf("unmarshal v2 question: %v", err)
+	}
+	if qv2.AnswerMode != "single_select" || len(qv2.Options) != 2 || !qv2.Options[0].Recommended || qv2.AllowCustomAnswer {
+		t.Fatalf("unexpected v2 question view: %+v", qv2)
+	}
+	if !slices.Equal(qv2.TaskKeys, []string{"CORE-1", "CORE-2"}) {
+		t.Fatalf("expected TaskKeys [CORE-1 CORE-2], got %v", qv2.TaskKeys)
+	}
+	mustExecCLI(t, env, "", "--project", "CORE", "question", "unlink-task", qv2.Key, "CORE-2")
+	linkedJSON := mustExecCLI(t, env, "", "--format", "json", "--project", "CORE", "question", "link-task", qv2.Key, "CORE-2")
+	if err := json.Unmarshal([]byte(linkedJSON), &qv2); err != nil {
+		t.Fatalf("unmarshal linked v2 question: %v", err)
+	}
+	if len(qv2.TaskKeys) != 2 {
+		t.Fatalf("expected 2 linked tasks after link-task, got %v", qv2.TaskKeys)
+	}
+	ansV2JSON := mustExecCLI(t, env, "", "--format", "json", "question", "answer", qv2.Key, "--select", qv2.Options[0].ID)
+	var ansV2 cli.QuestionView
+	if err := json.Unmarshal([]byte(ansV2JSON), &ansV2); err != nil {
+		t.Fatalf("unmarshal answered v2 question: %v", err)
+	}
+	if ansV2.Status != "answered" || !slices.Equal(ansV2.SelectedOptionIDs, []string{qv2.Options[0].ID}) {
+		t.Fatalf("unexpected answered v2 question: %+v", ansV2)
+	}
+	qSearchOut := mustExecCLI(t, env, "", "--project", "CORE", "question", "search", "status:answered cache")
+	if !strings.Contains(qSearchOut, qv2.Key) {
+		t.Fatalf("expected question search to return %s, got:\n%s", qv2.Key, qSearchOut)
+	}
+	topSearchOut := mustExecCLI(t, env, "", "--project", "CORE", "search", "--type", "questions", "eviction")
+	if !strings.Contains(topSearchOut, qv2.Key) {
+		t.Fatalf("expected flowsk search --type questions to return %s, got:\n%s", qv2.Key, topSearchOut)
 	}
 
 	// Dismiss WEB-Q1 and verify update/answer guards plus delete across formats.

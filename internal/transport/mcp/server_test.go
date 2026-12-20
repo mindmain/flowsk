@@ -621,3 +621,58 @@ func TestHandleDigest_OpenQuestionsFallbackAndFormatting(t *testing.T) {
 		t.Fatalf("unexpected formatted digest response: %+v", resFormatted)
 	}
 }
+
+type customSearchDeps struct {
+	*fakeMCPDeps
+	lastIn mcp.SearchInput
+	out    mcp.SearchOutput
+}
+
+func (d *customSearchDeps) SearchProvider() mcp.SearchProvider { return d }
+
+func (d *customSearchDeps) Search(_ context.Context, in mcp.SearchInput) (mcp.SearchOutput, error) {
+	d.lastIn = in
+	return d.out, nil
+}
+
+func TestHandleSearch_QuestionsScopeAndAllMatches(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	deps := &customSearchDeps{
+		fakeMCPDeps: &fakeMCPDeps{},
+		out: mcp.SearchOutput{
+			FormattedResults: "QUESTION FLW-Q4 [P1|open] Refresh rotation grace window?\n",
+			TaskMatches:      1,
+			QuestionMatches:  1,
+		},
+	}
+	srv := mcp.NewServer(mcp.Config{
+		Transport:          mcp.TransportStdio,
+		DefaultWorkspaceID: uuid.NewString(),
+		DefaultProjectID:   "FLW",
+		DefaultActorID:     "agent-1",
+	}, deps)
+
+	resQ, err := srv.HandleSearch(ctx, json.RawMessage(`{"scope":"questions","query":"status:open rotation","limit":10}`))
+	if err != nil {
+		t.Fatalf("HandleSearch(questions) err=%v", err)
+	}
+	if resQ.IsError || deps.lastIn.Scope != "questions" {
+		t.Fatalf("unexpected questions search call: in=%+v res=%+v", deps.lastIn, resQ)
+	}
+	if !strings.Contains(resQ.Content[0].Text, "FLW-Q4") {
+		t.Fatalf("expected FLW-Q4 in search output, got %+v", resQ)
+	}
+
+	resAll, err := srv.HandleSearch(ctx, json.RawMessage(`{"scope":"all","query":"rotation"}`))
+	if err != nil {
+		t.Fatalf("HandleSearch(all) err=%v", err)
+	}
+	if resAll.IsError || deps.lastIn.Scope != "all" {
+		t.Fatalf("unexpected all search call: in=%+v res=%+v", deps.lastIn, resAll)
+	}
+	if !strings.Contains(resAll.Content[0].Text, "FLW-Q4") {
+		t.Fatalf("expected question matches in scope=all output, got %+v", resAll)
+	}
+}

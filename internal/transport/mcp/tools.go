@@ -20,7 +20,8 @@ const (
 	// ToolNameSearch implements Cloudflare Code Mode's `search()` primitive:
 	// ultra-fast GitHub/Linear-style filtering across tasks (`state:done`,
 	// `state:in_progress`, `is:open`, `is:blocked`, `#tag`, `@actor`, `ext:<id>`, free text),
-	// strategic goals, and progressive `flowsk.*` JavaScript SDK discovery (`scope="sdk"`).
+	// strategic goals, clarification questions (`scope="questions"`), and progressive
+	// `flowsk.*` JavaScript SDK discovery (`scope="sdk"`).
 	ToolNameSearch = "flowsk_search"
 
 	// ToolNameExecute implements Cloudflare Code Mode's `execute()` primitive:
@@ -132,13 +133,13 @@ var (
     },
     "query": {
       "type": "string",
-      "description": "GitHub/Linear-style search query, e.g. 'state:done #storage sqlite', 'state:in_progress @claude', 'is:open is:unclaimed', or SDK method keywords when scope='sdk'."
+      "description": "GitHub/Linear-style search query, e.g. 'state:done #storage sqlite', 'type:questions token rotation', 'status:open task:CORE-12', or SDK keywords when scope='sdk'."
     },
     "scope": {
       "type": "string",
-      "enum": ["all", "tasks", "goals", "sdk"],
+      "enum": ["all", "tasks", "goals", "questions", "sdk"],
       "default": "all",
-      "description": "Target domain: 'tasks' (only tasks), 'goals' (strategic objectives), 'sdk' (discover JavaScript flowsk.* methods for flowsk_execute), or 'all'."
+      "description": "Target domain: 'tasks', 'goals', 'questions' (search open/answered questions before asking), 'sdk' (discover JS flowsk.* methods), or 'all'."
     },
     "state": {
       "type": "string",
@@ -263,8 +264,8 @@ func CanonicalTools() []ToolSpec {
 	specs := []ToolSpec{
 		{
 			Name:        ToolNameSearch,
-			Title:       "Search Flowsk Tasks, Goals, or Code Mode JS SDK",
-			Description: "CLOUDFLARE CODE MODE SEARCH. Quickly filter tasks, goals, or SDK signatures using natural GitHub-style queries ('state:done', 'state:in_progress', 'is:open is:unclaimed', '#tag', '@actor', free text) or scope='sdk' to inspect `flowsk.*` JavaScript methods.",
+			Title:       "Search Flowsk Tasks, Goals, Questions, or Code Mode JS SDK",
+			Description: "CLOUDFLARE CODE MODE SEARCH. Filter tasks, goals, clarification questions (always use scope='questions' before calling flowsk.questions.ask to avoid duplicates), or SDK signatures using GitHub-style queries ('state:done', 'status:open', 'task:CORE-1', '#tag', '@actor', free text) or scope='sdk'.",
 			InputSchema: searchInputSchema,
 			Annotations: ToolAnnotations{
 				ReadOnlyHint:    true,
@@ -334,7 +335,7 @@ func (s *ServerSkeleton) HandleSearch(ctx context.Context, rawArgs json.RawMessa
 		scope = "all"
 	}
 	switch scope {
-	case "all", "tasks", "goals", "sdk":
+	case "all", "tasks", "goals", "questions", "sdk":
 	default:
 		return ToolResult{}, fmt.Errorf("flowsk_search %w: unsupported scope %q", ErrInvalidArguments, args.Scope)
 	}
@@ -380,7 +381,7 @@ func (s *ServerSkeleton) HandleSearch(ctx context.Context, rawArgs json.RawMessa
 	}
 	text := strings.TrimSpace(out.FormattedResults)
 	if text == "" {
-		text = fmt.Sprintf("search matches tasks=%d goals=%d sdk=%d", out.TaskMatches, out.GoalMatches, out.SDKMatches)
+		text = fmt.Sprintf("search matches tasks=%d goals=%d questions=%d sdk=%d", out.TaskMatches, out.GoalMatches, out.QuestionMatches, out.SDKMatches)
 	}
 	return ToolResult{
 		Content: []ToolContent{{Type: "text", Text: text}},

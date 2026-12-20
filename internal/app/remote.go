@@ -1992,6 +1992,68 @@ func mapCLIQuestionStatusToProto(raw string) (flowsk_question_pb.QuestionStatus,
 	}
 }
 
+func mapCLIQuestionAnswerModeToProto(raw string) (flowsk_question_pb.QuestionAnswerMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_UNSPECIFIED, nil
+	case "text":
+		return flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_TEXT, nil
+	case "single_select":
+		return flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_SINGLE_SELECT, nil
+	case "multi_select":
+		return flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_MULTI_SELECT, nil
+	default:
+		return flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_UNSPECIFIED,
+			errs.Validation("app.questionAnswerMode", fmt.Sprintf("invalid answer_mode %q: expected text, single_select, or multi_select", raw))
+	}
+}
+
+func mapProtoQuestionAnswerModeToCLI(mode flowsk_question_pb.QuestionAnswerMode) string {
+	switch mode {
+	case flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_SINGLE_SELECT:
+		return "single_select"
+	case flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_MULTI_SELECT:
+		return "multi_select"
+	default:
+		return "text"
+	}
+}
+
+func mapCLIQuestionOptionsToProto(opts []cli.QuestionOptionView) []*flowsk_question_pb.QuestionOption {
+	if len(opts) == 0 {
+		return nil
+	}
+	out := make([]*flowsk_question_pb.QuestionOption, 0, len(opts))
+	for _, o := range opts {
+		out = append(out, &flowsk_question_pb.QuestionOption{
+			Id:          o.ID,
+			Label:       o.Label,
+			Description: o.Description,
+			Recommended: o.Recommended,
+		})
+	}
+	return out
+}
+
+func mapProtoQuestionOptionsToCLI(opts []*flowsk_question_pb.QuestionOption) []cli.QuestionOptionView {
+	if len(opts) == 0 {
+		return nil
+	}
+	out := make([]cli.QuestionOptionView, 0, len(opts))
+	for _, o := range opts {
+		if o == nil {
+			continue
+		}
+		out = append(out, cli.QuestionOptionView{
+			ID:          o.GetId(),
+			Label:       o.GetLabel(),
+			Description: o.GetDescription(),
+			Recommended: o.GetRecommended(),
+		})
+	}
+	return out
+}
+
 func (c *dualModeClient) remoteCreateQuestion(ctx context.Context, opts cli.GlobalOptions, in cli.CreateQuestionInput) (cli.QuestionView, error) {
 	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
 	if err != nil {
@@ -2009,25 +2071,56 @@ func (c *dualModeClient) remoteCreateQuestion(ctx context.Context, opts cli.Glob
 		}
 		objIDPtr = &o.ID
 	}
-	var taskIDPtr *string
-	if strings.TrimSpace(in.Task) != "" {
-		t, _, tErr := sess.resolveRemoteTaskInProjectQuiet(p.GetId(), in.Task)
+	seenTasks := make(map[string]struct{})
+	var taskIDs []string
+	appendTaskRef := func(ref string) error {
+		trimmed := strings.TrimSpace(ref)
+		if trimmed == "" {
+			return nil
+		}
+		t, _, tErr := sess.resolveRemoteTaskInProjectQuiet(p.GetId(), trimmed)
 		if tErr != nil {
-			return cli.QuestionView{}, tErr
+			return tErr
 		}
 		tid := t.GetId()
+		if _, dup := seenTasks[tid]; !dup {
+			seenTasks[tid] = struct{}{}
+			taskIDs = append(taskIDs, tid)
+		}
+		return nil
+	}
+	if err := appendTaskRef(in.Task); err != nil {
+		return cli.QuestionView{}, err
+	}
+	for _, ref := range in.Tasks {
+		if err := appendTaskRef(ref); err != nil {
+			return cli.QuestionView{}, err
+		}
+	}
+	var taskIDPtr *string
+	if len(taskIDs) > 0 {
+		tid := taskIDs[0]
 		taskIDPtr = &tid
+	}
+	modePB, err := mapCLIQuestionAnswerModeToProto(in.AnswerMode)
+	if err != nil {
+		return cli.QuestionView{}, err
 	}
 	prio := int32(in.Priority)
 	resp, err := sess.prov.QuestionClient().CreateQuestion(sess.ctx, connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
-		WorkspaceId:  sess.workspaceID.String(),
-		ActorId:      sess.actorID.String(),
-		ProjectId:    p.GetId(),
-		ObjectiveId:  objIDPtr,
-		TaskId:       taskIDPtr,
-		Title:        in.Title,
-		Context:      in.Context,
-		PriorityRank: &prio,
+		WorkspaceId:       sess.workspaceID.String(),
+		ActorId:           sess.actorID.String(),
+		ProjectId:         p.GetId(),
+		ObjectiveId:       objIDPtr,
+		TaskId:            taskIDPtr,
+		TaskIds:           taskIDs,
+		Title:             in.Title,
+		Context:           in.Context,
+		PriorityRank:      &prio,
+		AnswerMode:        modePB,
+		Options:           mapCLIQuestionOptionsToProto(in.Options),
+		AllowCustomAnswer: in.AllowCustomAnswer,
+		Force:             in.Force,
 	}))
 	if err != nil {
 		return cli.QuestionView{}, err
@@ -2117,11 +2210,12 @@ func (c *dualModeClient) remoteUpdateQuestion(ctx context.Context, opts cli.Glob
 		return cli.QuestionView{}, err
 	}
 	req := &flowsk_question_pb.UpdateQuestionRequest{
-		WorkspaceId: sess.workspaceID.String(),
-		ActorId:     sess.actorID.String(),
-		QuestionId:  target.GetId(),
-		Title:       in.Title,
-		Context:     in.Context,
+		WorkspaceId:       sess.workspaceID.String(),
+		ActorId:           sess.actorID.String(),
+		QuestionId:        target.GetId(),
+		Title:             in.Title,
+		Context:           in.Context,
+		AllowCustomAnswer: in.AllowCustomAnswer,
 	}
 	if in.Priority != nil {
 		pr := int32(*in.Priority)
@@ -2139,6 +2233,21 @@ func (c *dualModeClient) remoteUpdateQuestion(ctx context.Context, opts cli.Glob
 			req.ObjectiveId = &o.ID
 		}
 	}
+	resolveRemoteTaskIDs := func(refs []string) ([]string, error) {
+		out := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			trimmed := strings.TrimSpace(ref)
+			if trimmed == "" {
+				continue
+			}
+			t, _, tErr := sess.resolveRemoteTaskInProjectQuiet(target.GetProjectId(), trimmed)
+			if tErr != nil {
+				return nil, tErr
+			}
+			out = append(out, t.GetId())
+		}
+		return out, nil
+	}
 	if in.Task != nil {
 		trimmed := strings.TrimSpace(*in.Task)
 		if trimmed == "" {
@@ -2151,6 +2260,39 @@ func (c *dualModeClient) remoteUpdateQuestion(ctx context.Context, opts cli.Glob
 			tid := t.GetId()
 			req.TaskId = &tid
 		}
+	}
+	if in.ReplaceTasks {
+		ids, tErr := resolveRemoteTaskIDs(in.Tasks)
+		if tErr != nil {
+			return cli.QuestionView{}, tErr
+		}
+		req.ReplaceTaskIds = true
+		req.TaskIds = ids
+	}
+	if len(in.AddTasks) > 0 {
+		ids, tErr := resolveRemoteTaskIDs(in.AddTasks)
+		if tErr != nil {
+			return cli.QuestionView{}, tErr
+		}
+		req.AddTaskIds = ids
+	}
+	if len(in.RemoveTasks) > 0 {
+		ids, tErr := resolveRemoteTaskIDs(in.RemoveTasks)
+		if tErr != nil {
+			return cli.QuestionView{}, tErr
+		}
+		req.RemoveTaskIds = ids
+	}
+	if in.AnswerMode != nil {
+		modePB, mErr := mapCLIQuestionAnswerModeToProto(*in.AnswerMode)
+		if mErr != nil {
+			return cli.QuestionView{}, mErr
+		}
+		req.AnswerMode = modePB
+	}
+	if in.ReplaceOptions {
+		req.ReplaceOptions = true
+		req.Options = mapCLIQuestionOptionsToProto(in.Options)
 	}
 	resp, err := sess.prov.QuestionClient().UpdateQuestion(sess.ctx, connect.NewRequest(req))
 	if err != nil {
@@ -2169,10 +2311,11 @@ func (c *dualModeClient) remoteAnswerQuestion(ctx context.Context, opts cli.Glob
 		return cli.QuestionView{}, err
 	}
 	resp, err := sess.prov.QuestionClient().AnswerQuestion(sess.ctx, connect.NewRequest(&flowsk_question_pb.AnswerQuestionRequest{
-		WorkspaceId: sess.workspaceID.String(),
-		ActorId:     sess.actorID.String(),
-		QuestionId:  target.GetId(),
-		Answer:      in.Answer,
+		WorkspaceId:       sess.workspaceID.String(),
+		ActorId:           sess.actorID.String(),
+		QuestionId:        target.GetId(),
+		Answer:            in.Answer,
+		SelectedOptionIds: in.SelectedOptionIDs,
 	}))
 	if err != nil {
 		return cli.QuestionView{}, err
@@ -2324,21 +2467,45 @@ func (s *remoteSession) protoQuestionsToCLI(items []*flowsk_question_pb.Question
 				objKey = objID
 			}
 		}
-		var taskKey string
-		if q.GetTaskId() != "" {
-			tid := q.GetTaskId()
-			if cached, ok := taskKeysByID[tid]; ok {
-				taskKey = cached
-			} else if s != nil {
-				if t, _, tErr := s.resolveRemoteTaskQuiet(tid); tErr == nil && t != nil {
-					taskKey = firstNonEmpty(t.GetIdentifier(), tid)
-				} else {
-					taskKey = tid
+		rawTaskIDs := q.GetTaskIds()
+		if len(rawTaskIDs) == 0 && q.GetTaskId() != "" {
+			rawTaskIDs = []string{q.GetTaskId()}
+		}
+		var (
+			resolvedTaskIDs  []string
+			resolvedTaskKeys []string
+			taskKey          string
+		)
+		if len(rawTaskIDs) > 0 {
+			resolvedTaskIDs = make([]string, 0, len(rawTaskIDs))
+			resolvedTaskKeys = make([]string, 0, len(rawTaskIDs))
+			for _, tid := range rawTaskIDs {
+				if strings.TrimSpace(tid) == "" {
+					continue
 				}
-				taskKeysByID[tid] = taskKey
-			} else {
-				taskKey = tid
+				var key string
+				if cached, ok := taskKeysByID[tid]; ok {
+					key = cached
+				} else if s != nil {
+					if t, _, tErr := s.resolveRemoteTaskQuiet(tid); tErr == nil && t != nil {
+						key = firstNonEmpty(t.GetIdentifier(), tid)
+					} else {
+						key = tid
+					}
+					taskKeysByID[tid] = key
+				} else {
+					key = tid
+				}
+				resolvedTaskIDs = append(resolvedTaskIDs, tid)
+				resolvedTaskKeys = append(resolvedTaskKeys, key)
 			}
+			if len(resolvedTaskKeys) > 0 {
+				taskKey = resolvedTaskKeys[0]
+			}
+		}
+		var selectedIDs []string
+		if len(q.GetSelectedOptionIds()) > 0 {
+			selectedIDs = append([]string(nil), q.GetSelectedOptionIds()...)
 		}
 		var answeredAt *time.Time
 		if q.GetAnsweredAt() != nil && !q.GetAnsweredAt().AsTime().IsZero() {
@@ -2346,22 +2513,28 @@ func (s *remoteSession) protoQuestionsToCLI(items []*flowsk_question_pb.Question
 			answeredAt = &ts
 		}
 		out = append(out, cli.QuestionView{
-			ID:           q.GetId(),
-			WorkspaceID:  q.GetWorkspaceId(),
-			ProjectID:    q.GetProjectId(),
-			Key:          q.GetIdentifier(),
-			ObjectiveKey: objKey,
-			TaskKey:      taskKey,
-			Title:        q.GetTitle(),
-			Context:      q.GetContext(),
-			Status:       status,
-			Priority:     int(q.GetPriorityRank()),
-			Answer:       q.GetAnswer(),
-			AskedBy:      askedBy,
-			AnsweredBy:   answeredBy,
-			AnsweredAt:   answeredAt,
-			CreatedAt:    q.GetCreatedAt().AsTime(),
-			UpdatedAt:    q.GetUpdatedAt().AsTime(),
+			ID:                q.GetId(),
+			WorkspaceID:       q.GetWorkspaceId(),
+			ProjectID:         q.GetProjectId(),
+			Key:               q.GetIdentifier(),
+			ObjectiveKey:      objKey,
+			TaskKey:           taskKey,
+			TaskKeys:          resolvedTaskKeys,
+			TaskIDs:           resolvedTaskIDs,
+			Title:             q.GetTitle(),
+			Context:           q.GetContext(),
+			Status:            status,
+			Priority:          int(q.GetPriorityRank()),
+			AnswerMode:        mapProtoQuestionAnswerModeToCLI(q.GetAnswerMode()),
+			Options:           mapProtoQuestionOptionsToCLI(q.GetOptions()),
+			AllowCustomAnswer: q.GetAllowCustomAnswer(),
+			SelectedOptionIDs: selectedIDs,
+			Answer:            q.GetAnswer(),
+			AskedBy:           askedBy,
+			AnsweredBy:        answeredBy,
+			AnsweredAt:        answeredAt,
+			CreatedAt:         q.GetCreatedAt().AsTime(),
+			UpdatedAt:         q.GetUpdatedAt().AsTime(),
 		})
 	}
 	return out

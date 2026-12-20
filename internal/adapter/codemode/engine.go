@@ -1856,6 +1856,119 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 	questionsObj := vm.NewObject()
 	_ = questionsObj.Set("ask", s.newAskQuestionFn(vm, "flowsk.questions.ask"))
 	_ = questionsObj.Set("create", s.newAskQuestionFn(vm, "flowsk.questions.create"))
+	_ = questionsObj.Set("search", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.questions.search"
+		queryStr := optStrictStringArg(vm, call, 0, op, "query")
+		var (
+			projRef   string
+			objRef    string
+			taskRef   string
+			statusRaw string
+			limit     int
+			hasLimit  bool
+		)
+		if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
+			obj, m := argPlainObject(vm, call, 1, op)
+			projRef, _ = optObjStringProp(vm, obj, m, op, "project")
+			objRef, _ = optObjStringProp(vm, obj, m, op, "objective")
+			taskRef, _ = optObjStringProp(vm, obj, m, op, "task")
+			statusRaw, _ = optObjStringProp(vm, obj, m, op, "status")
+			limit, hasLimit = optObjIntProp(vm, obj, m, op, "limit")
+		}
+		parsed := language.ParseSearchQuery(queryStr)
+		var statusPtr *question.Status
+		if trimmedStatus := strings.ToLower(strings.TrimSpace(statusRaw)); trimmedStatus != "" {
+			st := question.Status(trimmedStatus)
+			if !st.Valid() {
+				panic(vm.NewTypeError(op + ": status must be open, answered, or dismissed"))
+			}
+			statusPtr = &st
+		} else if len(parsed.QuestionStatuses) == 1 {
+			st := question.Status(strings.ToLower(strings.TrimSpace(parsed.QuestionStatuses[0])))
+			if st.Valid() {
+				statusPtr = &st
+			}
+		}
+		s.ensureQuestionsReady(vm, op)
+		filter := question.ListQuestionsFilter{
+			WorkspaceID: s.wsID,
+			Status:      statusPtr,
+			SearchQuery: strings.Join(parsed.Terms, " "),
+		}
+		if projRef != "" {
+			p, err := s.resolveProject(projRef)
+			if err != nil {
+				s.throwErr(vm, err)
+			}
+			filter.ProjectID = p.ID
+		} else if s.defaultProj != nil && *s.defaultProj != uuid.Nil {
+			p, err := s.resolveProject("")
+			if err != nil {
+				s.throwErr(vm, err)
+			}
+			filter.ProjectID = p.ID
+		}
+		effObjRef := firstNonEmpty(strings.TrimSpace(objRef), strings.TrimSpace(parsed.Objective))
+		if effObjRef != "" {
+			o, oErr := s.resolveObjective(filter.ProjectID, effObjRef)
+			if oErr != nil {
+				s.throwErr(vm, oErr)
+			}
+			filter.ObjectiveID = &o.ID
+		}
+		effTaskRef := firstNonEmpty(strings.TrimSpace(taskRef), strings.TrimSpace(parsed.Task))
+		if effTaskRef != "" {
+			t, tErr := s.resolveTaskQuietInProject(filter.ProjectID, effTaskRef)
+			if tErr != nil {
+				s.throwErr(vm, tErr)
+			}
+			filter.TaskID = &t.ID
+		}
+		if hasLimit && limit == 0 {
+			return vm.ToValue([]map[string]any{})
+		}
+		needPostFilter := (statusPtr == nil && len(parsed.QuestionStatuses) > 1) || parsed.Priority != nil
+		var (
+			items []question.Question
+			err   error
+		)
+		if hasLimit && !needPostFilter {
+			items, err = s.listQuestionsWithLimit(filter, limit)
+		} else {
+			items, err = s.listAllQuestions(filter)
+		}
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		if needPostFilter {
+			filtered := make([]question.Question, 0, len(items))
+			for _, q := range items {
+				if statusPtr == nil && len(parsed.QuestionStatuses) > 1 {
+					matched := false
+					for _, st := range parsed.QuestionStatuses {
+						if strings.EqualFold(st, string(q.Status)) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						continue
+					}
+				}
+				if parsed.Priority != nil && int(q.PriorityRank) != int(*parsed.Priority) {
+					continue
+				}
+				filtered = append(filtered, q)
+			}
+			items = filtered
+			if hasLimit && limit > 0 && len(items) > limit {
+				items = items[:limit]
+			}
+		}
+		return vm.ToValue(s.buildQuestionMaps(items, nil, nil, nil))
+	}))
+	_ = questionsObj.Set("linkTask", s.newQuestionTaskLinkFn(vm, "flowsk.questions.linkTask", true))
+	_ = questionsObj.Set("unlinkTask", s.newQuestionTaskLinkFn(vm, "flowsk.questions.unlinkTask", false))
 	_ = questionsObj.Set("get", s.hostFn(func(call goja.FunctionCall) goja.Value {
 		const op = "flowsk.questions.get"
 		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
@@ -2035,6 +2148,30 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			}
 		}
 
+		tasksRefs, hasTasks := optJSStringListProp(vm, obj, m, op, "tasks")
+		addTaskRefs, _ := optJSStringListProp(vm, obj, m, op, "addTasks")
+		removeTaskRefs, _ := optJSStringListProp(vm, obj, m, op, "removeTasks")
+
+		if modeStr, hasMode := optFirstObjStringProp(vm, obj, m, op, "mode", "answerMode"); hasMode {
+			am := question.AnswerMode(strings.ToLower(strings.TrimSpace(modeStr)))
+			if !am.Valid() {
+				panic(vm.NewTypeError(op + ": mode must be text, single_select, or multi_select"))
+			}
+			upd.AnswerMode = &am
+		}
+		if rawOpts, hasOpts := jsObjProp(obj, m, "options"); hasOpts && !goja.IsUndefined(rawOpts) {
+			if goja.IsNull(rawOpts) {
+				upd.ReplaceOptions = true
+				upd.Options = nil
+			} else {
+				upd.ReplaceOptions = true
+				upd.Options = parseJSQuestionOptions(vm, op, rawOpts)
+			}
+		}
+		if allowCustom, hasAllow := optFirstObjBoolProp(vm, obj, m, op, "allowCustom", "allowCustomAnswer"); hasAllow {
+			upd.AllowCustomAnswer = &allowCustom
+		}
+
 		s.ensureQuestionsReady(vm, op)
 		q, err := s.resolveQuestion(ref)
 		if err != nil {
@@ -2055,6 +2192,30 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			}
 			upd.TaskID = &t.ID
 		}
+		if hasTasks {
+			upd.ReplaceTaskIDs = true
+			for _, tr := range tasksRefs {
+				t, tErr := s.resolveTaskQuietInProject(q.ProjectID, tr)
+				if tErr != nil {
+					s.throwErr(vm, tErr)
+				}
+				upd.TaskIDs = append(upd.TaskIDs, t.ID)
+			}
+		}
+		for _, tr := range addTaskRefs {
+			t, tErr := s.resolveTaskQuietInProject(q.ProjectID, tr)
+			if tErr != nil {
+				s.throwErr(vm, tErr)
+			}
+			upd.AddTaskIDs = append(upd.AddTaskIDs, t.ID)
+		}
+		for _, tr := range removeTaskRefs {
+			t, tErr := s.resolveTaskQuietInProject(q.ProjectID, tr)
+			if tErr != nil {
+				s.throwErr(vm, tErr)
+			}
+			upd.RemoveTaskIDs = append(upd.RemoveTaskIDs, t.ID)
+		}
 
 		updated, err := s.questionSvc.UpdateQuestion(s.ctx, upd)
 		if err != nil {
@@ -2066,16 +2227,50 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 	_ = questionsObj.Set("answer", s.hostFn(func(call goja.FunctionCall) goja.Value {
 		const op = "flowsk.questions.answer"
 		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
-		ans := requireNonEmptyStringArg(vm, call, 1, op, "answer")
+		if len(call.Arguments) < 2 || goja.IsUndefined(call.Arguments[1]) || goja.IsNull(call.Arguments[1]) {
+			panic(vm.NewTypeError(op + ": answer must be a non-empty string or object"))
+		}
+		var (
+			ansText     string
+			selectedIDs []string
+		)
+		if rawStr, ok := call.Arguments[1].Export().(string); ok {
+			if strings.TrimSpace(rawStr) == "" {
+				panic(vm.NewTypeError(op + ": answer must be a non-empty string"))
+			}
+			ansText = rawStr
+		} else {
+			obj, m := argPlainObject(vm, call, 1, op)
+			if a, hasA := optObjStringProp(vm, obj, m, op, "answer"); hasA {
+				ansText = a
+			}
+			if note, hasN := optObjStringProp(vm, obj, m, op, "note"); hasN && strings.TrimSpace(note) != "" {
+				if ansText == "" {
+					ansText = note
+				} else {
+					ansText = ansText + "\n\n" + note
+				}
+			}
+			if sel, hasSel := optJSStringOrListProp(vm, obj, m, op, "selected"); hasSel {
+				selectedIDs = append(selectedIDs, sel...)
+			}
+			if selIDs, hasSelIDs := optJSStringOrListProp(vm, obj, m, op, "selectedOptionIds"); hasSelIDs {
+				selectedIDs = append(selectedIDs, selIDs...)
+			}
+			if strings.TrimSpace(ansText) == "" && len(selectedIDs) == 0 {
+				panic(vm.NewTypeError(op + ": answer object requires answer/note or selected option IDs"))
+			}
+		}
 		s.ensureQuestionsReady(vm, op)
 		q, err := s.resolveQuestion(ref)
 		if err != nil {
 			s.throwErr(vm, err)
 		}
 		updated, err := s.questionSvc.AnswerQuestion(s.ctx, question.AnswerQuestionInput{
-			WorkspaceID: s.wsID,
-			QuestionID:  q.ID,
-			Answer:      ans,
+			WorkspaceID:       s.wsID,
+			QuestionID:        q.ID,
+			Answer:            ansText,
+			SelectedOptionIDs: selectedIDs,
 		})
 		if err != nil {
 			s.throwErr(vm, err)
@@ -2426,7 +2621,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			}
 			res["goals"] = matchedGoals
 		}
-		if q.Scope == language.SearchScopeAll && s.questionSvc != nil {
+		if (q.Scope == language.SearchScopeAll || q.Scope == language.SearchScopeQuestions) && s.questionSvc != nil {
 			matchedQuestions, qErr := s.searchProjectQuestions(p.ID, q)
 			if qErr != nil {
 				s.throwErr(vm, qErr)
@@ -2659,6 +2854,28 @@ func (s *scriptSession) newAskQuestionFn(vm *goja.Runtime, op string) func(goja.
 		projRef, _ := optObjStringProp(vm, obj, m, op, "project")
 		objRef, _ := optObjStringProp(vm, obj, m, op, "objective")
 		taskRef, _ := optObjStringProp(vm, obj, m, op, "task")
+		tasksRefs, _ := optJSStringListProp(vm, obj, m, op, "tasks")
+
+		var answerMode question.AnswerMode
+		if modeStr, hasMode := optFirstObjStringProp(vm, obj, m, op, "mode", "answerMode"); hasMode {
+			am := question.AnswerMode(strings.ToLower(strings.TrimSpace(modeStr)))
+			if !am.Valid() {
+				panic(vm.NewTypeError(op + ": mode must be text, single_select, or multi_select"))
+			}
+			answerMode = am
+		}
+		var options []question.Option
+		if rawOpts, hasOpts := jsObjProp(obj, m, "options"); hasOpts && !goja.IsUndefined(rawOpts) && !goja.IsNull(rawOpts) {
+			options = parseJSQuestionOptions(vm, op, rawOpts)
+		}
+		var allowCustomPtr *bool
+		if allowCustom, hasAllow := optFirstObjBoolProp(vm, obj, m, op, "allowCustom", "allowCustomAnswer"); hasAllow {
+			allowCustomPtr = &allowCustom
+		}
+		force := false
+		if f, hasF := optFirstObjBoolProp(vm, obj, m, op, "force", "allowDuplicate"); hasF {
+			force = f
+		}
 
 		var prioPtr *int32
 		if v, present := jsObjProp(obj, m, "priority"); present && !goja.IsNull(v) {
@@ -2689,15 +2906,28 @@ func (s *scriptSession) newAskQuestionFn(vm *goja.Runtime, op string) func(goja.
 			}
 			taskID = &t.ID
 		}
+		var taskIDs []uuid.UUID
+		for _, tr := range tasksRefs {
+			t, tErr := s.resolveTaskQuietInProject(p.ID, tr)
+			if tErr != nil {
+				s.throwErr(vm, tErr)
+			}
+			taskIDs = append(taskIDs, t.ID)
+		}
 
 		created, err := s.questionSvc.CreateQuestion(s.ctx, question.CreateQuestionInput{
-			WorkspaceID:  s.wsID,
-			ProjectID:    p.ID,
-			ObjectiveID:  objID,
-			TaskID:       taskID,
-			Title:        strings.TrimSpace(title),
-			Context:      ctxBody,
-			PriorityRank: prioPtr,
+			WorkspaceID:       s.wsID,
+			ProjectID:         p.ID,
+			ObjectiveID:       objID,
+			TaskID:            taskID,
+			TaskIDs:           taskIDs,
+			Title:             strings.TrimSpace(title),
+			Context:           ctxBody,
+			PriorityRank:      prioPtr,
+			AnswerMode:        answerMode,
+			Options:           options,
+			AllowCustomAnswer: allowCustomPtr,
+			Force:             force,
 		})
 		if err != nil {
 			s.throwErr(vm, err)
@@ -2705,6 +2935,194 @@ func (s *scriptSession) newAskQuestionFn(vm *goja.Runtime, op string) func(goja.
 		s.mutations++
 		return vm.ToValue(s.questionMap(created))
 	})
+}
+
+func (s *scriptSession) newQuestionTaskLinkFn(vm *goja.Runtime, op string, add bool) func(goja.FunctionCall) goja.Value {
+	return s.hostFn(func(call goja.FunctionCall) goja.Value {
+		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
+		if len(call.Arguments) < 2 || goja.IsUndefined(call.Arguments[1]) || goja.IsNull(call.Arguments[1]) {
+			panic(vm.NewTypeError(op + ": taskOrTasks must be a non-empty string or string array"))
+		}
+		taskRefs := parseJSStringOrArrayValue(vm, op, "taskOrTasks", call.Arguments[1])
+		if len(taskRefs) == 0 {
+			panic(vm.NewTypeError(op + ": taskOrTasks must contain at least one task key or UUID"))
+		}
+		s.ensureQuestionsReady(vm, op)
+		q, err := s.resolveQuestion(ref)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		ids := make([]uuid.UUID, 0, len(taskRefs))
+		for _, tr := range taskRefs {
+			t, tErr := s.resolveTaskQuietInProject(q.ProjectID, tr)
+			if tErr != nil {
+				s.throwErr(vm, tErr)
+			}
+			ids = append(ids, t.ID)
+		}
+		upd := question.UpdateQuestionInput{
+			WorkspaceID: s.wsID,
+			QuestionID:  q.ID,
+		}
+		if add {
+			upd.AddTaskIDs = ids
+		} else {
+			upd.RemoveTaskIDs = ids
+		}
+		updated, err := s.questionSvc.UpdateQuestion(s.ctx, upd)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(s.questionMap(updated))
+	})
+}
+
+func optFirstObjStringProp(vm *goja.Runtime, obj *goja.Object, m map[string]any, op string, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if v, ok := optObjStringProp(vm, obj, m, op, k); ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func optFirstObjBoolProp(vm *goja.Runtime, obj *goja.Object, m map[string]any, op string, keys ...string) (bool, bool) {
+	for _, k := range keys {
+		v, present := jsObjProp(obj, m, k)
+		if !present || goja.IsUndefined(v) || goja.IsNull(v) {
+			continue
+		}
+		b, ok := v.Export().(bool)
+		if !ok {
+			panic(vm.NewTypeError(op + ": " + k + " must be a boolean"))
+		}
+		return b, true
+	}
+	return false, false
+}
+
+func optJSStringListProp(vm *goja.Runtime, obj *goja.Object, m map[string]any, op, key string) ([]string, bool) {
+	v, present := jsObjProp(obj, m, key)
+	if !present || goja.IsUndefined(v) || goja.IsNull(v) {
+		return nil, false
+	}
+	arr, ok := v.Export().([]any)
+	if !ok {
+		if strArr, okStr := v.Export().([]string); okStr {
+			return strArr, true
+		}
+		panic(vm.NewTypeError(op + ": " + key + " must be an array of strings"))
+	}
+	out := make([]string, 0, len(arr))
+	for _, el := range arr {
+		s, okS := el.(string)
+		if !okS || strings.TrimSpace(s) == "" {
+			panic(vm.NewTypeError(op + ": " + key + " entries must be non-empty strings"))
+		}
+		out = append(out, strings.TrimSpace(s))
+	}
+	return out, true
+}
+
+func optJSStringOrListProp(vm *goja.Runtime, obj *goja.Object, m map[string]any, op, key string) ([]string, bool) {
+	v, present := jsObjProp(obj, m, key)
+	if !present || goja.IsUndefined(v) || goja.IsNull(v) {
+		return nil, false
+	}
+	return parseJSStringOrArrayValue(vm, op, key, v), true
+}
+
+func parseJSStringOrArrayValue(vm *goja.Runtime, op, field string, v goja.Value) []string {
+	if s, ok := v.Export().(string); ok {
+		if strings.TrimSpace(s) == "" {
+			panic(vm.NewTypeError(op + ": " + field + " must be a non-empty string"))
+		}
+		return []string{strings.TrimSpace(s)}
+	}
+	if strArr, ok := v.Export().([]string); ok {
+		out := make([]string, 0, len(strArr))
+		for _, s := range strArr {
+			if strings.TrimSpace(s) == "" {
+				panic(vm.NewTypeError(op + ": " + field + " entries must be non-empty strings"))
+			}
+			out = append(out, strings.TrimSpace(s))
+		}
+		return out
+	}
+	arr, ok := v.Export().([]any)
+	if !ok {
+		panic(vm.NewTypeError(op + ": " + field + " must be a string or array of strings"))
+	}
+	out := make([]string, 0, len(arr))
+	for _, el := range arr {
+		s, okS := el.(string)
+		if !okS || strings.TrimSpace(s) == "" {
+			panic(vm.NewTypeError(op + ": " + field + " entries must be non-empty strings"))
+		}
+		out = append(out, strings.TrimSpace(s))
+	}
+	return out
+}
+
+func parseJSQuestionOptions(vm *goja.Runtime, op string, v goja.Value) []question.Option {
+	arr, ok := v.Export().([]any)
+	if !ok {
+		panic(vm.NewTypeError(op + ": options must be an array of strings or option objects"))
+	}
+	out := make([]question.Option, 0, len(arr))
+	for i, raw := range arr {
+		switch item := raw.(type) {
+		case string:
+			lbl := strings.TrimSpace(item)
+			if lbl == "" {
+				panic(vm.NewTypeError(op + fmt.Sprintf(": options[%d] must not be empty", i)))
+			}
+			out = append(out, question.Option{
+				ID:    fmt.Sprintf("opt-%d", i+1),
+				Label: lbl,
+			})
+		case map[string]any:
+			lbl, _ := item["label"].(string)
+			lbl = strings.TrimSpace(lbl)
+			if lbl == "" {
+				panic(vm.NewTypeError(op + fmt.Sprintf(": options[%d].label must be a non-empty string", i)))
+			}
+			idStr := ""
+			if rawID, exists := item["id"]; exists && rawID != nil {
+				s, okID := rawID.(string)
+				if !okID {
+					panic(vm.NewTypeError(op + fmt.Sprintf(": options[%d].id must be a string", i)))
+				}
+				idStr = strings.TrimSpace(s)
+			}
+			descStr := ""
+			if rawDesc, exists := item["description"]; exists && rawDesc != nil {
+				s, okDesc := rawDesc.(string)
+				if !okDesc {
+					panic(vm.NewTypeError(op + fmt.Sprintf(": options[%d].description must be a string", i)))
+				}
+				descStr = strings.TrimSpace(s)
+			}
+			rec := false
+			if rawRec, exists := item["recommended"]; exists && rawRec != nil {
+				b, okRec := rawRec.(bool)
+				if !okRec {
+					panic(vm.NewTypeError(op + fmt.Sprintf(": options[%d].recommended must be a boolean", i)))
+				}
+				rec = b
+			}
+			out = append(out, question.Option{
+				ID:          idStr,
+				Label:       lbl,
+				Description: descStr,
+				Recommended: rec,
+			})
+		default:
+			panic(vm.NewTypeError(op + fmt.Sprintf(": options[%d] must be a string or plain object", i)))
+		}
+	}
+	return out
 }
 
 func (s *scriptSession) resolveQuestion(ref string) (question.Question, error) {
@@ -2757,12 +3175,17 @@ func (s *scriptSession) listQuestionsWithLimit(filter question.ListQuestionsFilt
 }
 
 func (s *scriptSession) searchProjectQuestions(projID uuid.UUID, q language.SearchQuery) ([]map[string]any, error) {
-	if len(q.Statuses) > 0 || len(q.Tags) > 0 || q.Blocked != nil || q.Claimed != nil || q.Parent != "" || q.ExternalID != "" || q.HasMarkdownDoc != nil || q.Actor != "" {
+	if q.HasTaskOnlyStatus || len(q.Tags) > 0 || q.Blocked != nil || q.Claimed != nil || q.Parent != "" || q.ExternalID != "" || q.HasMarkdownDoc != nil || q.Actor != "" {
 		return []map[string]any{}, nil
 	}
 	filter := question.ListQuestionsFilter{
 		WorkspaceID: s.wsID,
 		ProjectID:   projID,
+		SearchQuery: strings.Join(q.Terms, " "),
+	}
+	if len(q.QuestionStatuses) == 1 {
+		st := question.Status(q.QuestionStatuses[0])
+		filter.Status = &st
 	}
 	if q.Objective != "" {
 		o, err := s.resolveObjective(projID, q.Objective)
@@ -2774,6 +3197,16 @@ func (s *scriptSession) searchProjectQuestions(projID uuid.UUID, q language.Sear
 		}
 		filter.ObjectiveID = &o.ID
 	}
+	if q.Task != "" {
+		t, err := s.resolveTaskQuietInProject(projID, q.Task)
+		if err != nil {
+			if errors.Is(err, errs.ErrNotFound) {
+				return []map[string]any{}, nil
+			}
+			return nil, err
+		}
+		filter.TaskID = &t.ID
+	}
 	items, err := s.listAllQuestions(filter)
 	if err != nil {
 		return nil, err
@@ -2783,8 +3216,17 @@ func (s *scriptSession) searchProjectQuestions(projID uuid.UUID, q language.Sear
 		if q.Priority != nil && it.PriorityRank != int32(*q.Priority) {
 			continue
 		}
-		if !q.MatchesText(it.Identifier, it.Title, it.Context, it.Answer, string(it.Status)) {
-			continue
+		if len(q.QuestionStatuses) > 1 {
+			okStatus := false
+			for _, s := range q.QuestionStatuses {
+				if strings.EqualFold(s, string(it.Status)) {
+					okStatus = true
+					break
+				}
+			}
+			if !okStatus {
+				continue
+			}
 		}
 		matched = append(matched, it)
 	}
@@ -2833,16 +3275,59 @@ func (s *scriptSession) buildQuestionMaps(
 			}
 		}
 
+		taskKeys := make([]string, 0, len(q.TaskIDs)+1)
+		taskIDStrs := make([]string, 0, len(q.TaskIDs)+1)
+		seenTasks := make(map[uuid.UUID]struct{}, len(q.TaskIDs)+1)
+		addTaskRef := func(tid uuid.UUID) {
+			if tid == uuid.Nil {
+				return
+			}
+			if _, dup := seenTasks[tid]; dup {
+				return
+			}
+			seenTasks[tid] = struct{}{}
+			taskIDStrs = append(taskIDStrs, tid.String())
+			if cached, ok := taskKeyCache[tid]; ok {
+				taskKeys = append(taskKeys, cached)
+			} else if t, err := s.taskSvc.GetTask(quietCtx, s.wsID, tid); err == nil {
+				taskKeyCache[tid] = t.Key
+				taskKeys = append(taskKeys, t.Key)
+			} else {
+				taskKeys = append(taskKeys, tid.String())
+			}
+		}
+		for _, tid := range q.TaskIDs {
+			addTaskRef(tid)
+		}
+		if len(taskIDStrs) == 0 && q.TaskID != nil {
+			addTaskRef(*q.TaskID)
+		}
 		taskKey := ""
 		var taskID any
-		if q.TaskID != nil && *q.TaskID != uuid.Nil {
-			taskID = q.TaskID.String()
-			if cached, ok := taskKeyCache[*q.TaskID]; ok {
-				taskKey = cached
-			} else if t, err := s.taskSvc.GetTask(quietCtx, s.wsID, *q.TaskID); err == nil {
-				taskKey = t.Key
-				taskKeyCache[*q.TaskID] = taskKey
-			}
+		if len(taskIDStrs) > 0 {
+			taskKey = taskKeys[0]
+			taskID = taskIDStrs[0]
+		}
+		mode := q.AnswerMode
+		if mode == "" {
+			mode = question.AnswerModeText
+		}
+		optMaps := make([]map[string]any, 0, len(q.Options))
+		for _, o := range q.Options {
+			optMaps = append(optMaps, map[string]any{
+				"id":          o.ID,
+				"label":       o.Label,
+				"description": o.Description,
+				"recommended": o.Recommended,
+			})
+		}
+		selIDs := append([]string{}, q.SelectedOptionIDs...)
+		if selIDs == nil {
+			selIDs = []string{}
+		}
+		allowCustom := q.AllowCustomAnswer
+		if mode == question.AnswerModeText {
+			allowCustom = true
 		}
 
 		var askedBy string
@@ -2876,10 +3361,16 @@ func (s *scriptSession) buildQuestionMaps(
 			"objectiveId":       objID,
 			"task":              taskKey,
 			"taskId":            taskID,
+			"tasks":             taskKeys,
+			"taskIds":           taskIDStrs,
 			"title":             q.Title,
 			"context":           q.Context,
 			"status":            string(q.Status),
 			"priority":          int(q.PriorityRank),
+			"mode":              string(mode),
+			"options":           optMaps,
+			"allowCustom":       allowCustom,
+			"selectedOptionIds": selIDs,
 			"answer":            q.Answer,
 			"askedByActorId":    askedBy,
 			"answeredByActorId": answeredBy,

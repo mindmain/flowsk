@@ -764,6 +764,9 @@ type SearchView struct {
 	// Goals contains matching strategic goals/objectives.
 	Goals []ObjectiveView `json:"goals,omitempty"`
 
+	// Questions contains matching clarification questions.
+	Questions []QuestionView `json:"questions,omitempty"`
+
 	// SDKMethods contains matching Code Mode JS SDK methods when Scope == "sdk".
 	SDKMethods []SDKMethodView `json:"sdk_methods,omitempty"`
 }
@@ -2231,6 +2234,21 @@ type BlueprintBundleView struct {
 	Markdown string `json:"markdown"`
 }
 
+// QuestionOptionView describes one selectable choice on a structured Question.
+type QuestionOptionView struct {
+	// ID is the stable option identifier unique within the question.
+	ID string `json:"id"`
+
+	// Label is the concise human-facing option title.
+	Label string `json:"label"`
+
+	// Description provides an optional one-line trade-off hint.
+	Description string `json:"description,omitempty"`
+
+	// Recommended marks this option as the preferred default choice.
+	Recommended bool `json:"recommended,omitempty"`
+}
+
 // CreateQuestionInput carries parameters for `flowsk question ask` (`create`).
 type CreateQuestionInput struct {
 	// Workspace identifies the owning workspace UUID or slug.
@@ -2245,6 +2263,9 @@ type CreateQuestionInput struct {
 	// Task optionally links the question to a task UUID or compact key (e.g., "FLW-12").
 	Task string `json:"task,omitempty"`
 
+	// Tasks optionally links the question to multiple task UUIDs or compact keys.
+	Tasks []string `json:"tasks,omitempty"`
+
 	// Title is the concise single-line question headline.
 	Title string `json:"title"`
 
@@ -2253,6 +2274,18 @@ type CreateQuestionInput struct {
 
 	// Priority ranks question urgency (0=none, 1=urgent .. 4=low).
 	Priority int `json:"priority"`
+
+	// AnswerMode specifies text, single_select, or multi_select.
+	AnswerMode string `json:"answer_mode,omitempty"`
+
+	// Options defines selectable choices for structured answer modes.
+	Options []QuestionOptionView `json:"options,omitempty"`
+
+	// AllowCustomAnswer optionally overrides whether custom notes/answers are allowed (default true).
+	AllowCustomAnswer *bool `json:"allow_custom_answer,omitempty"`
+
+	// Force bypasses the soft server-side deduplication check when true.
+	Force bool `json:"force,omitempty"`
 
 	// Actor identifies the human or agent raising the question.
 	Actor string `json:"actor,omitempty"`
@@ -2311,6 +2344,30 @@ type UpdateQuestionInput struct {
 	// Task updates or clears the linked task when non-nil ("" clears).
 	Task *string `json:"task,omitempty"`
 
+	// Tasks replaces all linked tasks when ReplaceTasks is true.
+	Tasks []string `json:"tasks,omitempty"`
+
+	// ReplaceTasks replaces linked tasks with Tasks when true.
+	ReplaceTasks bool `json:"replace_tasks,omitempty"`
+
+	// AddTasks attaches additional tasks without removing existing links.
+	AddTasks []string `json:"add_tasks,omitempty"`
+
+	// RemoveTasks detaches specified tasks from this question.
+	RemoveTasks []string `json:"remove_tasks,omitempty"`
+
+	// AnswerMode updates the answer mode when non-nil.
+	AnswerMode *string `json:"answer_mode,omitempty"`
+
+	// Options replaces structured choices when ReplaceOptions is true.
+	Options []QuestionOptionView `json:"options,omitempty"`
+
+	// ReplaceOptions updates structured choices from Options when true.
+	ReplaceOptions bool `json:"replace_options,omitempty"`
+
+	// AllowCustomAnswer updates whether custom answers/notes are permitted when non-nil.
+	AllowCustomAnswer *bool `json:"allow_custom_answer,omitempty"`
+
 	// Actor identifies the principal updating the question.
 	Actor string `json:"actor,omitempty"`
 }
@@ -2326,8 +2383,11 @@ type AnswerQuestionInput struct {
 	// Question identifies the target question UUID or compact key (e.g., "FLW-Q1").
 	Question string `json:"question"`
 
-	// Answer holds the authoritative Markdown answer text.
-	Answer string `json:"answer"`
+	// Answer holds the authoritative Markdown answer or supplemental note.
+	Answer string `json:"answer,omitempty"`
+
+	// SelectedOptionIDs lists option IDs selected for structured questions.
+	SelectedOptionIDs []string `json:"selected_option_ids,omitempty"`
 
 	// Actor identifies the principal answering the question.
 	Actor string `json:"actor,omitempty"`
@@ -2401,8 +2461,14 @@ type QuestionView struct {
 	// ObjectiveKey holds the linked objective slug, key, or UUID when present.
 	ObjectiveKey string `json:"objective_key,omitempty"`
 
-	// TaskKey holds the linked task key or UUID when present.
+	// TaskKey holds the primary linked task key or UUID when present.
 	TaskKey string `json:"task_key,omitempty"`
+
+	// TaskKeys holds all linked task keys or UUIDs in deterministic order.
+	TaskKeys []string `json:"task_keys,omitempty"`
+
+	// TaskIDs holds all linked task UUIDs in deterministic order.
+	TaskIDs []string `json:"task_ids,omitempty"`
 
 	// Title is the concise question headline.
 	Title string `json:"title"`
@@ -2415,6 +2481,18 @@ type QuestionView struct {
 
 	// Priority ranks urgency (0=none, 1=urgent .. 4=low).
 	Priority int `json:"priority"`
+
+	// AnswerMode indicates text, single_select, or multi_select.
+	AnswerMode string `json:"answer_mode,omitempty"`
+
+	// Options lists structured selectable choices when defined.
+	Options []QuestionOptionView `json:"options,omitempty"`
+
+	// AllowCustomAnswer indicates whether custom notes/answers are permitted.
+	AllowCustomAnswer bool `json:"allow_custom_answer,omitempty"`
+
+	// SelectedOptionIDs lists selected option identifiers recorded upon resolution.
+	SelectedOptionIDs []string `json:"selected_option_ids,omitempty"`
 
 	// Answer holds the authoritative Markdown answer or dismissal rationale once resolved.
 	Answer string `json:"answer,omitempty"`
@@ -3158,6 +3236,9 @@ type SyncEntityCountsView struct {
 	// Questions is the count of rows in `questions`.
 	Questions int64 `json:"questions"`
 
+	// QuestionTasks is the count of rows in `question_tasks`.
+	QuestionTasks int64 `json:"question_tasks"`
+
 	// ProjectDocs is the count of extended project Markdown files in mdstore.
 	ProjectDocs int64 `json:"project_docs"`
 
@@ -3179,6 +3260,7 @@ func (c SyncEntityCountsView) Total() int64 {
 		c.TaskRelations +
 		c.TaskComments +
 		c.Questions +
+		c.QuestionTasks +
 		c.ProjectDocs +
 		c.TaskDocs
 }
@@ -3243,6 +3325,9 @@ type SyncDiffSummaryView struct {
 
 	// Questions breaks down questions row diffs.
 	Questions SyncEntityDiffCountsView `json:"questions"`
+
+	// QuestionTasks breaks down question_tasks row diffs.
+	QuestionTasks SyncEntityDiffCountsView `json:"question_tasks"`
 
 	// ProjectDocs breaks down project Markdown doc diffs.
 	ProjectDocs SyncEntityDiffCountsView `json:"project_docs"`

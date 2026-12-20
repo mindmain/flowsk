@@ -2945,23 +2945,51 @@ func (c *dualModeClient) CreateQuestion(ctx context.Context, in cli.CreateQuesti
 		}
 		objID = &obj.ID
 	}
-	var taskID *uuid.UUID
-	if strings.TrimSpace(in.Task) != "" {
-		t, tErr := eng.resolveTaskInProject(authctx.WithSuppressTaskSignal(authCtx), ws.ID, proj.ID, in.Task)
-		if tErr != nil {
-			return cli.QuestionView{}, tErr
+	suppressCtx := authctx.WithSuppressTaskSignal(authCtx)
+	seenTasks := make(map[uuid.UUID]struct{})
+	var taskIDs []uuid.UUID
+	appendTaskRef := func(ref string) error {
+		trimmed := strings.TrimSpace(ref)
+		if trimmed == "" {
+			return nil
 		}
-		taskID = &t.ID
+		t, tErr := eng.resolveTaskInProject(suppressCtx, ws.ID, proj.ID, trimmed)
+		if tErr != nil {
+			return tErr
+		}
+		if _, dup := seenTasks[t.ID]; !dup {
+			seenTasks[t.ID] = struct{}{}
+			taskIDs = append(taskIDs, t.ID)
+		}
+		return nil
+	}
+	if err := appendTaskRef(in.Task); err != nil {
+		return cli.QuestionView{}, err
+	}
+	for _, ref := range in.Tasks {
+		if err := appendTaskRef(ref); err != nil {
+			return cli.QuestionView{}, err
+		}
+	}
+	var primaryTaskID *uuid.UUID
+	if len(taskIDs) > 0 {
+		id := taskIDs[0]
+		primaryTaskID = &id
 	}
 	prio := int32(in.Priority)
 	created, err := eng.questionSvc.CreateQuestion(authCtx, question.CreateQuestionInput{
-		WorkspaceID:  ws.ID,
-		ProjectID:    proj.ID,
-		ObjectiveID:  objID,
-		TaskID:       taskID,
-		Title:        in.Title,
-		Context:      in.Context,
-		PriorityRank: &prio,
+		WorkspaceID:       ws.ID,
+		ProjectID:         proj.ID,
+		ObjectiveID:       objID,
+		TaskID:            primaryTaskID,
+		TaskIDs:           taskIDs,
+		Title:             in.Title,
+		Context:           in.Context,
+		PriorityRank:      &prio,
+		AnswerMode:        question.AnswerMode(strings.ToLower(strings.TrimSpace(in.AnswerMode))),
+		Options:           cliQuestionOptionsToDomain(in.Options),
+		AllowCustomAnswer: in.AllowCustomAnswer,
+		Force:             in.Force,
 	})
 	if err != nil {
 		return cli.QuestionView{}, err
@@ -3088,10 +3116,11 @@ func (c *dualModeClient) UpdateQuestion(ctx context.Context, in cli.UpdateQuesti
 		return cli.QuestionView{}, err
 	}
 	upd := question.UpdateQuestionInput{
-		WorkspaceID: ws.ID,
-		QuestionID:  target.ID,
-		Title:       in.Title,
-		Context:     in.Context,
+		WorkspaceID:       ws.ID,
+		QuestionID:        target.ID,
+		Title:             in.Title,
+		Context:           in.Context,
+		AllowCustomAnswer: in.AllowCustomAnswer,
 	}
 	if in.Priority != nil {
 		pr := int32(*in.Priority)
@@ -3108,16 +3137,62 @@ func (c *dualModeClient) UpdateQuestion(ctx context.Context, in cli.UpdateQuesti
 			upd.ObjectiveID = &obj.ID
 		}
 	}
+	suppressCtx := authctx.WithSuppressTaskSignal(authCtx)
+	resolveTaskList := func(refs []string) ([]uuid.UUID, error) {
+		out := make([]uuid.UUID, 0, len(refs))
+		for _, ref := range refs {
+			trimmed := strings.TrimSpace(ref)
+			if trimmed == "" {
+				continue
+			}
+			t, tErr := eng.resolveTaskInProject(suppressCtx, ws.ID, target.ProjectID, trimmed)
+			if tErr != nil {
+				return nil, tErr
+			}
+			out = append(out, t.ID)
+		}
+		return out, nil
+	}
 	if in.Task != nil {
 		if strings.TrimSpace(*in.Task) == "" {
 			upd.ClearTask = true
 		} else {
-			t, tErr := eng.resolveTaskInProject(authctx.WithSuppressTaskSignal(authCtx), ws.ID, target.ProjectID, *in.Task)
+			t, tErr := eng.resolveTaskInProject(suppressCtx, ws.ID, target.ProjectID, *in.Task)
 			if tErr != nil {
 				return cli.QuestionView{}, tErr
 			}
 			upd.TaskID = &t.ID
 		}
+	}
+	if in.ReplaceTasks {
+		ids, tErr := resolveTaskList(in.Tasks)
+		if tErr != nil {
+			return cli.QuestionView{}, tErr
+		}
+		upd.ReplaceTaskIDs = true
+		upd.TaskIDs = ids
+	}
+	if len(in.AddTasks) > 0 {
+		ids, tErr := resolveTaskList(in.AddTasks)
+		if tErr != nil {
+			return cli.QuestionView{}, tErr
+		}
+		upd.AddTaskIDs = ids
+	}
+	if len(in.RemoveTasks) > 0 {
+		ids, tErr := resolveTaskList(in.RemoveTasks)
+		if tErr != nil {
+			return cli.QuestionView{}, tErr
+		}
+		upd.RemoveTaskIDs = ids
+	}
+	if in.AnswerMode != nil {
+		am := question.AnswerMode(strings.ToLower(strings.TrimSpace(*in.AnswerMode)))
+		upd.AnswerMode = &am
+	}
+	if in.ReplaceOptions {
+		upd.ReplaceOptions = true
+		upd.Options = cliQuestionOptionsToDomain(in.Options)
 	}
 	updated, err := eng.questionSvc.UpdateQuestion(authCtx, upd)
 	if err != nil {
@@ -3142,9 +3217,10 @@ func (c *dualModeClient) AnswerQuestion(ctx context.Context, in cli.AnswerQuesti
 		return cli.QuestionView{}, err
 	}
 	answered, err := eng.questionSvc.AnswerQuestion(authCtx, question.AnswerQuestionInput{
-		WorkspaceID: ws.ID,
-		QuestionID:  target.ID,
-		Answer:      in.Answer,
+		WorkspaceID:       ws.ID,
+		QuestionID:        target.ID,
+		Answer:            in.Answer,
+		SelectedOptionIDs: in.SelectedOptionIDs,
 	})
 	if err != nil {
 		return cli.QuestionView{}, err
@@ -3277,18 +3353,46 @@ func (e *localEngine) buildQuestionViews(ctx context.Context, wsID uuid.UUID, it
 				objSlugs[oid] = objKey
 			}
 		}
-		var taskKey string
-		if q.TaskID != nil && *q.TaskID != uuid.Nil {
-			tid := *q.TaskID
-			if cached, ok := taskKeys[tid]; ok {
-				taskKey = cached
-			} else if t, err := e.taskSvc.GetTask(suppressCtx, wsID, tid); err == nil {
-				taskKey = firstNonEmpty(t.Key, tid.String())
-				taskKeys[tid] = taskKey
-			} else {
-				taskKey = tid.String()
-				taskKeys[tid] = taskKey
+		rawTaskIDs := q.TaskIDs
+		if len(rawTaskIDs) == 0 && q.TaskID != nil && *q.TaskID != uuid.Nil {
+			rawTaskIDs = []uuid.UUID{*q.TaskID}
+		}
+		var (
+			resolvedTaskIDs  []string
+			resolvedTaskKeys []string
+			taskKey          string
+		)
+		if len(rawTaskIDs) > 0 {
+			resolvedTaskIDs = make([]string, 0, len(rawTaskIDs))
+			resolvedTaskKeys = make([]string, 0, len(rawTaskIDs))
+			for _, tid := range rawTaskIDs {
+				if tid == uuid.Nil {
+					continue
+				}
+				var key string
+				if cached, ok := taskKeys[tid]; ok {
+					key = cached
+				} else if t, err := e.taskSvc.GetTask(suppressCtx, wsID, tid); err == nil {
+					key = firstNonEmpty(t.Key, tid.String())
+					taskKeys[tid] = key
+				} else {
+					key = tid.String()
+					taskKeys[tid] = key
+				}
+				resolvedTaskIDs = append(resolvedTaskIDs, tid.String())
+				resolvedTaskKeys = append(resolvedTaskKeys, key)
 			}
+			if len(resolvedTaskKeys) > 0 {
+				taskKey = resolvedTaskKeys[0]
+			}
+		}
+		answerMode := string(q.AnswerMode)
+		if answerMode == "" {
+			answerMode = string(question.AnswerModeText)
+		}
+		var selectedIDs []string
+		if len(q.SelectedOptionIDs) > 0 {
+			selectedIDs = append([]string(nil), q.SelectedOptionIDs...)
 		}
 		var answeredAtCopy *time.Time
 		if q.AnsweredAt != nil && !q.AnsweredAt.IsZero() {
@@ -3296,22 +3400,60 @@ func (e *localEngine) buildQuestionViews(ctx context.Context, wsID uuid.UUID, it
 			answeredAtCopy = &ts
 		}
 		out = append(out, cli.QuestionView{
-			ID:           q.ID.String(),
-			WorkspaceID:  q.WorkspaceID.String(),
-			ProjectID:    q.ProjectID.String(),
-			Key:          q.Identifier,
-			ObjectiveKey: objKey,
-			TaskKey:      taskKey,
-			Title:        q.Title,
-			Context:      q.Context,
-			Status:       string(q.Status),
-			Priority:     int(q.PriorityRank),
-			Answer:       q.Answer,
-			AskedBy:      askedBy,
-			AnsweredBy:   answeredBy,
-			AnsweredAt:   answeredAtCopy,
-			CreatedAt:    q.CreatedAt,
-			UpdatedAt:    q.UpdatedAt,
+			ID:                q.ID.String(),
+			WorkspaceID:       q.WorkspaceID.String(),
+			ProjectID:         q.ProjectID.String(),
+			Key:               q.Identifier,
+			ObjectiveKey:      objKey,
+			TaskKey:           taskKey,
+			TaskKeys:          resolvedTaskKeys,
+			TaskIDs:           resolvedTaskIDs,
+			Title:             q.Title,
+			Context:           q.Context,
+			Status:            string(q.Status),
+			Priority:          int(q.PriorityRank),
+			AnswerMode:        answerMode,
+			Options:           domainQuestionOptionsToCLI(q.Options),
+			AllowCustomAnswer: q.AllowCustomAnswer,
+			SelectedOptionIDs: selectedIDs,
+			Answer:            q.Answer,
+			AskedBy:           askedBy,
+			AnsweredBy:        answeredBy,
+			AnsweredAt:        answeredAtCopy,
+			CreatedAt:         q.CreatedAt,
+			UpdatedAt:         q.UpdatedAt,
+		})
+	}
+	return out
+}
+
+func cliQuestionOptionsToDomain(opts []cli.QuestionOptionView) []question.Option {
+	if len(opts) == 0 {
+		return nil
+	}
+	out := make([]question.Option, 0, len(opts))
+	for _, o := range opts {
+		out = append(out, question.Option{
+			ID:          o.ID,
+			Label:       o.Label,
+			Description: o.Description,
+			Recommended: o.Recommended,
+		})
+	}
+	return out
+}
+
+func domainQuestionOptionsToCLI(opts []question.Option) []cli.QuestionOptionView {
+	if len(opts) == 0 {
+		return nil
+	}
+	out := make([]cli.QuestionOptionView, 0, len(opts))
+	for _, o := range opts {
+		out = append(out, cli.QuestionOptionView{
+			ID:          o.ID,
+			Label:       o.Label,
+			Description: o.Description,
+			Recommended: o.Recommended,
 		})
 	}
 	return out

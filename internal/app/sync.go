@@ -980,6 +980,7 @@ func domainCountsToCLI(c domainsync.EntityCounts) cli.SyncEntityCountsView {
 		TaskRelations:   c.TaskRelations,
 		TaskComments:    c.TaskComments,
 		Questions:       c.Questions,
+		QuestionTasks:   c.QuestionTasks,
 		ProjectDocs:     c.ProjectDocs,
 		TaskDocs:        c.TaskDocs,
 	}
@@ -1006,6 +1007,7 @@ func protoCountsToDomain(pb *flowsk_sync_pb.InstanceEntityCounts) domainsync.Ent
 		TaskRelations:   pb.GetTaskRelations(),
 		TaskComments:    pb.GetTaskComments(),
 		Questions:       pb.GetQuestions(),
+		QuestionTasks:   pb.GetQuestionTasks(),
 		ProjectDocs:     pb.GetProjectDocs(),
 		TaskDocs:        pb.GetTaskDocs(),
 	}
@@ -1035,6 +1037,7 @@ func domainDiffSummaryToCLI(d domainsync.SyncDiffSummary) cli.SyncDiffSummaryVie
 		TaskRelations:   toView(d.TaskRelations),
 		TaskComments:    toView(d.TaskComments),
 		Questions:       toView(d.Questions),
+		QuestionTasks:   toView(d.QuestionTasks),
 		ProjectDocs:     toView(d.ProjectDocs),
 		TaskDocs:        toView(d.TaskDocs),
 		SampleKeys:      append([]string(nil), d.SampleKeys...),
@@ -1071,6 +1074,7 @@ func protoDiffSummaryToCLI(pb *flowsk_sync_pb.SyncDiffSummary) cli.SyncDiffSumma
 		TaskRelations:   toView(pb.GetTaskRelations()),
 		TaskComments:    toView(pb.GetTaskComments()),
 		Questions:       toView(pb.GetQuestions()),
+		QuestionTasks:   toView(pb.GetQuestionTasks()),
 		ProjectDocs:     toView(pb.GetProjectDocs()),
 		TaskDocs:        toView(pb.GetTaskDocs()),
 		SampleKeys:      append([]string(nil), pb.GetSampleKeys()...),
@@ -1104,6 +1108,7 @@ func protoSnapshotToDomain(op string, pb *flowsk_sync_pb.InstanceSnapshot) (doma
 		TaskRelations:     make([]domainsync.TaskRelationRow, 0, len(pb.GetTaskRelations())),
 		TaskComments:      make([]domainsync.TaskCommentRow, 0, len(pb.GetTaskComments())),
 		Questions:         make([]domainsync.QuestionRow, 0, len(pb.GetQuestions())),
+		QuestionTasks:     make([]domainsync.QuestionTaskRow, 0, len(pb.GetQuestionTasks())),
 		ProjectDocs:       make([]domainsync.DocRecord, 0, len(pb.GetProjectDocs())),
 		TaskDocs:          make([]domainsync.DocRecord, 0, len(pb.GetTaskDocs())),
 	}
@@ -1502,13 +1507,38 @@ func protoSnapshotToDomain(op string, pb *flowsk_sync_pb.InstanceSnapshot) (doma
 			Context:           q.GetContext(),
 			Status:            q.GetStatus(),
 			PriorityRank:      q.GetPriorityRank(),
-			Answer:            q.GetAnswer(),
-			AskedByActorID:    askedBy,
-			AnsweredByActorID: answeredBy,
-			AnsweredAt:        syncProtoToTimePtr(q.GetAnsweredAt()),
-			CreatedAt:         syncProtoToTime(q.GetCreatedAt()),
-			UpdatedAt:         syncProtoToTime(q.GetUpdatedAt()),
-			DeletedAt:         syncProtoToTimePtr(q.GetDeletedAt()),
+			Answer:                q.GetAnswer(),
+			AnswerMode:            q.GetAnswerMode(),
+			OptionsJSON:           q.GetOptionsJson(),
+			AllowCustomAnswer:     q.GetAllowCustomAnswer(),
+			SelectedOptionIDsJSON: q.GetSelectedOptionIdsJson(),
+			AskedByActorID:        askedBy,
+			AnsweredByActorID:     answeredBy,
+			AnsweredAt:            syncProtoToTimePtr(q.GetAnsweredAt()),
+			CreatedAt:             syncProtoToTime(q.GetCreatedAt()),
+			UpdatedAt:             syncProtoToTime(q.GetUpdatedAt()),
+			DeletedAt:             syncProtoToTimePtr(q.GetDeletedAt()),
+		})
+	}
+
+	for i, qt := range pb.GetQuestionTasks() {
+		wsID, pErr := parseRequiredSyncUUID(op, fmt.Sprintf("question_tasks[%d].workspace_id", i), qt.GetWorkspaceId())
+		if pErr != nil {
+			return domainsync.InstanceSnapshot{}, pErr
+		}
+		qID, pErr := parseRequiredSyncUUID(op, fmt.Sprintf("question_tasks[%d].question_id", i), qt.GetQuestionId())
+		if pErr != nil {
+			return domainsync.InstanceSnapshot{}, pErr
+		}
+		tID, pErr := parseRequiredSyncUUID(op, fmt.Sprintf("question_tasks[%d].task_id", i), qt.GetTaskId())
+		if pErr != nil {
+			return domainsync.InstanceSnapshot{}, pErr
+		}
+		out.QuestionTasks = append(out.QuestionTasks, domainsync.QuestionTaskRow{
+			WorkspaceID: wsID,
+			QuestionID:  qID,
+			TaskID:      tID,
+			CreatedAt:   syncProtoToTime(qt.GetCreatedAt()),
 		})
 	}
 

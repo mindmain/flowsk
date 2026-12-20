@@ -292,6 +292,7 @@ type SearchOutput struct {
 	FormattedResults string
 	TaskMatches      int
 	GoalMatches      int
+	QuestionMatches  int
 	SDKMatches       int
 }
 
