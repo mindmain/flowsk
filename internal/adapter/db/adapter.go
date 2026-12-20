@@ -200,6 +200,26 @@ type TaskFullTextSearcher interface {
 	SearchTasksFullText(ctx context.Context, workspaceID uuid.UUID, projectID *uuid.UUID, terms []string, limit int) ([]TaskSearchMatch, error)
 }
 
+// QuestionSearchMatch represents a single active question hit returned by a
+// native full-text search query, pairing its UUID with a positive relevance score.
+type QuestionSearchMatch struct {
+	// QuestionID is the UUID of the matching active question.
+	QuestionID uuid.UUID
+
+	// Score is the relevance rank score (higher positive values rank first).
+	Score float64
+}
+
+// QuestionFullTextSearcher is an optional repository extension interface for
+// database backends providing native full-text search and ranking over questions
+// (SQLite FTS5 BM25 or PostgreSQL GIN tsvector).
+type QuestionFullTextSearcher interface {
+	// SearchQuestionsFullText searches active questions within workspaceID (optionally
+	// restricted to projectID) for all non-empty tokens in terms, returning matches
+	// ordered from most relevant to least relevant up to limit results.
+	SearchQuestionsFullText(ctx context.Context, workspaceID uuid.UUID, projectID *uuid.UUID, terms []string, limit int) ([]QuestionSearchMatch, error)
+}
+
 // DatabaseConnection composes the fine-grained repository and transaction manager
 // provider interfaces for bootstrap wiring, while individual transport handlers
 // embed ONLY the narrow single-method provider interfaces they actually consume.

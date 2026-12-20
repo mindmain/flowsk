@@ -17,8 +17,11 @@ import (
 
 const defaultFTSSearchLimit = 100
 
-// Compile-time check ensuring *TaskRepository satisfies db.TaskFullTextSearcher.
-var _ db.TaskFullTextSearcher = (*TaskRepository)(nil)
+// Compile-time checks ensuring repositories satisfy native full-text searcher interfaces.
+var (
+	_ db.TaskFullTextSearcher     = (*TaskRepository)(nil)
+	_ db.QuestionFullTextSearcher = (*QuestionRepository)(nil)
+)
 
 // ftsQueryExecutor abstracts `*sql.DB` and `*sql.Tx` for executing FTS5 queries.
 type ftsQueryExecutor interface {
@@ -212,6 +215,150 @@ LIMIT ?`
 		matches = append(matches, db.TaskSearchMatch{
 			TaskID: taskID,
 			Score:  score,
+		})
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, db.MapSQLDriverError(op, rowsErr)
+	}
+	return matches, nil
+}
+
+func (r *QuestionRepository) resolveFTSExecutor(op string) (ftsQueryExecutor, error) {
+	if r == nil {
+		return nil, errs.New(errs.ErrPreconditionFailed, op, "sqlite question repository is nil")
+	}
+	if r.scoped {
+		if r.scope == nil {
+			return nil, errs.Validation(op, "transaction scope is required", errs.FieldViolation{
+				Field:       "scope",
+				Description: "tx.Scope must not be nil when running scoped FTS5 search",
+			})
+		}
+		rawHandle := r.scope.TxHandle()
+		if rawHandle == nil {
+			return nil, errs.New(errs.ErrPreconditionFailed, op, "transaction scope carries a nil dialect handle")
+		}
+		var sqlTx *sql.Tx
+		switch h := rawHandle.(type) {
+		case TxHandle:
+			sqlTx = h.SQLTx
+		case *TxHandle:
+			if h != nil {
+				sqlTx = h.SQLTx
+			}
+		default:
+			return nil, errs.New(
+				errs.ErrPreconditionFailed,
+				op,
+				fmt.Sprintf("incompatible transaction dialect %q for %q FTS5 search", rawHandle.TxDialect(), db.DialectSQLite),
+			)
+		}
+		if sqlTx == nil {
+			return nil, errs.New(errs.ErrPreconditionFailed, op, "sqlite transaction handle holds a nil *sql.Tx")
+		}
+		return sqlTx, nil
+	}
+	if r.adapter == nil || r.adapter.readDB == nil {
+		return nil, errs.New(errs.ErrPreconditionFailed, op, "sqlite reader pool is not initialized")
+	}
+	return r.adapter.readDB, nil
+}
+
+// SearchQuestionsFullText searches active questions inside workspaceID (and optionally
+// projectID) using SQLite FTS5 weighted BM25 ranking across identifier (6.0),
+// title (10.0), context (3.0), options_text (4.0), and answer (3.0).
+func (r *QuestionRepository) SearchQuestionsFullText(
+	ctx context.Context,
+	workspaceID uuid.UUID,
+	projectID *uuid.UUID,
+	terms []string,
+	limit int,
+) ([]db.QuestionSearchMatch, error) {
+	const op = "sqlite.QuestionRepository.SearchQuestionsFullText"
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	if workspaceID == uuid.Nil {
+		return nil, errs.Validation(op, "workspace_id is required", errs.FieldViolation{
+			Field:       "workspace_id",
+			Description: "workspaceID must not be uuid.Nil",
+		})
+	}
+	matchExpr := BuildFTS5MatchQuery(terms)
+	if matchExpr == "" {
+		return nil, nil
+	}
+	effectiveLimit := limit
+	if effectiveLimit <= 0 {
+		effectiveLimit = defaultFTSSearchLimit
+	}
+	exec, err := r.resolveFTSExecutor(op)
+	if err != nil {
+		return nil, err
+	}
+
+	wsStr := workspaceID.String()
+	var (
+		query string
+		args  []any
+	)
+	if projectID != nil && *projectID != uuid.Nil {
+		query = `
+SELECT
+    question_search_fts.question_id,
+    bm25(question_search_fts, 0.0, 0.0, 0.0, 6.0, 10.0, 3.0, 4.0, 3.0) AS bm25_score
+FROM question_search_fts
+JOIN questions q ON q.id = question_search_fts.question_id
+WHERE question_search_fts.workspace_id = ?
+  AND q.workspace_id = ?
+  AND q.deleted_at IS NULL
+  AND question_search_fts.project_id = ?
+  AND question_search_fts MATCH ?
+ORDER BY bm25_score ASC, question_search_fts.question_id ASC
+LIMIT ?`
+		args = []any{wsStr, wsStr, projectID.String(), matchExpr, effectiveLimit}
+	} else {
+		query = `
+SELECT
+    question_search_fts.question_id,
+    bm25(question_search_fts, 0.0, 0.0, 0.0, 6.0, 10.0, 3.0, 4.0, 3.0) AS bm25_score
+FROM question_search_fts
+JOIN questions q ON q.id = question_search_fts.question_id
+WHERE question_search_fts.workspace_id = ?
+  AND q.workspace_id = ?
+  AND q.deleted_at IS NULL
+  AND question_search_fts MATCH ?
+ORDER BY bm25_score ASC, question_search_fts.question_id ASC
+LIMIT ?`
+		args = []any{wsStr, wsStr, matchExpr, effectiveLimit}
+	}
+
+	rows, err := exec.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	matches := make([]db.QuestionSearchMatch, 0)
+	for rows.Next() {
+		var (
+			qIDStr    string
+			bm25Score float64
+		)
+		if scanErr := rows.Scan(&qIDStr, &bm25Score); scanErr != nil {
+			return nil, db.MapSQLDriverError(op, scanErr)
+		}
+		qID, parseErr := uuid.Parse(qIDStr)
+		if parseErr != nil {
+			return nil, fmt.Errorf("%s: parse matched question_id %q: %w", op, qIDStr, parseErr)
+		}
+		score := -bm25Score
+		if score == 0 {
+			score = 0
+		}
+		matches = append(matches, db.QuestionSearchMatch{
+			QuestionID: qID,
+			Score:      score,
 		})
 	}
 	if rowsErr := rows.Err(); rowsErr != nil {

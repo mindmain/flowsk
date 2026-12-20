@@ -14,27 +14,30 @@ UPDATE questions
 SET
     status = 'answered',
     answer = ?1,
-    answered_by_actor_id = ?2,
-    answered_at = COALESCE(?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    selected_option_ids_json = ?2,
+    answered_by_actor_id = ?3,
+    answered_at = COALESCE(?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-WHERE workspace_id = ?4
-  AND id = ?5
+WHERE workspace_id = ?5
+  AND id = ?6
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
 `
 
 type AnswerQuestionParams struct {
-	Answer            string  `json:"answer"`
-	AnsweredByActorID *string `json:"answered_by_actor_id"`
-	AnsweredAt        *string `json:"answered_at"`
-	WorkspaceID       string  `json:"workspace_id"`
-	ID                string  `json:"id"`
+	Answer                string  `json:"answer"`
+	SelectedOptionIdsJson string  `json:"selected_option_ids_json"`
+	AnsweredByActorID     *string `json:"answered_by_actor_id"`
+	AnsweredAt            *string `json:"answered_at"`
+	WorkspaceID           string  `json:"workspace_id"`
+	ID                    string  `json:"id"`
 }
 
 // AnswerQuestion transitions an active question to 'answered' and records the authoritative answer and resolver metadata.
 func (q *Queries) AnswerQuestion(ctx context.Context, arg AnswerQuestionParams) (Question, error) {
 	row := q.db.QueryRowContext(ctx, answerQuestion,
 		arg.Answer,
+		arg.SelectedOptionIdsJson,
 		arg.AnsweredByActorID,
 		arg.AnsweredAt,
 		arg.WorkspaceID,
@@ -60,6 +63,10 @@ func (q *Queries) AnswerQuestion(ctx context.Context, arg AnswerQuestionParams) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
 	)
 	return i, err
 }
@@ -100,6 +107,10 @@ INSERT INTO questions (
     status,
     priority_rank,
     answer,
+    answer_mode,
+    options_json,
+    allow_custom_answer,
+    selected_option_ids_json,
     asked_by_actor_id,
     answered_by_actor_id,
     answered_at
@@ -118,27 +129,35 @@ INSERT INTO questions (
     ?12,
     ?13,
     ?14,
-    ?15
+    ?15,
+    ?16,
+    ?17,
+    ?18,
+    ?19
 )
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
 `
 
 type CreateQuestionParams struct {
-	ID                string  `json:"id"`
-	WorkspaceID       string  `json:"workspace_id"`
-	ProjectID         string  `json:"project_id"`
-	ObjectiveID       *string `json:"objective_id"`
-	TaskID            *string `json:"task_id"`
-	SequenceNumber    int64   `json:"sequence_number"`
-	Identifier        string  `json:"identifier"`
-	Title             string  `json:"title"`
-	Context           string  `json:"context"`
-	Status            string  `json:"status"`
-	PriorityRank      int64   `json:"priority_rank"`
-	Answer            string  `json:"answer"`
-	AskedByActorID    *string `json:"asked_by_actor_id"`
-	AnsweredByActorID *string `json:"answered_by_actor_id"`
-	AnsweredAt        *string `json:"answered_at"`
+	ID                    string  `json:"id"`
+	WorkspaceID           string  `json:"workspace_id"`
+	ProjectID             string  `json:"project_id"`
+	ObjectiveID           *string `json:"objective_id"`
+	TaskID                *string `json:"task_id"`
+	SequenceNumber        int64   `json:"sequence_number"`
+	Identifier            string  `json:"identifier"`
+	Title                 string  `json:"title"`
+	Context               string  `json:"context"`
+	Status                string  `json:"status"`
+	PriorityRank          int64   `json:"priority_rank"`
+	Answer                string  `json:"answer"`
+	AnswerMode            string  `json:"answer_mode"`
+	OptionsJson           string  `json:"options_json"`
+	AllowCustomAnswer     int64   `json:"allow_custom_answer"`
+	SelectedOptionIdsJson string  `json:"selected_option_ids_json"`
+	AskedByActorID        *string `json:"asked_by_actor_id"`
+	AnsweredByActorID     *string `json:"answered_by_actor_id"`
+	AnsweredAt            *string `json:"answered_at"`
 }
 
 // CreateQuestion inserts a new question record within a project and returns the persisted row.
@@ -156,6 +175,10 @@ func (q *Queries) CreateQuestion(ctx context.Context, arg CreateQuestionParams) 
 		arg.Status,
 		arg.PriorityRank,
 		arg.Answer,
+		arg.AnswerMode,
+		arg.OptionsJson,
+		arg.AllowCustomAnswer,
+		arg.SelectedOptionIdsJson,
 		arg.AskedByActorID,
 		arg.AnsweredByActorID,
 		arg.AnsweredAt,
@@ -180,8 +203,29 @@ func (q *Queries) CreateQuestion(ctx context.Context, arg CreateQuestionParams) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
 	)
 	return i, err
+}
+
+const deleteQuestionTasksByQuestion = `-- name: DeleteQuestionTasksByQuestion :exec
+DELETE FROM question_tasks
+WHERE workspace_id = ?1
+  AND question_id = ?2
+`
+
+type DeleteQuestionTasksByQuestionParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	QuestionID  string `json:"question_id"`
+}
+
+// DeleteQuestionTasksByQuestion removes all task link rows for a question within a workspace.
+func (q *Queries) DeleteQuestionTasksByQuestion(ctx context.Context, arg DeleteQuestionTasksByQuestionParams) error {
+	_, err := q.db.ExecContext(ctx, deleteQuestionTasksByQuestion, arg.WorkspaceID, arg.QuestionID)
+	return err
 }
 
 const dismissQuestion = `-- name: DismissQuestion :one
@@ -189,13 +233,14 @@ UPDATE questions
 SET
     status = 'dismissed',
     answer = ?1,
+    selected_option_ids_json = '[]',
     answered_by_actor_id = ?2,
     answered_at = COALESCE(?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE workspace_id = ?4
   AND id = ?5
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
 `
 
 type DismissQuestionParams struct {
@@ -235,12 +280,16 @@ func (q *Queries) DismissQuestion(ctx context.Context, arg DismissQuestionParams
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
 	)
 	return i, err
 }
 
 const getQuestionByID = `-- name: GetQuestionByID :one
-SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json
 FROM questions q
 WHERE q.workspace_id = ?1
   AND q.id = ?2
@@ -282,12 +331,16 @@ func (q *Queries) GetQuestionByID(ctx context.Context, arg GetQuestionByIDParams
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
 	)
 	return i, err
 }
 
 const getQuestionByIdentifier = `-- name: GetQuestionByIdentifier :one
-SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json
 FROM questions q
 WHERE q.workspace_id = ?1
   AND q.identifier = ?2
@@ -329,12 +382,127 @@ func (q *Queries) GetQuestionByIdentifier(ctx context.Context, arg GetQuestionBy
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
 	)
 	return i, err
 }
 
+const insertQuestionTask = `-- name: InsertQuestionTask :exec
+INSERT INTO question_tasks (
+    workspace_id,
+    question_id,
+    task_id
+) VALUES (
+    ?1,
+    ?2,
+    ?3
+)
+ON CONFLICT (question_id, task_id) DO NOTHING
+`
+
+type InsertQuestionTaskParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	QuestionID  string `json:"question_id"`
+	TaskID      string `json:"task_id"`
+}
+
+// InsertQuestionTask links an active question and active task inside the same workspace idempotently.
+func (q *Queries) InsertQuestionTask(ctx context.Context, arg InsertQuestionTaskParams) error {
+	_, err := q.db.ExecContext(ctx, insertQuestionTask, arg.WorkspaceID, arg.QuestionID, arg.TaskID)
+	return err
+}
+
+const listQuestionTaskLinksByQuestion = `-- name: ListQuestionTaskLinksByQuestion :many
+SELECT qt.workspace_id, qt.question_id, qt.task_id, qt.created_at
+FROM question_tasks qt
+JOIN tasks t
+    ON t.id = qt.task_id
+   AND t.workspace_id = qt.workspace_id
+   AND t.deleted_at IS NULL
+WHERE qt.workspace_id = ?1
+  AND qt.question_id = ?2
+ORDER BY qt.created_at ASC, qt.task_id ASC
+`
+
+type ListQuestionTaskLinksByQuestionParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	QuestionID  string `json:"question_id"`
+}
+
+// ListQuestionTaskLinksByQuestion returns all active task links for a single question inside a workspace.
+func (q *Queries) ListQuestionTaskLinksByQuestion(ctx context.Context, arg ListQuestionTaskLinksByQuestionParams) ([]QuestionTask, error) {
+	rows, err := q.db.QueryContext(ctx, listQuestionTaskLinksByQuestion, arg.WorkspaceID, arg.QuestionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []QuestionTask{}
+	for rows.Next() {
+		var i QuestionTask
+		if err := rows.Scan(
+			&i.WorkspaceID,
+			&i.QuestionID,
+			&i.TaskID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listQuestionTaskLinksByWorkspace = `-- name: ListQuestionTaskLinksByWorkspace :many
+SELECT qt.workspace_id, qt.question_id, qt.task_id, qt.created_at
+FROM question_tasks qt
+JOIN tasks t
+    ON t.id = qt.task_id
+   AND t.workspace_id = qt.workspace_id
+   AND t.deleted_at IS NULL
+WHERE qt.workspace_id = ?1
+ORDER BY qt.question_id ASC, qt.created_at ASC, qt.task_id ASC
+`
+
+// ListQuestionTaskLinksByWorkspace returns all active question-to-task links inside a workspace ordered deterministically.
+func (q *Queries) ListQuestionTaskLinksByWorkspace(ctx context.Context, workspaceID string) ([]QuestionTask, error) {
+	rows, err := q.db.QueryContext(ctx, listQuestionTaskLinksByWorkspace, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []QuestionTask{}
+	for rows.Next() {
+		var i QuestionTask
+		if err := rows.Scan(
+			&i.WorkspaceID,
+			&i.QuestionID,
+			&i.TaskID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listQuestions = `-- name: ListQuestions :many
-SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json
 FROM questions q
 JOIN projects p
     ON p.id = q.project_id
@@ -344,13 +512,24 @@ WHERE q.workspace_id = ?1
   AND q.deleted_at IS NULL
   AND (q.project_id = ?2 OR ?2 IS NULL)
   AND (q.objective_id = ?3 OR ?3 IS NULL)
-  AND (q.task_id = ?4 OR ?4 IS NULL)
+  AND (
+      q.task_id = ?4
+      OR ?4 IS NULL
+      OR EXISTS (
+          SELECT 1
+          FROM question_tasks qt
+          WHERE qt.workspace_id = q.workspace_id
+            AND qt.question_id = q.id
+            AND qt.task_id = ?4
+      )
+  )
   AND (q.status = ?5 OR ?5 IS NULL)
   AND (
       CAST(?6 AS TEXT) IS NULL
       OR instr(lower(q.identifier), lower(CAST(?6 AS TEXT))) > 0
       OR instr(lower(q.title), lower(CAST(?6 AS TEXT))) > 0
       OR instr(lower(q.context), lower(CAST(?6 AS TEXT))) > 0
+      OR instr(lower(q.options_json), lower(CAST(?6 AS TEXT))) > 0
       OR instr(lower(q.answer), lower(CAST(?6 AS TEXT))) > 0
   )
 ORDER BY
@@ -410,6 +589,10 @@ func (q *Queries) ListQuestions(ctx context.Context, arg ListQuestionsParams) ([
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.DeletedAt,
+			&i.AnswerMode,
+			&i.OptionsJson,
+			&i.AllowCustomAnswer,
+			&i.SelectedOptionIdsJson,
 		); err != nil {
 			return nil, err
 		}
@@ -453,6 +636,7 @@ UPDATE questions
 SET
     status = 'open',
     answer = '',
+    selected_option_ids_json = '[]',
     context = COALESCE(?1, context),
     answered_by_actor_id = NULL,
     answered_at = NULL,
@@ -460,7 +644,7 @@ SET
 WHERE workspace_id = ?2
   AND id = ?3
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
 `
 
 type ReopenQuestionParams struct {
@@ -492,6 +676,10 @@ func (q *Queries) ReopenQuestion(ctx context.Context, arg ReopenQuestionParams) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
 	)
 	return i, err
 }
@@ -549,21 +737,27 @@ SET
     title = COALESCE(?3, title),
     context = COALESCE(?4, context),
     priority_rank = COALESCE(?5, priority_rank),
+    answer_mode = COALESCE(?6, answer_mode),
+    options_json = COALESCE(?7, options_json),
+    allow_custom_answer = COALESCE(?8, allow_custom_answer),
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-WHERE workspace_id = ?6
-  AND id = ?7
+WHERE workspace_id = ?9
+  AND id = ?10
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
 `
 
 type UpdateQuestionParams struct {
-	ObjectiveID  *string `json:"objective_id"`
-	TaskID       *string `json:"task_id"`
-	Title        *string `json:"title"`
-	Context      *string `json:"context"`
-	PriorityRank *int64  `json:"priority_rank"`
-	WorkspaceID  string  `json:"workspace_id"`
-	ID           string  `json:"id"`
+	ObjectiveID       *string `json:"objective_id"`
+	TaskID            *string `json:"task_id"`
+	Title             *string `json:"title"`
+	Context           *string `json:"context"`
+	PriorityRank      *int64  `json:"priority_rank"`
+	AnswerMode        *string `json:"answer_mode"`
+	OptionsJson       *string `json:"options_json"`
+	AllowCustomAnswer *int64  `json:"allow_custom_answer"`
+	WorkspaceID       string  `json:"workspace_id"`
+	ID                string  `json:"id"`
 }
 
 // UpdateQuestion performs an atomic update on mutable metadata and nullable objective/task links of an active question.
@@ -574,6 +768,9 @@ func (q *Queries) UpdateQuestion(ctx context.Context, arg UpdateQuestionParams) 
 		arg.Title,
 		arg.Context,
 		arg.PriorityRank,
+		arg.AnswerMode,
+		arg.OptionsJson,
+		arg.AllowCustomAnswer,
 		arg.WorkspaceID,
 		arg.ID,
 	)
@@ -597,6 +794,10 @@ func (q *Queries) UpdateQuestion(ctx context.Context, arg UpdateQuestionParams) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
 	)
 	return i, err
 }

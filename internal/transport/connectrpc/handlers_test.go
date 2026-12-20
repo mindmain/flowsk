@@ -1260,21 +1260,54 @@ func (s *fakeQuestionService) CreateQuestion(ctx context.Context, in question.Cr
 		v := *in.TaskID
 		taskCopy = &v
 	}
+	taskIDs := append([]uuid.UUID(nil), in.TaskIDs...)
+	if taskCopy != nil && len(taskIDs) == 0 {
+		taskIDs = []uuid.UUID{*taskCopy}
+	} else if taskCopy == nil && len(taskIDs) > 0 {
+		first := taskIDs[0]
+		taskCopy = &first
+	}
+	if !in.Force {
+		for _, existing := range s.questions {
+			if existing.WorkspaceID == in.WorkspaceID && existing.ProjectID == in.ProjectID &&
+				existing.DeletedAt == nil && existing.Status != question.StatusDismissed &&
+				strings.EqualFold(existing.Title, title) {
+				return question.Question{}, errs.New(errs.ErrConflict, "fakeQuestionService.CreateQuestion",
+					fmt.Sprintf("similar question(s) already exist: %s [%s] %q", existing.Identifier, existing.Status, existing.Title))
+			}
+		}
+	}
+	mode := in.AnswerMode
+	if mode == "" {
+		if len(in.Options) > 0 {
+			mode = question.AnswerModeSingleSelect
+		} else {
+			mode = question.AnswerModeText
+		}
+	}
+	allowCustom := true
+	if in.AllowCustomAnswer != nil {
+		allowCustom = *in.AllowCustomAnswer
+	}
 	q := question.Question{
-		ID:             uuid.New(),
-		WorkspaceID:    in.WorkspaceID,
-		ProjectID:      in.ProjectID,
-		ObjectiveID:    objCopy,
-		TaskID:         taskCopy,
-		SequenceNumber: s.seq,
-		Identifier:     fmt.Sprintf("FLW-Q%d", s.seq),
-		Title:          title,
-		Context:        strings.TrimSpace(in.Context),
-		Status:         question.StatusOpen,
-		PriorityRank:   priority,
-		AskedByActorID: id.ActorID,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:                uuid.New(),
+		WorkspaceID:       in.WorkspaceID,
+		ProjectID:         in.ProjectID,
+		ObjectiveID:       objCopy,
+		TaskID:            taskCopy,
+		TaskIDs:           taskIDs,
+		SequenceNumber:    s.seq,
+		Identifier:        fmt.Sprintf("FLW-Q%d", s.seq),
+		Title:             title,
+		Context:           strings.TrimSpace(in.Context),
+		Status:            question.StatusOpen,
+		PriorityRank:      priority,
+		AnswerMode:        mode,
+		Options:           append([]question.Option(nil), in.Options...),
+		AllowCustomAnswer: allowCustom,
+		AskedByActorID:    id.ActorID,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	s.questions[q.ID] = q
 	return q.Clone(), nil
@@ -1391,9 +1424,54 @@ func (s *fakeQuestionService) UpdateQuestion(ctx context.Context, in question.Up
 	}
 	if in.ClearTask {
 		q.TaskID = nil
+		q.TaskIDs = nil
+	} else if in.ReplaceTaskIDs {
+		q.TaskIDs = append([]uuid.UUID(nil), in.TaskIDs...)
+		if len(q.TaskIDs) > 0 {
+			first := q.TaskIDs[0]
+			q.TaskID = &first
+		} else {
+			q.TaskID = nil
+		}
 	} else if in.TaskID != nil {
 		v := *in.TaskID
 		q.TaskID = &v
+		q.TaskIDs = []uuid.UUID{v}
+	}
+	if len(in.AddTaskIDs) > 0 {
+		q.TaskIDs = append(q.TaskIDs, in.AddTaskIDs...)
+		if q.TaskID == nil && len(q.TaskIDs) > 0 {
+			first := q.TaskIDs[0]
+			q.TaskID = &first
+		}
+	}
+	if len(in.RemoveTaskIDs) > 0 {
+		rm := make(map[uuid.UUID]struct{}, len(in.RemoveTaskIDs))
+		for _, id := range in.RemoveTaskIDs {
+			rm[id] = struct{}{}
+		}
+		var kept []uuid.UUID
+		for _, id := range q.TaskIDs {
+			if _, drop := rm[id]; !drop {
+				kept = append(kept, id)
+			}
+		}
+		q.TaskIDs = kept
+		if len(kept) > 0 {
+			first := kept[0]
+			q.TaskID = &first
+		} else {
+			q.TaskID = nil
+		}
+	}
+	if in.AnswerMode != nil {
+		q.AnswerMode = *in.AnswerMode
+	}
+	if in.ReplaceOptions {
+		q.Options = append([]question.Option(nil), in.Options...)
+	}
+	if in.AllowCustomAnswer != nil {
+		q.AllowCustomAnswer = *in.AllowCustomAnswer
 	}
 	q.UpdatedAt = time.Now().UTC()
 	s.questions[q.ID] = q
@@ -1418,6 +1496,10 @@ func (s *fakeQuestionService) AnswerQuestion(ctx context.Context, in question.An
 	actorID := id.ActorID
 	q.Status = question.StatusAnswered
 	q.Answer = strings.TrimSpace(in.Answer)
+	q.SelectedOptionIDs = append([]string(nil), in.SelectedOptionIDs...)
+	if q.Answer == "" && len(q.SelectedOptionIDs) > 0 {
+		q.Answer = strings.Join(q.SelectedOptionIDs, ", ")
+	}
 	q.AnsweredByActorID = &actorID
 	q.AnsweredAt = &now
 	q.UpdatedAt = now
@@ -1508,6 +1590,27 @@ func (s *fakeQuestionService) CountOpenByProject(ctx context.Context, workspaceI
 		}
 	}
 	return count, nil
+}
+
+func (s *fakeQuestionService) FindSimilarQuestions(ctx context.Context, workspaceID, projectID uuid.UUID, title, _ string, _ *uuid.UUID, limit int) ([]question.SimilarQuestion, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []question.SimilarQuestion
+	for _, q := range s.questions {
+		if q.WorkspaceID == workspaceID && q.ProjectID == projectID && q.DeletedAt == nil && q.Status != question.StatusDismissed &&
+			strings.EqualFold(q.Title, strings.TrimSpace(title)) {
+			out = append(out, question.SimilarQuestion{
+				ID: q.ID, Identifier: q.Identifier, Title: q.Title, Status: q.Status, Score: 1.0,
+			})
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 func attachAuth[T any](req *connect.Request[T], wsID, actorID uuid.UUID, handle string) *connect.Request[T] {
@@ -2925,5 +3028,99 @@ func TestTaskServiceHandler_UpdateTaskExternalMetadataAndAcknowledgeDrift(t *tes
 	}
 	if acked.GetExternalProvider() != extProvider || acked.GetExternalUrl() != extURL || acked.GetExternalStatus() != extStatus {
 		t.Fatalf("expected existing external metadata to be preserved on drift acknowledgement: %+v", acked)
+	}
+}
+
+func TestQuestionServiceHandler_V2ModesMultiTaskAndDedup(t *testing.T) {
+	t.Parallel()
+	wsID := uuid.New()
+	actorID := uuid.New()
+	projectID := uuid.New()
+	t1 := uuid.New()
+	t2 := uuid.New()
+	t3 := uuid.New()
+
+	svcs := &fakeServiceContainer{qSvc: newFakeQuestionService()}
+	mux := connectrpc.NewMux(
+		connectrpc.HandlerSet{Question: questionhandler.New(nil, svcs)},
+		connect.WithInterceptors(connectrpc.NewAuthContextInterceptor(nil)),
+	)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	qClient := flowsk_question_pbconnect.NewQuestionServiceClient(srv.Client(), srv.URL)
+	ctx := context.Background()
+	allowCustom := false
+	createResp, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId:       wsID.String(),
+		ActorId:           actorID.String(),
+		ProjectId:         projectID.String(),
+		TaskIds:           []string{t1.String(), t2.String()},
+		Title:             "Choose retry backoff mode",
+		AnswerMode:        flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_SINGLE_SELECT,
+		Options: []*flowsk_question_pb.QuestionOption{
+			{Id: "exp", Label: "Exponential", Recommended: true},
+			{Id: "lin", Label: "Linear"},
+		},
+		AllowCustomAnswer: &allowCustom,
+	}), wsID, actorID, "rpc-agent"))
+	if err != nil {
+		t.Fatalf("CreateQuestion v2: %v", err)
+	}
+	q := createResp.Msg.GetQuestion()
+	if q.GetAnswerMode() != flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_SINGLE_SELECT ||
+		len(q.GetTaskIds()) != 2 || len(q.GetOptions()) != 2 || q.GetAllowCustomAnswer() {
+		t.Fatalf("unexpected v2 question proto: %+v", q)
+	}
+
+	// Duplicate without force returns CodeAlreadyExists.
+	_, dupErr := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Choose retry backoff mode",
+	}), wsID, actorID, "rpc-agent"))
+	if connect.CodeOf(dupErr) != connect.CodeAlreadyExists {
+		t.Fatalf("expected CodeAlreadyExists for duplicate, got %v", dupErr)
+	}
+
+	// Force=true bypasses duplicate check.
+	if _, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Choose retry backoff mode",
+		Force:       true,
+	}), wsID, actorID, "rpc-agent")); err != nil {
+		t.Fatalf("CreateQuestion force=true failed: %v", err)
+	}
+
+	// Option-only answer succeeds without requiring non-empty answer string.
+	ansResp, err := qClient.AnswerQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.AnswerQuestionRequest{
+		WorkspaceId:       wsID.String(),
+		ActorId:           actorID.String(),
+		QuestionId:        q.GetId(),
+		SelectedOptionIds: []string{"exp"},
+	}), wsID, actorID, "rpc-agent"))
+	if err != nil {
+		t.Fatalf("AnswerQuestion option-only failed: %v", err)
+	}
+	if len(ansResp.Msg.GetQuestion().GetSelectedOptionIds()) != 1 || ansResp.Msg.GetQuestion().GetSelectedOptionIds()[0] != "exp" {
+		t.Fatalf("unexpected selected_option_ids: %+v", ansResp.Msg.GetQuestion().GetSelectedOptionIds())
+	}
+
+	// Add/remove task IDs via UpdateQuestion.
+	updResp, err := qClient.UpdateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.UpdateQuestionRequest{
+		WorkspaceId:   wsID.String(),
+		ActorId:       actorID.String(),
+		QuestionId:    q.GetId(),
+		AddTaskIds:    []string{t3.String()},
+		RemoveTaskIds: []string{t1.String()},
+	}), wsID, actorID, "rpc-agent"))
+	if err != nil {
+		t.Fatalf("UpdateQuestion add/remove task_ids: %v", err)
+	}
+	if len(updResp.Msg.GetQuestion().GetTaskIds()) != 2 || updResp.Msg.GetQuestion().GetTaskIds()[1] != t3.String() {
+		t.Fatalf("unexpected task_ids after update: %+v", updResp.Msg.GetQuestion().GetTaskIds())
 	}
 }

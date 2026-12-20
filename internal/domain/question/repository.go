@@ -50,8 +50,8 @@ type Repository interface {
 	Update(ctx context.Context, q Question) error
 
 	// Answer transitions an active Question to StatusAnswered and persists the
-	// authoritative answer, resolver actor UUID, and resolution timestamp.
-	Answer(ctx context.Context, workspaceID, questionID, actorID uuid.UUID, answer string, answeredAt time.Time) (Question, error)
+	// authoritative answer, selected option IDs, resolver actor UUID, and resolution timestamp.
+	Answer(ctx context.Context, workspaceID, questionID, actorID uuid.UUID, answer string, selectedOptionIDs []string, answeredAt time.Time) (Question, error)
 
 	// Reopen transitions an active Question back to StatusOpen, clears resolution
 	// metadata, and optionally replaces Context when non-nil.

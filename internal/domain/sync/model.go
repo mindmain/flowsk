@@ -83,13 +83,15 @@ type EntityCounts struct {
 	TaskComments int64
 	// Questions is the count of rows in `questions`.
 	Questions int64
+	// QuestionTasks is the count of rows in `question_tasks`.
+	QuestionTasks int64
 	// ProjectDocs is the count of extended project Markdown files in mdstore.
 	ProjectDocs int64
 	// TaskDocs is the count of extended task Markdown files in mdstore.
 	TaskDocs int64
 }
 
-// TotalSQL returns the sum of row counts across the 12 mirrored SQL tables.
+// TotalSQL returns the sum of row counts across the 13 mirrored SQL tables.
 func (c EntityCounts) TotalSQL() int64 {
 	return c.Workspaces +
 		c.Actors +
@@ -102,7 +104,8 @@ func (c EntityCounts) TotalSQL() int64 {
 		c.TaskLabels +
 		c.TaskRelations +
 		c.TaskComments +
-		c.Questions
+		c.Questions +
+		c.QuestionTasks
 }
 
 // Total returns the sum across all 14 mirrored collections (12 SQL tables + 2 mdstore collections).
@@ -200,6 +203,8 @@ type SyncDiffSummary struct {
 	TaskComments EntityDiffCounts
 	// Questions breaks down questions row diffs.
 	Questions EntityDiffCounts
+	// QuestionTasks breaks down question_tasks row diffs.
+	QuestionTasks EntityDiffCounts
 	// ProjectDocs breaks down project Markdown doc diffs.
 	ProjectDocs EntityDiffCounts
 	// TaskDocs breaks down task Markdown doc diffs.
@@ -553,6 +558,14 @@ type QuestionRow struct {
 	PriorityRank int32
 	// Answer is the authoritative answer or dismissal rationale.
 	Answer string
+	// AnswerMode is `text`, `single_select`, or `multi_select`.
+	AnswerMode string
+	// OptionsJSON holds the canonicalized JSON array of structured options.
+	OptionsJSON string
+	// AllowCustomAnswer indicates whether custom notes/answers are permitted.
+	AllowCustomAnswer bool
+	// SelectedOptionIDsJSON holds the canonicalized JSON array of selected option IDs.
+	SelectedOptionIDsJSON string
 	// AskedByActorID is the optional asking actor row UUID.
 	AskedByActorID *uuid.UUID
 	// AnsweredByActorID is the optional answering actor row UUID.
@@ -567,8 +580,20 @@ type QuestionRow struct {
 	DeletedAt *time.Time
 }
 
+// QuestionTaskRow mirrors a single row in the `question_tasks` join table.
+type QuestionTaskRow struct {
+	// WorkspaceID is the owning workspace UUID.
+	WorkspaceID uuid.UUID
+	// QuestionID is the linked question UUID.
+	QuestionID uuid.UUID
+	// TaskID is the linked task UUID.
+	TaskID uuid.UUID
+	// CreatedAt is the UTC link creation timestamp.
+	CreatedAt time.Time
+}
+
 // InstanceSnapshot captures the complete canonical state of a Flowsk instance (or
-// single workspace) across all 12 mirrored tables and mdstore Markdown files.
+// single workspace) across all 13 mirrored tables and mdstore Markdown files.
 type InstanceSnapshot struct {
 	// InstanceID is the permanent immutable UUID of the source Flowsk node.
 	InstanceID uuid.UUID
@@ -604,6 +629,8 @@ type InstanceSnapshot struct {
 	TaskComments []TaskCommentRow
 	// Questions holds exported `questions` rows.
 	Questions []QuestionRow
+	// QuestionTasks holds exported `question_tasks` rows.
+	QuestionTasks []QuestionTaskRow
 	// ProjectDocs holds exported project Markdown files from mdstore.
 	ProjectDocs []DocRecord
 	// TaskDocs holds exported task Markdown files from mdstore.
@@ -717,6 +744,7 @@ func (s InstanceSnapshot) Clone() InstanceSnapshot {
 		r.DeletedAt = cloneTimePtr(r.DeletedAt)
 		return r
 	})
+	out.QuestionTasks = slices.Clone(s.QuestionTasks)
 	out.ProjectDocs = slices.Clone(s.ProjectDocs)
 	out.TaskDocs = slices.Clone(s.TaskDocs)
 	return out
@@ -737,6 +765,7 @@ func (s InstanceSnapshot) ComputeCounts() EntityCounts {
 		TaskRelations:   int64(len(s.TaskRelations)),
 		TaskComments:    int64(len(s.TaskComments)),
 		Questions:       int64(len(s.Questions)),
+		QuestionTasks:   int64(len(s.QuestionTasks)),
 		ProjectDocs:     int64(len(s.ProjectDocs)),
 		TaskDocs:        int64(len(s.TaskDocs)),
 	}
@@ -935,6 +964,19 @@ func NormalizeSnapshot(snap InstanceSnapshot) InstanceSnapshot {
 		return cmp.Compare(a.ID.String(), b.ID.String())
 	})
 
+	for i := range out.QuestionTasks {
+		out.QuestionTasks[i].CreatedAt = CanonicalizeTime(out.QuestionTasks[i].CreatedAt)
+	}
+	slices.SortFunc(out.QuestionTasks, func(a, b QuestionTaskRow) int {
+		if c := cmp.Compare(a.WorkspaceID.String(), b.WorkspaceID.String()); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.QuestionID.String(), b.QuestionID.String()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.TaskID.String(), b.TaskID.String())
+	})
+
 	for i := range out.ProjectDocs {
 		out.ProjectDocs[i].Kind = DocKindProject
 		out.ProjectDocs[i].SHA256 = ComputeSHA256Hex(out.ProjectDocs[i].Content)
@@ -989,6 +1031,7 @@ type canonicalSnapshotPayload struct {
 	TaskRelations   []canonicalTaskRelation   `json:"task_relations"`
 	TaskComments    []canonicalTaskComment    `json:"task_comments"`
 	Questions       []canonicalQuestion       `json:"questions"`
+	QuestionTasks   []canonicalQuestionTask   `json:"question_tasks"`
 	ProjectDocs     []canonicalDoc            `json:"project_docs"`
 	TaskDocs        []canonicalDoc            `json:"task_docs"`
 }
@@ -1164,13 +1207,24 @@ type canonicalQuestion struct {
 	Context           string  `json:"context"`
 	Status            string  `json:"status"`
 	PriorityRank      int32   `json:"priority_rank"`
-	Answer            string  `json:"answer"`
-	AskedByActorID    *string `json:"asked_by_actor_id"`
+	Answer                string  `json:"answer"`
+	AnswerMode            string  `json:"answer_mode"`
+	OptionsJSON           string  `json:"options_json"`
+	AllowCustomAnswer     bool    `json:"allow_custom_answer"`
+	SelectedOptionIDsJSON string  `json:"selected_option_ids_json"`
+	AskedByActorID        *string `json:"asked_by_actor_id"`
 	AnsweredByActorID *string `json:"answered_by_actor_id"`
 	AnsweredAt        *string `json:"answered_at"`
 	CreatedAt         string  `json:"created_at"`
 	UpdatedAt         string  `json:"updated_at"`
 	DeletedAt         *string `json:"deleted_at"`
+}
+
+type canonicalQuestionTask struct {
+	WorkspaceID string `json:"workspace_id"`
+	QuestionID  string `json:"question_id"`
+	TaskID      string `json:"task_id"`
+	CreatedAt   string `json:"created_at"`
 }
 
 type canonicalDoc struct {
@@ -1194,6 +1248,7 @@ func buildCanonicalPayload(norm InstanceSnapshot) canonicalSnapshotPayload {
 		TaskRelations:   make([]canonicalTaskRelation, len(norm.TaskRelations)),
 		TaskComments:    make([]canonicalTaskComment, len(norm.TaskComments)),
 		Questions:       make([]canonicalQuestion, len(norm.Questions)),
+		QuestionTasks:   make([]canonicalQuestionTask, len(norm.QuestionTasks)),
 		ProjectDocs:     make([]canonicalDoc, len(norm.ProjectDocs)),
 		TaskDocs:        make([]canonicalDoc, len(norm.TaskDocs)),
 	}
@@ -1232,6 +1287,9 @@ func buildCanonicalPayload(norm InstanceSnapshot) canonicalSnapshotPayload {
 	}
 	for i, r := range norm.Questions {
 		payload.Questions[i] = toCanonicalQuestion(r)
+	}
+	for i, r := range norm.QuestionTasks {
+		payload.QuestionTasks[i] = toCanonicalQuestionTask(r)
 	}
 	for i, d := range norm.ProjectDocs {
 		payload.ProjectDocs[i] = toCanonicalDoc(DocKindProject, d)
@@ -1436,13 +1494,52 @@ func toCanonicalQuestion(r QuestionRow) canonicalQuestion {
 		Context:           r.Context,
 		Status:            r.Status,
 		PriorityRank:      r.PriorityRank,
-		Answer:            r.Answer,
-		AskedByActorID:    formatUUIDPtr(r.AskedByActorID),
-		AnsweredByActorID: formatUUIDPtr(r.AnsweredByActorID),
-		AnsweredAt:        FormatCanonicalTimePtr(r.AnsweredAt),
-		CreatedAt:         FormatCanonicalTime(r.CreatedAt),
-		UpdatedAt:         FormatCanonicalTime(r.UpdatedAt),
-		DeletedAt:         FormatCanonicalTimePtr(r.DeletedAt),
+		Answer:                r.Answer,
+		AnswerMode:            normalizeSyncAnswerMode(r.AnswerMode),
+		OptionsJSON:           canonicalizeSyncJSONArray(r.OptionsJSON),
+		AllowCustomAnswer:     normalizeSyncAllowCustom(r.AnswerMode, r.AllowCustomAnswer),
+		SelectedOptionIDsJSON: canonicalizeSyncJSONArray(r.SelectedOptionIDsJSON),
+		AskedByActorID:        formatUUIDPtr(r.AskedByActorID),
+		AnsweredByActorID:     formatUUIDPtr(r.AnsweredByActorID),
+		AnsweredAt:            FormatCanonicalTimePtr(r.AnsweredAt),
+		CreatedAt:             FormatCanonicalTime(r.CreatedAt),
+		UpdatedAt:             FormatCanonicalTime(r.UpdatedAt),
+		DeletedAt:             FormatCanonicalTimePtr(r.DeletedAt),
+	}
+}
+
+func normalizeSyncAnswerMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "single_select":
+		return "single_select"
+	case "multi_select":
+		return "multi_select"
+	default:
+		return "text"
+	}
+}
+
+func normalizeSyncAllowCustom(mode string, val bool) bool {
+	if normalizeSyncAnswerMode(mode) == "text" {
+		return true
+	}
+	return val
+}
+
+func canonicalizeSyncJSONArray(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "[]"
+	}
+	return CanonicalizeJSON(trimmed)
+}
+
+func toCanonicalQuestionTask(r QuestionTaskRow) canonicalQuestionTask {
+	return canonicalQuestionTask{
+		WorkspaceID: r.WorkspaceID.String(),
+		QuestionID:  r.QuestionID.String(),
+		TaskID:      r.TaskID.String(),
+		CreatedAt:   FormatCanonicalTime(r.CreatedAt),
 	}
 }
 
@@ -1562,6 +1659,20 @@ func ComputeDiff(source, target InstanceSnapshot) SyncDiffSummary {
 		func(r QuestionRow) string { return fmt.Sprintf("question:%s", r.Identifier) },
 		&samples,
 	)
+	type questionTaskKey struct {
+		wsID, questionID, taskID uuid.UUID
+	}
+	out.QuestionTasks = diffCollection(
+		src.QuestionTasks, tgt.QuestionTasks,
+		func(r QuestionTaskRow) questionTaskKey {
+			return questionTaskKey{wsID: r.WorkspaceID, questionID: r.QuestionID, taskID: r.TaskID}
+		},
+		func(r QuestionTaskRow) string { return marshalCanonical(toCanonicalQuestionTask(r)) },
+		func(r QuestionTaskRow) string {
+			return fmt.Sprintf("question_task:%s", r.QuestionID.String()[:8])
+		},
+		&samples,
+	)
 	type docKey struct {
 		wsID, entityID uuid.UUID
 	}
@@ -1583,7 +1694,7 @@ func ComputeDiff(source, target InstanceSnapshot) SyncDiffSummary {
 	for _, c := range []EntityDiffCounts{
 		out.Workspaces, out.Actors, out.Projects, out.ProjectBindings,
 		out.WorkflowStates, out.Labels, out.Objectives, out.Tasks,
-		out.TaskLabels, out.TaskRelations, out.TaskComments, out.Questions,
+		out.TaskLabels, out.TaskRelations, out.TaskComments, out.Questions, out.QuestionTasks,
 		out.ProjectDocs, out.TaskDocs,
 	} {
 		out.Created += c.Created

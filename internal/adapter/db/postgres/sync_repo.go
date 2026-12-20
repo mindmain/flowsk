@@ -308,6 +308,7 @@ func queryPostgresEntityCounts(ctx context.Context, op string, runner pgQueryRun
 		{"SELECT COUNT(*) FROM task_relations", "SELECT COUNT(*) FROM task_relations WHERE workspace_id = $1", &counts.TaskRelations},
 		{"SELECT COUNT(*) FROM task_comments", "SELECT COUNT(*) FROM task_comments WHERE workspace_id = $1", &counts.TaskComments},
 		{"SELECT COUNT(*) FROM questions", "SELECT COUNT(*) FROM questions WHERE workspace_id = $1", &counts.Questions},
+		{"SELECT COUNT(*) FROM question_tasks", "SELECT COUNT(*) FROM question_tasks WHERE workspace_id = $1", &counts.QuestionTasks},
 	}
 	for _, tbl := range tables {
 		var row pgx.Row
@@ -586,7 +587,7 @@ func exportPostgresSnapshotFiltered(
 	}
 
 	// 12. questions
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
@@ -595,13 +596,32 @@ func exportPostgresSnapshotFiltered(
 		if sErr := rows.Scan(
 			&r.ID, &r.WorkspaceID, &r.ProjectID, &r.ObjectiveID, &r.TaskID,
 			&r.SequenceNumber, &r.Identifier, &r.Title, &r.Context, &r.Status,
-			&r.PriorityRank, &r.Answer, &r.AskedByActorID, &r.AnsweredByActorID,
+			&r.PriorityRank, &r.Answer,
+			&r.AnswerMode, &r.OptionsJSON, &r.AllowCustomAnswer, &r.SelectedOptionIDsJSON,
+			&r.AskedByActorID, &r.AnsweredByActorID,
 			&r.AnsweredAt, &r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
 		); sErr != nil {
 			rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan question: %w", op, sErr)
 		}
 		snap.Questions = append(snap.Questions, r)
+	}
+	if err := finishPgxRows(op, rows); err != nil {
+		return domainsync.InstanceSnapshot{}, err
+	}
+
+	// 13. question_tasks
+	rows, err = queryRows(`SELECT workspace_id, question_id, task_id, created_at FROM question_tasks`, wsFilterClause)
+	if err != nil {
+		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
+	}
+	for rows.Next() {
+		var r domainsync.QuestionTaskRow
+		if sErr := rows.Scan(&r.WorkspaceID, &r.QuestionID, &r.TaskID, &r.CreatedAt); sErr != nil {
+			rows.Close()
+			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan question_task: %w", op, sErr)
+		}
+		snap.QuestionTasks = append(snap.QuestionTasks, r)
 	}
 	if err := finishPgxRows(op, rows); err != nil {
 		return domainsync.InstanceSnapshot{}, err
@@ -847,6 +867,7 @@ func deletePostgresScopeData(
 		base   string
 		scoped string
 	}{
+		{`DELETE FROM question_tasks`, ` WHERE workspace_id = ANY($1::uuid[])`},
 		{`DELETE FROM questions`, ` WHERE workspace_id = ANY($1::uuid[])`},
 		{`DELETE FROM task_comments`, ` WHERE workspace_id = ANY($1::uuid[])`},
 		{`DELETE FROM task_relations`, ` WHERE workspace_id = ANY($1::uuid[])`},
@@ -1162,19 +1183,50 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 
 	// 12. questions
 	for _, r := range s.Questions {
+		mode := strings.TrimSpace(r.AnswerMode)
+		if mode == "" {
+			mode = "text"
+		}
+		optsJSON := strings.TrimSpace(r.OptionsJSON)
+		if optsJSON == "" {
+			optsJSON = "[]"
+		}
+		selJSON := strings.TrimSpace(r.SelectedOptionIDsJSON)
+		if selJSON == "" {
+			selJSON = "[]"
+		}
+		allowCustom := true
+		if mode != "text" {
+			allowCustom = r.AllowCustomAnswer
+		}
 		if _, err := pgxTx.Exec(ctx, `
 			INSERT INTO questions (
 				id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier,
-				title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id,
+				title, context, status, priority_rank, answer,
+				answer_mode, options_json, allow_custom_answer, selected_option_ids_json,
+				asked_by_actor_id, answered_by_actor_id,
 				answered_at, created_at, updated_at, deleted_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 		`,
 			r.ID, r.WorkspaceID, r.ProjectID,
 			r.ObjectiveID, r.TaskID, r.SequenceNumber, r.Identifier,
 			r.Title, r.Context, r.Status, r.PriorityRank, r.Answer,
+			mode, optsJSON, allowCustom, selJSON,
 			r.AskedByActorID, r.AnsweredByActorID,
 			domainsync.CanonicalizeTimePtr(r.AnsweredAt),
 			pgTimestampReq(r.CreatedAt), pgTimestampReq(r.UpdatedAt), domainsync.CanonicalizeTimePtr(r.DeletedAt),
+		); err != nil {
+			return db.MapSQLDriverError(op, err)
+		}
+	}
+
+	// 13. question_tasks
+	for _, r := range s.QuestionTasks {
+		if _, err := pgxTx.Exec(ctx, `
+			INSERT INTO question_tasks (workspace_id, question_id, task_id, created_at)
+			VALUES ($1, $2, $3, $4)
+		`,
+			r.WorkspaceID, r.QuestionID, r.TaskID, pgTimestampReq(r.CreatedAt),
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}

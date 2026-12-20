@@ -29,6 +29,7 @@ func (c *EntityCounts) ToProto() *flowsk_sync_pb.InstanceEntityCounts {
 		TaskRelations:   c.TaskRelations,
 		TaskComments:    c.TaskComments,
 		Questions:       c.Questions,
+		QuestionTasks:   c.QuestionTasks,
 		ProjectDocs:     c.ProjectDocs,
 		TaskDocs:        c.TaskDocs,
 	}
@@ -97,6 +98,7 @@ func (d *SyncDiffSummary) ToProto() *flowsk_sync_pb.SyncDiffSummary {
 		TaskRelations:   d.TaskRelations.ToProto(),
 		TaskComments:    d.TaskComments.ToProto(),
 		Questions:       d.Questions.ToProto(),
+		QuestionTasks:   d.QuestionTasks.ToProto(),
 		ProjectDocs:     d.ProjectDocs.ToProto(),
 		TaskDocs:        d.TaskDocs.ToProto(),
 		SampleKeys:      slices.Clone(d.SampleKeys),
@@ -144,6 +146,7 @@ func (s *InstanceSnapshot) ToProto() *flowsk_sync_pb.InstanceSnapshot {
 		TaskRelations:     make([]*flowsk_sync_pb.SyncTaskRelation, len(s.TaskRelations)),
 		TaskComments:      make([]*flowsk_sync_pb.SyncTaskComment, len(s.TaskComments)),
 		Questions:         make([]*flowsk_sync_pb.SyncQuestion, len(s.Questions)),
+		QuestionTasks:     make([]*flowsk_sync_pb.SyncQuestionTask, len(s.QuestionTasks)),
 		ProjectDocs:       make([]*flowsk_sync_pb.MarkdownDocRecord, len(s.ProjectDocs)),
 		TaskDocs:          make([]*flowsk_sync_pb.MarkdownDocRecord, len(s.TaskDocs)),
 	}
@@ -331,13 +334,25 @@ func (s *InstanceSnapshot) ToProto() *flowsk_sync_pb.InstanceSnapshot {
 			Context:           r.Context,
 			Status:            r.Status,
 			PriorityRank:      r.PriorityRank,
-			Answer:            r.Answer,
-			AskedByActorId:    uuidPtrToStringPtr(r.AskedByActorID),
-			AnsweredByActorId: uuidPtrToStringPtr(r.AnsweredByActorID),
-			AnsweredAt:        timePtrToProto(r.AnsweredAt),
-			CreatedAt:         timeToProto(r.CreatedAt),
-			UpdatedAt:         timeToProto(r.UpdatedAt),
-			DeletedAt:         timePtrToProto(r.DeletedAt),
+			Answer:                r.Answer,
+			AnswerMode:            r.AnswerMode,
+			OptionsJson:           r.OptionsJSON,
+			AllowCustomAnswer:     r.AllowCustomAnswer,
+			SelectedOptionIdsJson: r.SelectedOptionIDsJSON,
+			AskedByActorId:        uuidPtrToStringPtr(r.AskedByActorID),
+			AnsweredByActorId:     uuidPtrToStringPtr(r.AnsweredByActorID),
+			AnsweredAt:            timePtrToProto(r.AnsweredAt),
+			CreatedAt:             timeToProto(r.CreatedAt),
+			UpdatedAt:             timeToProto(r.UpdatedAt),
+			DeletedAt:             timePtrToProto(r.DeletedAt),
+		}
+	}
+	for i, r := range s.QuestionTasks {
+		out.QuestionTasks[i] = &flowsk_sync_pb.SyncQuestionTask{
+			WorkspaceId: uuidToString(r.WorkspaceID),
+			QuestionId:  uuidToString(r.QuestionID),
+			TaskId:      uuidToString(r.TaskID),
+			CreatedAt:   timeToProto(r.CreatedAt),
 		}
 	}
 	for i, d := range s.ProjectDocs {

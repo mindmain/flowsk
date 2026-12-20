@@ -457,6 +457,11 @@ func filterSnapshotByWorkspaceSlug(op string, snap InstanceSnapshot, slug string
 			out.Questions = append(out.Questions, r)
 		}
 	}
+	for _, r := range snap.QuestionTasks {
+		if r.WorkspaceID == wsID {
+			out.QuestionTasks = append(out.QuestionTasks, r)
+		}
+	}
 	for _, d := range snap.ProjectDocs {
 		if d.WorkspaceID == wsID {
 			out.ProjectDocs = append(out.ProjectDocs, d)

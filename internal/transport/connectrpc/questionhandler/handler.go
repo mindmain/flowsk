@@ -142,6 +142,15 @@ func (h *Handler) CreateQuestion(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
+	taskIDs, err := parseUUIDSlice(op, "task_ids", req.Msg.GetTaskIds())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	answerMode, err := parseQuestionAnswerMode(op, req.Msg.GetAnswerMode())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	options := parseProtoQuestionOptions(req.Msg.GetOptions())
 
 	title := strings.TrimSpace(req.Msg.GetTitle())
 	if title == "" || utf8.RuneCountInString(title) > maxQuestionTitleRunes {
@@ -168,13 +177,18 @@ func (h *Handler) CreateQuestion(
 	}
 
 	created, err := h.svc.CreateQuestion(ctx, question.CreateQuestionInput{
-		WorkspaceID:  workspaceID,
-		ProjectID:    projectID,
-		ObjectiveID:  objectiveID,
-		TaskID:       taskID,
-		Title:        title,
-		Context:      req.Msg.GetContext(),
-		PriorityRank: priorityPtr,
+		WorkspaceID:       workspaceID,
+		ProjectID:         projectID,
+		ObjectiveID:       objectiveID,
+		TaskID:            taskID,
+		TaskIDs:           taskIDs,
+		Title:             title,
+		Context:           req.Msg.GetContext(),
+		PriorityRank:      priorityPtr,
+		AnswerMode:        answerMode,
+		Options:           options,
+		AllowCustomAnswer: req.Msg.AllowCustomAnswer,
+		Force:             req.Msg.GetForce(),
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -355,6 +369,27 @@ func (h *Handler) UpdateQuestion(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
+	taskIDs, err := parseUUIDSlice(op, "task_ids", req.Msg.GetTaskIds())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	addTaskIDs, err := parseUUIDSlice(op, "add_task_ids", req.Msg.GetAddTaskIds())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	removeTaskIDs, err := parseUUIDSlice(op, "remove_task_ids", req.Msg.GetRemoveTaskIds())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	var answerModePtr *question.AnswerMode
+	if req.Msg.GetAnswerMode() != flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_UNSPECIFIED {
+		m, mErr := parseQuestionAnswerMode(op, req.Msg.GetAnswerMode())
+		if mErr != nil {
+			return nil, connectrpc.MapDomainError(mErr)
+		}
+		answerModePtr = &m
+	}
+	options := parseProtoQuestionOptions(req.Msg.GetOptions())
 
 	var titlePtr *string
 	if req.Msg.Title != nil {
@@ -392,10 +427,10 @@ func (h *Handler) UpdateQuestion(
 		}))
 	}
 	clearTask := req.Msg.GetClearTask()
-	if clearTask && taskID != nil {
+	if clearTask && (taskID != nil || (req.Msg.GetReplaceTaskIds() && len(taskIDs) > 0) || len(addTaskIDs) > 0) {
 		return nil, connectrpc.MapDomainError(errs.Validation(op, "conflicting task_id update", errs.FieldViolation{
 			Field:       "task_id",
-			Description: "cannot both set task_id and clear_task",
+			Description: "cannot combine clear_task with task_id, task_ids, or add_task_ids",
 		}))
 	}
 
@@ -404,15 +439,23 @@ func (h *Handler) UpdateQuestion(
 	}
 
 	updated, err := h.svc.UpdateQuestion(ctx, question.UpdateQuestionInput{
-		WorkspaceID:    workspaceID,
-		QuestionID:     questionID,
-		Title:          titlePtr,
-		Context:        contextPtr,
-		PriorityRank:   priorityPtr,
-		ObjectiveID:    objectiveID,
-		ClearObjective: clearObjective,
-		TaskID:         taskID,
-		ClearTask:      clearTask,
+		WorkspaceID:       workspaceID,
+		QuestionID:        questionID,
+		Title:             titlePtr,
+		Context:           contextPtr,
+		PriorityRank:      priorityPtr,
+		ObjectiveID:       objectiveID,
+		ClearObjective:    clearObjective,
+		TaskID:            taskID,
+		ClearTask:         clearTask,
+		TaskIDs:           taskIDs,
+		ReplaceTaskIDs:    req.Msg.GetReplaceTaskIds(),
+		AddTaskIDs:        addTaskIDs,
+		RemoveTaskIDs:     removeTaskIDs,
+		AnswerMode:        answerModePtr,
+		Options:           options,
+		ReplaceOptions:    req.Msg.GetReplaceOptions(),
+		AllowCustomAnswer: req.Msg.AllowCustomAnswer,
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -446,10 +489,11 @@ func (h *Handler) AnswerQuestion(
 		return nil, connectrpc.MapDomainError(err)
 	}
 	answer := strings.TrimSpace(req.Msg.GetAnswer())
-	if answer == "" {
-		return nil, connectrpc.MapDomainError(errs.Validation(op, "answer is required", errs.FieldViolation{
+	selectedIDs := req.Msg.GetSelectedOptionIds()
+	if answer == "" && len(selectedIDs) == 0 {
+		return nil, connectrpc.MapDomainError(errs.Validation(op, "answer or selected_option_ids is required", errs.FieldViolation{
 			Field:       "answer",
-			Description: "answer must not be empty",
+			Description: "answer or at least one selected option is required",
 		}))
 	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
@@ -457,9 +501,10 @@ func (h *Handler) AnswerQuestion(
 	}
 
 	answered, err := h.svc.AnswerQuestion(ctx, question.AnswerQuestionInput{
-		WorkspaceID: workspaceID,
-		QuestionID:  questionID,
-		Answer:      answer,
+		WorkspaceID:       workspaceID,
+		QuestionID:        questionID,
+		Answer:            answer,
+		SelectedOptionIDs: selectedIDs,
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -621,4 +666,56 @@ func parseQuestionStatus(op string, s flowsk_question_pb.QuestionStatus, allowUn
 			Description: "unsupported QuestionStatus enum value",
 		})
 	}
+}
+
+func parseQuestionAnswerMode(op string, m flowsk_question_pb.QuestionAnswerMode) (question.AnswerMode, error) {
+	switch m {
+	case flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_UNSPECIFIED:
+		return "", nil
+	case flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_TEXT:
+		return question.AnswerModeText, nil
+	case flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_SINGLE_SELECT:
+		return question.AnswerModeSingleSelect, nil
+	case flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_MULTI_SELECT:
+		return question.AnswerModeMultiSelect, nil
+	default:
+		return "", errs.Validation(op, "invalid answer_mode", errs.FieldViolation{
+			Field:       "answer_mode",
+			Description: "unsupported QuestionAnswerMode enum value",
+		})
+	}
+}
+
+func parseProtoQuestionOptions(in []*flowsk_question_pb.QuestionOption) []question.Option {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]question.Option, 0, len(in))
+	for _, opt := range in {
+		if opt == nil {
+			continue
+		}
+		out = append(out, question.Option{
+			ID:          opt.GetId(),
+			Label:       opt.GetLabel(),
+			Description: opt.GetDescription(),
+			Recommended: opt.GetRecommended(),
+		})
+	}
+	return out
+}
+
+func parseUUIDSlice(op, field string, raw []string) ([]uuid.UUID, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]uuid.UUID, 0, len(raw))
+	for _, s := range raw {
+		id, err := connectrpc.ParseRequiredUUID(op, field, s)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, nil
 }

@@ -114,24 +114,35 @@ type ProjectBinding struct {
 }
 
 type Question struct {
-	ID                uuid.UUID  `json:"id"`
-	WorkspaceID       uuid.UUID  `json:"workspace_id"`
-	ProjectID         uuid.UUID  `json:"project_id"`
-	ObjectiveID       *uuid.UUID `json:"objective_id"`
-	TaskID            *uuid.UUID `json:"task_id"`
-	SequenceNumber    int64      `json:"sequence_number"`
-	Identifier        string     `json:"identifier"`
-	Title             string     `json:"title"`
-	Context           string     `json:"context"`
-	Status            string     `json:"status"`
-	PriorityRank      int32      `json:"priority_rank"`
-	Answer            string     `json:"answer"`
-	AskedByActorID    *uuid.UUID `json:"asked_by_actor_id"`
-	AnsweredByActorID *uuid.UUID `json:"answered_by_actor_id"`
-	AnsweredAt        *time.Time `json:"answered_at"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
-	DeletedAt         *time.Time `json:"deleted_at"`
+	ID                    uuid.UUID  `json:"id"`
+	WorkspaceID           uuid.UUID  `json:"workspace_id"`
+	ProjectID             uuid.UUID  `json:"project_id"`
+	ObjectiveID           *uuid.UUID `json:"objective_id"`
+	TaskID                *uuid.UUID `json:"task_id"`
+	SequenceNumber        int64      `json:"sequence_number"`
+	Identifier            string     `json:"identifier"`
+	Title                 string     `json:"title"`
+	Context               string     `json:"context"`
+	Status                string     `json:"status"`
+	PriorityRank          int32      `json:"priority_rank"`
+	Answer                string     `json:"answer"`
+	AskedByActorID        *uuid.UUID `json:"asked_by_actor_id"`
+	AnsweredByActorID     *uuid.UUID `json:"answered_by_actor_id"`
+	AnsweredAt            *time.Time `json:"answered_at"`
+	CreatedAt             time.Time  `json:"created_at"`
+	UpdatedAt             time.Time  `json:"updated_at"`
+	DeletedAt             *time.Time `json:"deleted_at"`
+	AnswerMode            string     `json:"answer_mode"`
+	OptionsJson           string     `json:"options_json"`
+	AllowCustomAnswer     bool       `json:"allow_custom_answer"`
+	SelectedOptionIdsJson string     `json:"selected_option_ids_json"`
+}
+
+type QuestionTask struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	QuestionID  uuid.UUID `json:"question_id"`
+	TaskID      uuid.UUID `json:"task_id"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 type Task struct {

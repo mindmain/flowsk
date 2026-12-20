@@ -313,6 +313,7 @@ func querySQLiteEntityCounts(ctx context.Context, op string, runner sqliteQueryR
 		{"SELECT COUNT(*) FROM task_relations", "SELECT COUNT(*) FROM task_relations WHERE workspace_id = ?", &counts.TaskRelations},
 		{"SELECT COUNT(*) FROM task_comments", "SELECT COUNT(*) FROM task_comments WHERE workspace_id = ?", &counts.TaskComments},
 		{"SELECT COUNT(*) FROM questions", "SELECT COUNT(*) FROM questions WHERE workspace_id = ?", &counts.Questions},
+		{"SELECT COUNT(*) FROM question_tasks", "SELECT COUNT(*) FROM question_tasks WHERE workspace_id = ?", &counts.QuestionTasks},
 	}
 	for _, tbl := range tables {
 		var row *sql.Row
@@ -791,19 +792,22 @@ func exportSQLiteSnapshotFiltered(
 	}
 
 	// 12. questions
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
 	for rows.Next() {
 		var (
 			idStr, wsStr, projStr, ident, title, ctxBody, status, answer, createdStr, updatedStr string
-			seq, prio                                                                            int64
+			answerMode, optionsJSON, selectedOptionIDsJSON                                       string
+			seq, prio, allowCustomInt                                                            int64
 			objPtr, taskPtr, askedByPtr, answeredByPtr, answeredAtPtr, delPtr                    *string
 		)
 		if sErr := rows.Scan(
 			&idStr, &wsStr, &projStr, &objPtr, &taskPtr, &seq, &ident,
-			&title, &ctxBody, &status, &prio, &answer, &askedByPtr, &answeredByPtr,
+			&title, &ctxBody, &status, &prio, &answer,
+			&answerMode, &optionsJSON, &allowCustomInt, &selectedOptionIDsJSON,
+			&askedByPtr, &answeredByPtr,
 			&answeredAtPtr, &createdStr, &updatedStr, &delPtr,
 		); sErr != nil {
 			_ = rows.Close()
@@ -813,24 +817,53 @@ func exportSQLiteSnapshotFiltered(
 		wsID, _ := uuid.Parse(wsStr)
 		projID, _ := uuid.Parse(projStr)
 		snap.Questions = append(snap.Questions, domainsync.QuestionRow{
-			ID:                id,
-			WorkspaceID:       wsID,
-			ProjectID:         projID,
-			ObjectiveID:       parseOptionalUUID(objPtr),
-			TaskID:            parseOptionalUUID(taskPtr),
-			SequenceNumber:    seq,
-			Identifier:        ident,
-			Title:             title,
-			Context:           ctxBody,
-			Status:            status,
-			PriorityRank:      int32(prio),
-			Answer:            answer,
-			AskedByActorID:    parseOptionalUUID(askedByPtr),
-			AnsweredByActorID: parseOptionalUUID(answeredByPtr),
-			AnsweredAt:        parseNullableSQLiteTime(answeredAtPtr),
-			CreatedAt:         db.ParseSQLiteTime(createdStr),
-			UpdatedAt:         db.ParseSQLiteTime(updatedStr),
-			DeletedAt:         parseNullableSQLiteTime(delPtr),
+			ID:                    id,
+			WorkspaceID:           wsID,
+			ProjectID:             projID,
+			ObjectiveID:           parseOptionalUUID(objPtr),
+			TaskID:                parseOptionalUUID(taskPtr),
+			SequenceNumber:        seq,
+			Identifier:            ident,
+			Title:                 title,
+			Context:               ctxBody,
+			Status:                status,
+			PriorityRank:          int32(prio),
+			Answer:                answer,
+			AnswerMode:            answerMode,
+			OptionsJSON:           optionsJSON,
+			AllowCustomAnswer:     allowCustomInt != 0,
+			SelectedOptionIDsJSON: selectedOptionIDsJSON,
+			AskedByActorID:        parseOptionalUUID(askedByPtr),
+			AnsweredByActorID:     parseOptionalUUID(answeredByPtr),
+			AnsweredAt:            parseNullableSQLiteTime(answeredAtPtr),
+			CreatedAt:             db.ParseSQLiteTime(createdStr),
+			UpdatedAt:             db.ParseSQLiteTime(updatedStr),
+			DeletedAt:             parseNullableSQLiteTime(delPtr),
+		})
+	}
+	if err := closeRowsChecked(op, rows); err != nil {
+		return domainsync.InstanceSnapshot{}, err
+	}
+
+	// 13. question_tasks
+	rows, err = queryRows(`SELECT workspace_id, question_id, task_id, created_at FROM question_tasks`, wsFilterClause)
+	if err != nil {
+		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
+	}
+	for rows.Next() {
+		var wsStr, qStr, tStr, createdStr string
+		if sErr := rows.Scan(&wsStr, &qStr, &tStr, &createdStr); sErr != nil {
+			_ = rows.Close()
+			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan question_task: %w", op, sErr)
+		}
+		wsID, _ := uuid.Parse(wsStr)
+		qID, _ := uuid.Parse(qStr)
+		tID, _ := uuid.Parse(tStr)
+		snap.QuestionTasks = append(snap.QuestionTasks, domainsync.QuestionTaskRow{
+			WorkspaceID: wsID,
+			QuestionID:  qID,
+			TaskID:      tID,
+			CreatedAt:   db.ParseSQLiteTime(createdStr),
 		})
 	}
 	if err := closeRowsChecked(op, rows); err != nil {
@@ -1080,6 +1113,7 @@ func deleteSQLiteScopeData(
 		base   string
 		scoped string
 	}{
+		{`DELETE FROM question_tasks`, ` WHERE workspace_id IN (SELECT value FROM json_each(?))`},
 		{`DELETE FROM questions`, ` WHERE workspace_id IN (SELECT value FROM json_each(?))`},
 		{`DELETE FROM task_comments`, ` WHERE workspace_id IN (SELECT value FROM json_each(?))`},
 		{`DELETE FROM task_relations`, ` WHERE workspace_id IN (SELECT value FROM json_each(?))`},
@@ -1399,19 +1433,50 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 
 	// 12. questions
 	for _, r := range s.Questions {
+		mode := strings.TrimSpace(r.AnswerMode)
+		if mode == "" {
+			mode = "text"
+		}
+		optsJSON := strings.TrimSpace(r.OptionsJSON)
+		if optsJSON == "" {
+			optsJSON = "[]"
+		}
+		selJSON := strings.TrimSpace(r.SelectedOptionIDsJSON)
+		if selJSON == "" {
+			selJSON = "[]"
+		}
+		allowCustomInt := int64(1)
+		if mode != "text" && !r.AllowCustomAnswer {
+			allowCustomInt = 0
+		}
 		if _, err := sqlTx.ExecContext(ctx, `
 			INSERT INTO questions (
 				id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier,
-				title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id,
+				title, context, status, priority_rank, answer,
+				answer_mode, options_json, allow_custom_answer, selected_option_ids_json,
+				asked_by_actor_id, answered_by_actor_id,
 				answered_at, created_at, updated_at, deleted_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			r.ID.String(), r.WorkspaceID.String(), r.ProjectID.String(),
 			formatUUIDPtr(r.ObjectiveID), formatUUIDPtr(r.TaskID), r.SequenceNumber, r.Identifier,
 			r.Title, r.Context, r.Status, int64(r.PriorityRank), r.Answer,
+			mode, optsJSON, allowCustomInt, selJSON,
 			formatUUIDPtr(r.AskedByActorID), formatUUIDPtr(r.AnsweredByActorID),
 			formatSQLiteTimePtr(r.AnsweredAt),
 			formatSQLiteTimeReq(r.CreatedAt), formatSQLiteTimeReq(r.UpdatedAt), formatSQLiteTimePtr(r.DeletedAt),
+		); err != nil {
+			return db.MapSQLDriverError(op, err)
+		}
+	}
+
+	// 13. question_tasks
+	for _, r := range s.QuestionTasks {
+		if _, err := sqlTx.ExecContext(ctx, `
+			INSERT INTO question_tasks (workspace_id, question_id, task_id, created_at)
+			VALUES (?, ?, ?, ?)
+		`,
+			r.WorkspaceID.String(), r.QuestionID.String(), r.TaskID.String(), formatSQLiteTimeReq(r.CreatedAt),
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}

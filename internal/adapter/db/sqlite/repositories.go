@@ -3445,7 +3445,7 @@ func resolveSQLiteQuestionResolutionMeta(
 	return actorPtr, tsPtr, nil
 }
 
-func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor) (question.Question, error) {
+func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor, linkedTaskIDs []uuid.UUID) (question.Question, error) {
 	id, err := uuid.Parse(row.ID)
 	if err != nil {
 		return question.Question{}, err
@@ -3471,6 +3471,24 @@ func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor) 
 			taskID = &parsed
 		}
 	}
+	taskIDs := make([]uuid.UUID, 0, len(linkedTaskIDs)+1)
+	seenTasks := make(map[uuid.UUID]struct{}, len(linkedTaskIDs)+1)
+	for _, tid := range linkedTaskIDs {
+		if tid == uuid.Nil {
+			continue
+		}
+		if _, dup := seenTasks[tid]; dup {
+			continue
+		}
+		seenTasks[tid] = struct{}{}
+		taskIDs = append(taskIDs, tid)
+	}
+	if len(taskIDs) == 0 && taskID != nil {
+		taskIDs = append(taskIDs, *taskID)
+	} else if taskID == nil && len(taskIDs) > 0 {
+		first := taskIDs[0]
+		taskID = &first
+	}
 
 	askedBy, _, _ := resolveSQLitePrincipalFromActorMap(actorMap, row.AskedByActorID)
 	var answeredBy *uuid.UUID
@@ -3495,6 +3513,14 @@ func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor) 
 			deletedAt = &parsed
 		}
 	}
+	mode := question.AnswerMode(row.AnswerMode)
+	if !mode.Valid() {
+		mode = question.AnswerModeText
+	}
+	allowCustom := row.AllowCustomAnswer != 0
+	if mode == question.AnswerModeText {
+		allowCustom = true
+	}
 
 	return question.Question{
 		ID:                id,
@@ -3502,12 +3528,17 @@ func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor) 
 		ProjectID:         projID,
 		ObjectiveID:       objID,
 		TaskID:            taskID,
+		TaskIDs:           taskIDs,
 		SequenceNumber:    row.SequenceNumber,
 		Identifier:        row.Identifier,
 		Title:             row.Title,
 		Context:           row.Context,
 		Status:            question.Status(row.Status),
 		PriorityRank:      int32(row.PriorityRank),
+		AnswerMode:        mode,
+		Options:           db.DecodeQuestionOptionsJSON(row.OptionsJson),
+		AllowCustomAnswer: allowCustom,
+		SelectedOptionIDs: db.DecodeSelectedOptionIDsJSON(row.SelectedOptionIdsJson),
 		Answer:            row.Answer,
 		AskedByActorID:    askedBy,
 		AnsweredByActorID: answeredBy,
@@ -3516,6 +3547,106 @@ func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor) 
 		UpdatedAt:         db.ParseSQLiteTime(row.UpdatedAt),
 		DeletedAt:         deletedAt,
 	}, nil
+}
+
+func loadSQLiteQuestionTaskLinksByQuestion(ctx context.Context, q sqlcgen.Querier, workspaceID, questionID uuid.UUID) []uuid.UUID {
+	rows, err := q.ListQuestionTaskLinksByQuestion(ctx, sqlcgen.ListQuestionTaskLinksByQuestionParams{
+		WorkspaceID: workspaceID.String(),
+		QuestionID:  questionID.String(),
+	})
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	out := make([]uuid.UUID, 0, len(rows))
+	for _, r := range rows {
+		if tid, pErr := uuid.Parse(r.TaskID); pErr == nil && tid != uuid.Nil {
+			out = append(out, tid)
+		}
+	}
+	return out
+}
+
+func loadSQLiteQuestionTaskLinksMap(ctx context.Context, q sqlcgen.Querier, workspaceID uuid.UUID) map[string][]uuid.UUID {
+	rows, err := q.ListQuestionTaskLinksByWorkspace(ctx, workspaceID.String())
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	out := make(map[string][]uuid.UUID)
+	for _, r := range rows {
+		if tid, pErr := uuid.Parse(r.TaskID); pErr == nil && tid != uuid.Nil {
+			out[r.QuestionID] = append(out[r.QuestionID], tid)
+		}
+	}
+	return out
+}
+
+func syncSQLiteQuestionTasks(
+	ctx context.Context,
+	op string,
+	q sqlcgen.Querier,
+	workspaceID, questionID uuid.UUID,
+	taskIDs []uuid.UUID,
+) (*string, error) {
+	wsStr := workspaceID.String()
+	qStr := questionID.String()
+	if err := q.DeleteQuestionTasksByQuestion(ctx, sqlcgen.DeleteQuestionTasksByQuestionParams{
+		WorkspaceID: wsStr,
+		QuestionID:  qStr,
+	}); err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	var primary *string
+	seen := make(map[uuid.UUID]struct{}, len(taskIDs))
+	for _, tid := range taskIDs {
+		if tid == uuid.Nil {
+			continue
+		}
+		if _, dup := seen[tid]; dup {
+			continue
+		}
+		seen[tid] = struct{}{}
+		tStr := tid.String()
+		if _, err := q.GetTaskByID(ctx, sqlcgen.GetTaskByIDParams{
+			WorkspaceID: wsStr,
+			ID:          tStr,
+		}); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, errs.New(errs.ErrNotFound, op, "task not found in workspace")
+			}
+			return nil, db.MapSQLDriverError(op, err)
+		}
+		if err := q.InsertQuestionTask(ctx, sqlcgen.InsertQuestionTaskParams{
+			WorkspaceID: wsStr,
+			QuestionID:  qStr,
+			TaskID:      tStr,
+		}); err != nil {
+			return nil, db.MapSQLDriverError(op, err)
+		}
+		if primary == nil {
+			s := tStr
+			primary = &s
+		}
+	}
+	return primary, nil
+}
+
+func collectSQLiteQuestionTaskIDs(primary *uuid.UUID, many []uuid.UUID) []uuid.UUID {
+	var out []uuid.UUID
+	seen := make(map[uuid.UUID]struct{}, len(many)+1)
+	if primary != nil && *primary != uuid.Nil {
+		seen[*primary] = struct{}{}
+		out = append(out, *primary)
+	}
+	for _, tid := range many {
+		if tid == uuid.Nil {
+			continue
+		}
+		if _, ok := seen[tid]; !ok {
+			seen[tid] = struct{}{}
+			out = append(out, tid)
+		}
+	}
+	return out
 }
 
 // NextSequence verifies that (workspaceID, projectID) refers to an active Project and
@@ -3570,7 +3701,13 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		return db.MapSQLDriverError(op, err)
 	}
 
-	objPtr, taskPtr, err := resolveSQLiteQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, qst.TaskID)
+	allTaskIDs := collectSQLiteQuestionTaskIDs(qst.TaskID, qst.TaskIDs)
+	var firstTaskPtr *uuid.UUID
+	if len(allTaskIDs) > 0 {
+		first := allTaskIDs[0]
+		firstTaskPtr = &first
+	}
+	objPtr, taskPtr, err := resolveSQLiteQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, firstTaskPtr)
 	if err != nil {
 		return err
 	}
@@ -3582,6 +3719,14 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 	status := qst.Status
 	if status == "" {
 		status = question.StatusOpen
+	}
+	mode := qst.AnswerMode
+	if !mode.Valid() {
+		mode = question.AnswerModeText
+	}
+	allowCustomInt := int64(1)
+	if mode != question.AnswerModeText && !qst.AllowCustomAnswer {
+		allowCustomInt = 0
 	}
 
 	var askedByPtr *string
@@ -3609,23 +3754,35 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 	}
 
 	_, err = q.CreateQuestion(ctx, sqlcgen.CreateQuestionParams{
-		ID:                qID.String(),
-		WorkspaceID:       wsStr,
-		ProjectID:         projStr,
-		ObjectiveID:       objPtr,
-		TaskID:            taskPtr,
-		SequenceNumber:    qst.SequenceNumber,
-		Identifier:        strings.ToUpper(strings.TrimSpace(qst.Identifier)),
-		Title:             qst.Title,
-		Context:           qst.Context,
-		Status:            string(status),
-		PriorityRank:      int64(qst.PriorityRank),
-		Answer:            qst.Answer,
-		AskedByActorID:    askedByPtr,
-		AnsweredByActorID: answeredByPtr,
-		AnsweredAt:        answeredAtPtr,
+		ID:                    qID.String(),
+		WorkspaceID:           wsStr,
+		ProjectID:             projStr,
+		ObjectiveID:           objPtr,
+		TaskID:                taskPtr,
+		SequenceNumber:        qst.SequenceNumber,
+		Identifier:            strings.ToUpper(strings.TrimSpace(qst.Identifier)),
+		Title:                 qst.Title,
+		Context:               qst.Context,
+		Status:                string(status),
+		PriorityRank:          int64(qst.PriorityRank),
+		Answer:                qst.Answer,
+		AnswerMode:            string(mode),
+		OptionsJson:           db.EncodeQuestionOptionsJSON(qst.Options),
+		AllowCustomAnswer:     allowCustomInt,
+		SelectedOptionIdsJson: db.EncodeSelectedOptionIDsJSON(qst.SelectedOptionIDs),
+		AskedByActorID:        askedByPtr,
+		AnsweredByActorID:     answeredByPtr,
+		AnsweredAt:            answeredAtPtr,
 	})
-	return db.MapSQLDriverError(op, err)
+	if err != nil {
+		return db.MapSQLDriverError(op, err)
+	}
+	if len(allTaskIDs) > 0 {
+		if _, err := syncSQLiteQuestionTasks(ctx, op, q, qst.WorkspaceID, qID, allTaskIDs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetByID retrieves an active Question by (workspaceID, questionID).
@@ -3645,7 +3802,8 @@ func (r *QuestionRepository) GetByID(ctx context.Context, workspaceID, questionI
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID))
+	links := loadSQLiteQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID), links)
 }
 
 // GetByIdentifier retrieves an active Question by normalized (workspaceID, identifier).
@@ -3669,10 +3827,13 @@ func (r *QuestionRepository) GetByIdentifier(ctx context.Context, workspaceID uu
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID))
+	qID, _ := uuid.Parse(row.ID)
+	links := loadSQLiteQuestionTaskLinksByQuestion(ctx, q, workspaceID, qID)
+	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID), links)
 }
 
 // List returns active Questions matching filter within filter.WorkspaceID ordered
+// by FTS5 BM25 relevance when SearchQuery matches full-text terms, or otherwise
 // by open status first, priority rank ascending, and sequence number ascending.
 func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuestionsFilter) ([]question.Question, error) {
 	const op = "sqlite.QuestionRepository.List"
@@ -3684,7 +3845,7 @@ func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuest
 		return nil, err
 	}
 
-	var projPtr, objPtr, taskPtr, statusPtr, searchPtr *string
+	var projPtr, objPtr, taskPtr, statusPtr *string
 	if filter.ProjectID != uuid.Nil {
 		s := filter.ProjectID.String()
 		projPtr = &s
@@ -3701,8 +3862,25 @@ func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuest
 		s := string(*filter.Status)
 		statusPtr = &s
 	}
-	if trimmed := strings.TrimSpace(filter.SearchQuery); trimmed != "" {
-		searchPtr = &trimmed
+
+	rawQuery := strings.TrimSpace(filter.SearchQuery)
+	terms := db.TokenizeQuestionSearchTerms(rawQuery)
+
+	var ftsRank map[uuid.UUID]int
+	if len(terms) > 0 {
+		if alnum := db.ExtractAlnumSearchTerms(terms); len(alnum) > 0 {
+			var ftsProj *uuid.UUID
+			if filter.ProjectID != uuid.Nil {
+				pid := filter.ProjectID
+				ftsProj = &pid
+			}
+			if hits, ftsErr := r.SearchQuestionsFullText(ctx, filter.WorkspaceID, ftsProj, alnum, 500); ftsErr == nil && len(hits) > 0 {
+				ftsRank = make(map[uuid.UUID]int, len(hits))
+				for idx, h := range hits {
+					ftsRank[h.QuestionID] = idx
+				}
+			}
+		}
 	}
 
 	rows, err := q.ListQuestions(ctx, sqlcgen.ListQuestionsParams{
@@ -3711,26 +3889,49 @@ func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuest
 		ObjectiveID: objPtr,
 		TaskID:      taskPtr,
 		Status:      statusPtr,
-		SearchQuery: searchPtr,
+		SearchQuery: nil,
 	})
 	if err != nil {
 		return nil, db.MapSQLDriverError(op, err)
 	}
 
 	actorMap := buildSQLiteActorLookup(ctx, q, filter.WorkspaceID)
+	linksByQ := loadSQLiteQuestionTaskLinksMap(ctx, q, filter.WorkspaceID)
 	mapped := make([]question.Question, 0, len(rows))
 	for _, row := range rows {
-		item, mapErr := mapSQLiteQuestion(row, actorMap)
+		item, mapErr := mapSQLiteQuestion(row, actorMap, linksByQ[row.ID])
 		if mapErr != nil {
 			return nil, fmt.Errorf("%s: %w", op, mapErr)
 		}
+		if len(terms) > 0 {
+			_, inFTS := ftsRank[item.ID]
+			if !inFTS && !db.QuestionMatchesAllTerms(item, terms) {
+				continue
+			}
+		}
 		mapped = append(mapped, item)
+	}
+	if len(ftsRank) > 0 {
+		slices.SortStableFunc(mapped, func(a, b question.Question) int {
+			ra, okA := ftsRank[a.ID]
+			rb, okB := ftsRank[b.ID]
+			if okA && okB {
+				return cmp.Compare(ra, rb)
+			}
+			if okA {
+				return -1
+			}
+			if okB {
+				return 1
+			}
+			return 0
+		})
 	}
 	return db.PaginateSlice(mapped, filter.Offset, filter.Limit), nil
 }
 
-// Update persists mutable metadata and optional Objective/Task link modifications
-// on an active Question matching (qst.WorkspaceID, qst.ID).
+// Update persists mutable metadata, answer mode/options, and multi-task link
+// modifications on an active Question matching (qst.WorkspaceID, qst.ID).
 func (r *QuestionRepository) Update(ctx context.Context, qst question.Question) error {
 	const op = "sqlite.QuestionRepository.Update"
 	if err := ctx.Err(); err != nil {
@@ -3742,7 +3943,12 @@ func (r *QuestionRepository) Update(ctx context.Context, qst question.Question) 
 	}
 	defer release()
 
-	objPtr, taskPtr, err := resolveSQLiteQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, qst.TaskID)
+	allTaskIDs := collectSQLiteQuestionTaskIDs(qst.TaskID, qst.TaskIDs)
+	objPtr, _, err := resolveSQLiteQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, nil)
+	if err != nil {
+		return err
+	}
+	taskPtr, err := syncSQLiteQuestionTasks(ctx, op, q, qst.WorkspaceID, qst.ID, allTaskIDs)
 	if err != nil {
 		return err
 	}
@@ -3750,24 +3956,38 @@ func (r *QuestionRepository) Update(ctx context.Context, qst question.Question) 
 	title := qst.Title
 	ctxBody := qst.Context
 	prio := int64(qst.PriorityRank)
+	mode := qst.AnswerMode
+	if !mode.Valid() {
+		mode = question.AnswerModeText
+	}
+	modeStr := string(mode)
+	optsJSON := db.EncodeQuestionOptionsJSON(qst.Options)
+	allowCustomInt := int64(1)
+	if mode != question.AnswerModeText && !qst.AllowCustomAnswer {
+		allowCustomInt = 0
+	}
 	_, err = q.UpdateQuestion(ctx, sqlcgen.UpdateQuestionParams{
-		ObjectiveID:  objPtr,
-		TaskID:       taskPtr,
-		Title:        &title,
-		Context:      &ctxBody,
-		PriorityRank: &prio,
-		WorkspaceID:  qst.WorkspaceID.String(),
-		ID:           qst.ID.String(),
+		ObjectiveID:       objPtr,
+		TaskID:            taskPtr,
+		Title:             &title,
+		Context:           &ctxBody,
+		PriorityRank:      &prio,
+		AnswerMode:        &modeStr,
+		OptionsJson:       &optsJSON,
+		AllowCustomAnswer: &allowCustomInt,
+		WorkspaceID:       qst.WorkspaceID.String(),
+		ID:                qst.ID.String(),
 	})
 	return db.MapSQLDriverError(op, err)
 }
 
 // Answer transitions an active Question to StatusAnswered and persists the
-// authoritative answer, resolver actor UUID, and resolution timestamp.
+// authoritative answer, selected option IDs, resolver actor UUID, and resolution timestamp.
 func (r *QuestionRepository) Answer(
 	ctx context.Context,
 	workspaceID, questionID, actorID uuid.UUID,
 	answer string,
+	selectedOptionIDs []string,
 	answeredAt time.Time,
 ) (question.Question, error) {
 	const op = "sqlite.QuestionRepository.Answer"
@@ -3785,16 +4005,18 @@ func (r *QuestionRepository) Answer(
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
 	row, err := q.AnswerQuestion(ctx, sqlcgen.AnswerQuestionParams{
-		Answer:            answer,
-		AnsweredByActorID: actorPtr,
-		AnsweredAt:        tsPtr,
-		WorkspaceID:       workspaceID.String(),
-		ID:                questionID.String(),
+		Answer:                answer,
+		SelectedOptionIdsJson: db.EncodeSelectedOptionIDsJSON(selectedOptionIDs),
+		AnsweredByActorID:     actorPtr,
+		AnsweredAt:            tsPtr,
+		WorkspaceID:           workspaceID.String(),
+		ID:                    questionID.String(),
 	})
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID))
+	links := loadSQLiteQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID), links)
 }
 
 // Reopen transitions an active Question back to StatusOpen, clears resolution
@@ -3818,7 +4040,8 @@ func (r *QuestionRepository) Reopen(ctx context.Context, workspaceID, questionID
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID))
+	links := loadSQLiteQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID), links)
 }
 
 // Dismiss transitions an active Question to StatusDismissed and persists the
@@ -3853,7 +4076,8 @@ func (r *QuestionRepository) Dismiss(
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID))
+	links := loadSQLiteQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID), links)
 }
 
 // SoftDelete marks (workspaceID, questionID) as soft-deleted.

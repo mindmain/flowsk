@@ -1904,6 +1904,7 @@ func TestQuestionRepositoryLifecycleAndCascade(t *testing.T) {
 	gotQ1.Context = "Updated alpha context"
 	gotQ1.PriorityRank = 4
 	gotQ1.TaskID = nil
+	gotQ1.TaskIDs = nil
 	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
 		return qRepo.WithScope(scope).Update(txCtx, gotQ1)
 	}); err != nil {
@@ -1947,11 +1948,11 @@ func TestQuestionRepositoryLifecycleAndCascade(t *testing.T) {
 	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
 		qTx := qRepo.WithScope(scope)
 		var aErr error
-		ansQ1, aErr = qTx.Answer(txCtx, wsA.ID, q1ID, responderID, "Yes, preserve immutable audit links.", answeredAt)
+		ansQ1, aErr = qTx.Answer(txCtx, wsA.ID, q1ID, responderID, "Yes, preserve immutable audit links.", nil, answeredAt)
 		if aErr != nil {
 			return aErr
 		}
-		_, aErr = qTx.Answer(txCtx, wsA.ID, q5ID, responderID, "Use modernc.org/sqlite with WAL-MAGIC-TOKEN.", answeredAt)
+		_, aErr = qTx.Answer(txCtx, wsA.ID, q5ID, responderID, "Use modernc.org/sqlite with WAL-MAGIC-TOKEN.", nil, answeredAt)
 		return aErr
 	}); err != nil {
 		t.Fatalf("Answer(q1, q5): %v", err)
@@ -2099,7 +2100,7 @@ func TestQuestionRepositoryLifecycleAndCascade(t *testing.T) {
 		t.Fatalf("cross-tenant Update = %v, want errs.ErrNotFound", err)
 	}
 	if err := txMgr.WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
-		_, aErr := qRepo.WithScope(scope).Answer(txCtx, wsB.ID, q1ID, responderID, "cross", time.Now().UTC())
+		_, aErr := qRepo.WithScope(scope).Answer(txCtx, wsB.ID, q1ID, responderID, "cross", nil, time.Now().UTC())
 		return aErr
 	}); !errors.Is(err, errs.ErrNotFound) {
 		t.Fatalf("cross-tenant Answer = %v, want errs.ErrNotFound", err)

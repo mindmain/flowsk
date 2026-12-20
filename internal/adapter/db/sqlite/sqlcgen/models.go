@@ -108,24 +108,51 @@ type ProjectBinding struct {
 }
 
 type Question struct {
-	ID                string  `json:"id"`
-	WorkspaceID       string  `json:"workspace_id"`
-	ProjectID         string  `json:"project_id"`
-	ObjectiveID       *string `json:"objective_id"`
-	TaskID            *string `json:"task_id"`
-	SequenceNumber    int64   `json:"sequence_number"`
-	Identifier        string  `json:"identifier"`
-	Title             string  `json:"title"`
-	Context           string  `json:"context"`
-	Status            string  `json:"status"`
-	PriorityRank      int64   `json:"priority_rank"`
-	Answer            string  `json:"answer"`
-	AskedByActorID    *string `json:"asked_by_actor_id"`
-	AnsweredByActorID *string `json:"answered_by_actor_id"`
-	AnsweredAt        *string `json:"answered_at"`
-	CreatedAt         string  `json:"created_at"`
-	UpdatedAt         string  `json:"updated_at"`
-	DeletedAt         *string `json:"deleted_at"`
+	ID                    string  `json:"id"`
+	WorkspaceID           string  `json:"workspace_id"`
+	ProjectID             string  `json:"project_id"`
+	ObjectiveID           *string `json:"objective_id"`
+	TaskID                *string `json:"task_id"`
+	SequenceNumber        int64   `json:"sequence_number"`
+	Identifier            string  `json:"identifier"`
+	Title                 string  `json:"title"`
+	Context               string  `json:"context"`
+	Status                string  `json:"status"`
+	PriorityRank          int64   `json:"priority_rank"`
+	Answer                string  `json:"answer"`
+	AskedByActorID        *string `json:"asked_by_actor_id"`
+	AnsweredByActorID     *string `json:"answered_by_actor_id"`
+	AnsweredAt            *string `json:"answered_at"`
+	CreatedAt             string  `json:"created_at"`
+	UpdatedAt             string  `json:"updated_at"`
+	DeletedAt             *string `json:"deleted_at"`
+	AnswerMode            string  `json:"answer_mode"`
+	OptionsJson           string  `json:"options_json"`
+	AllowCustomAnswer     int64   `json:"allow_custom_answer"`
+	SelectedOptionIdsJson string  `json:"selected_option_ids_json"`
+}
+
+type QuestionSearchFt struct {
+	WorkspaceID string `json:"workspace_id"`
+	ProjectID   string `json:"project_id"`
+	QuestionID  string `json:"question_id"`
+	Identifier  string `json:"identifier"`
+	Title       string `json:"title"`
+	Context     string `json:"context"`
+	OptionsText string `json:"options_text"`
+	Answer      string `json:"answer"`
+}
+
+type QuestionSearchFtsMap struct {
+	DocID      int64  `json:"doc_id"`
+	QuestionID string `json:"question_id"`
+}
+
+type QuestionTask struct {
+	WorkspaceID string `json:"workspace_id"`
+	QuestionID  string `json:"question_id"`
+	TaskID      string `json:"task_id"`
+	CreatedAt   string `json:"created_at"`
 }
 
 type Task struct {

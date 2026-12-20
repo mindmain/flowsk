@@ -24,6 +24,10 @@ INSERT INTO questions (
     status,
     priority_rank,
     answer,
+    answer_mode,
+    options_json,
+    allow_custom_answer,
+    selected_option_ids_json,
     asked_by_actor_id,
     answered_by_actor_id,
     answered_at
@@ -40,6 +44,10 @@ INSERT INTO questions (
     sqlc.arg('status'),
     sqlc.arg('priority_rank'),
     sqlc.arg('answer'),
+    sqlc.arg('answer_mode'),
+    sqlc.arg('options_json'),
+    sqlc.arg('allow_custom_answer'),
+    sqlc.arg('selected_option_ids_json'),
     sqlc.narg('asked_by_actor_id'),
     sqlc.narg('answered_by_actor_id'),
     sqlc.narg('answered_at')
@@ -89,13 +97,24 @@ WHERE q.workspace_id = sqlc.arg('workspace_id')
   AND q.deleted_at IS NULL
   AND (sqlc.narg('project_id')::uuid IS NULL OR q.project_id = sqlc.narg('project_id'))
   AND (sqlc.narg('objective_id')::uuid IS NULL OR q.objective_id = sqlc.narg('objective_id'))
-  AND (sqlc.narg('task_id')::uuid IS NULL OR q.task_id = sqlc.narg('task_id'))
+  AND (
+      sqlc.narg('task_id')::uuid IS NULL
+      OR q.task_id = sqlc.narg('task_id')
+      OR EXISTS (
+          SELECT 1
+          FROM question_tasks qt
+          WHERE qt.workspace_id = q.workspace_id
+            AND qt.question_id = q.id
+            AND qt.task_id = sqlc.narg('task_id')
+      )
+  )
   AND (sqlc.narg('status')::text IS NULL OR q.status = sqlc.narg('status'))
   AND (
       sqlc.narg('search_query')::text IS NULL
       OR strpos(lower(q.identifier), lower(sqlc.narg('search_query')::text)) > 0
       OR strpos(lower(q.title), lower(sqlc.narg('search_query')::text)) > 0
       OR strpos(lower(q.context), lower(sqlc.narg('search_query')::text)) > 0
+      OR strpos(lower(q.options_json), lower(sqlc.narg('search_query')::text)) > 0
       OR strpos(lower(q.answer), lower(sqlc.narg('search_query')::text)) > 0
   )
 ORDER BY
@@ -117,6 +136,9 @@ SET
     title = COALESCE(sqlc.narg('title'), title),
     context = COALESCE(sqlc.narg('context'), context),
     priority_rank = COALESCE(sqlc.narg('priority_rank'), priority_rank),
+    answer_mode = COALESCE(sqlc.narg('answer_mode'), answer_mode),
+    options_json = COALESCE(sqlc.narg('options_json'), options_json),
+    allow_custom_answer = COALESCE(sqlc.narg('allow_custom_answer'), allow_custom_answer),
     updated_at = NOW()
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND id = sqlc.arg('id')
@@ -129,6 +151,7 @@ UPDATE questions
 SET
     status = 'answered',
     answer = sqlc.arg('answer'),
+    selected_option_ids_json = sqlc.arg('selected_option_ids_json'),
     answered_by_actor_id = sqlc.narg('answered_by_actor_id'),
     answered_at = COALESCE(sqlc.narg('answered_at'), NOW()),
     updated_at = NOW()
@@ -143,6 +166,7 @@ UPDATE questions
 SET
     status = 'open',
     answer = '',
+    selected_option_ids_json = '[]',
     context = COALESCE(sqlc.narg('context'), context),
     answered_by_actor_id = NULL,
     answered_at = NULL,
@@ -158,6 +182,7 @@ UPDATE questions
 SET
     status = 'dismissed',
     answer = sqlc.arg('answer'),
+    selected_option_ids_json = '[]',
     answered_by_actor_id = sqlc.narg('answered_by_actor_id'),
     answered_at = COALESCE(sqlc.narg('answered_at'), NOW()),
     updated_at = NOW()
@@ -194,3 +219,45 @@ WHERE workspace_id = sqlc.arg('workspace_id')
   AND project_id = sqlc.arg('project_id')
   AND status = 'open'
   AND deleted_at IS NULL;
+
+-- InsertQuestionTask links an active question and active task inside the same workspace idempotently.
+-- name: InsertQuestionTask :exec
+INSERT INTO question_tasks (
+    workspace_id,
+    question_id,
+    task_id
+) VALUES (
+    sqlc.arg('workspace_id'),
+    sqlc.arg('question_id'),
+    sqlc.arg('task_id')
+)
+ON CONFLICT (question_id, task_id) DO NOTHING;
+
+-- DeleteQuestionTasksByQuestion removes all task link rows for a question within a workspace.
+-- name: DeleteQuestionTasksByQuestion :exec
+DELETE FROM question_tasks
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND question_id = sqlc.arg('question_id');
+
+-- ListQuestionTaskLinksByWorkspace returns all active question-to-task links inside a workspace ordered deterministically.
+-- name: ListQuestionTaskLinksByWorkspace :many
+SELECT qt.*
+FROM question_tasks qt
+JOIN tasks t
+    ON t.id = qt.task_id
+   AND t.workspace_id = qt.workspace_id
+   AND t.deleted_at IS NULL
+WHERE qt.workspace_id = sqlc.arg('workspace_id')
+ORDER BY qt.question_id ASC, qt.created_at ASC, qt.task_id ASC;
+
+-- ListQuestionTaskLinksByQuestion returns all active task links for a single question inside a workspace.
+-- name: ListQuestionTaskLinksByQuestion :many
+SELECT qt.*
+FROM question_tasks qt
+JOIN tasks t
+    ON t.id = qt.task_id
+   AND t.workspace_id = qt.workspace_id
+   AND t.deleted_at IS NULL
+WHERE qt.workspace_id = sqlc.arg('workspace_id')
+  AND qt.question_id = sqlc.arg('question_id')
+ORDER BY qt.created_at ASC, qt.task_id ASC;

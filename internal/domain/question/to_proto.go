@@ -25,6 +25,21 @@ func (s Status) ToProto() flowsk_question_pb.QuestionStatus {
 	}
 }
 
+// ToProto translates a pure domain Question AnswerMode into its wire-level
+// flowsk.question.v1.QuestionAnswerMode enum value.
+func (m AnswerMode) ToProto() flowsk_question_pb.QuestionAnswerMode {
+	switch m {
+	case AnswerModeText:
+		return flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_TEXT
+	case AnswerModeSingleSelect:
+		return flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_SINGLE_SELECT
+	case AnswerModeMultiSelect:
+		return flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_MULTI_SELECT
+	default:
+		return flowsk_question_pb.QuestionAnswerMode_QUESTION_ANSWER_MODE_TEXT
+	}
+}
+
 // ToProto serializes a pure domain Question aggregate into its wire-level
 // flowsk.question.v1.Question Protobuf message.
 //
@@ -36,18 +51,52 @@ func (q *Question) ToProto() *flowsk_question_pb.Question {
 	if q == nil {
 		return nil
 	}
+	taskIDs := make([]string, 0, len(q.TaskIDs))
+	for _, tid := range q.TaskIDs {
+		if tid != uuid.Nil {
+			taskIDs = append(taskIDs, tid.String())
+		}
+	}
+	if len(taskIDs) == 0 && q.TaskID != nil && *q.TaskID != uuid.Nil {
+		taskIDs = append(taskIDs, q.TaskID.String())
+	}
+	opts := make([]*flowsk_question_pb.QuestionOption, 0, len(q.Options))
+	for _, opt := range q.Options {
+		opts = append(opts, &flowsk_question_pb.QuestionOption{
+			Id:          opt.ID,
+			Label:       opt.Label,
+			Description: opt.Description,
+			Recommended: opt.Recommended,
+		})
+	}
+	selected := make([]string, len(q.SelectedOptionIDs))
+	copy(selected, q.SelectedOptionIDs)
+	mode := q.AnswerMode
+	if mode == "" {
+		mode = AnswerModeText
+	}
+	allowCustom := q.AllowCustomAnswer
+	if mode == AnswerModeText {
+		allowCustom = true
+	}
+
 	return &flowsk_question_pb.Question{
 		Id:                uuidToString(q.ID),
 		WorkspaceId:       uuidToString(q.WorkspaceID),
 		ProjectId:         uuidToString(q.ProjectID),
 		ObjectiveId:       uuidPtrToStringPtr(q.ObjectiveID),
 		TaskId:            uuidPtrToStringPtr(q.TaskID),
+		TaskIds:           taskIDs,
 		Identifier:        q.Identifier,
 		SequenceNumber:    q.SequenceNumber,
 		Title:             q.Title,
 		Context:           q.Context,
 		Status:            q.Status.ToProto(),
 		PriorityRank:      q.PriorityRank,
+		AnswerMode:        mode.ToProto(),
+		Options:           opts,
+		AllowCustomAnswer: allowCustom,
+		SelectedOptionIds: selected,
 		Answer:            q.Answer,
 		AskedByActorId:    uuidToString(q.AskedByActorID),
 		AnsweredByActorId: uuidPtrToStringPtr(q.AnsweredByActorID),

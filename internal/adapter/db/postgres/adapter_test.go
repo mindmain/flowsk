@@ -403,11 +403,12 @@ func TestLivePostgresIntegration(t *testing.T) {
 	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
 		qTx := qRepo.WithScope(scope)
 		gotQ1.TaskID = nil
+		gotQ1.TaskIDs = nil
 		gotQ1.Title = "Postgres Question 1 Updated"
 		if err := qTx.Update(txCtx, gotQ1); err != nil {
 			return err
 		}
-		ans, err := qTx.Answer(txCtx, ws.ID, q1ID, responderID, "Resolved in Postgres", time.Now().UTC())
+		ans, err := qTx.Answer(txCtx, ws.ID, q1ID, responderID, "Resolved in Postgres", nil, time.Now().UTC())
 		if err != nil {
 			return err
 		}

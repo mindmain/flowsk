@@ -46,6 +46,64 @@ func (s Status) IsResolved() bool {
 	return s == StatusAnswered || s == StatusDismissed
 }
 
+// AnswerMode defines how a Question expects to be answered in UI, CLI, and agent flows.
+type AnswerMode string
+
+const (
+	// AnswerModeText expects a free-form Markdown text answer.
+	AnswerModeText AnswerMode = "text"
+
+	// AnswerModeSingleSelect presents mutually exclusive radio option choices.
+	AnswerModeSingleSelect AnswerMode = "single_select"
+
+	// AnswerModeMultiSelect presents multi-choice checkbox options.
+	AnswerModeMultiSelect AnswerMode = "multi_select"
+)
+
+// Valid reports whether m is a supported AnswerMode value.
+func (m AnswerMode) Valid() bool {
+	switch m {
+	case AnswerModeText, AnswerModeSingleSelect, AnswerModeMultiSelect:
+		return true
+	default:
+		return false
+	}
+}
+
+// Option describes one selectable choice on a single_select or multi_select Question.
+type Option struct {
+	// ID is the stable option identifier unique within the owning Question.
+	ID string `json:"id"`
+
+	// Label is the concise human-facing option title.
+	Label string `json:"label"`
+
+	// Description provides an optional one-line trade-off or impact hint.
+	Description string `json:"description,omitempty"`
+
+	// Recommended marks this option as the preferred default choice.
+	Recommended bool `json:"recommended,omitempty"`
+}
+
+// SimilarQuestion summarizes an existing open or answered Question flagged by
+// duplicate detection before creating a new question.
+type SimilarQuestion struct {
+	// ID is the UUID of the existing similar Question.
+	ID uuid.UUID
+
+	// Identifier is the compact project-prefixed key (for example, "FLW-Q12").
+	Identifier string
+
+	// Title is the headline of the existing similar Question.
+	Title string
+
+	// Status is the lifecycle status ("open" or "answered").
+	Status Status
+
+	// Score measures normalized title similarity in [0, 1].
+	Score float64
+}
+
 // Question models an open ambiguity, specification gap, or decision prompt
 // scoped to a Project and optionally linked to an Objective or Task.
 type Question struct {
@@ -61,8 +119,11 @@ type Question struct {
 	// ObjectiveID optionally links this question to a strategic Objective (goal/milestone/cycle).
 	ObjectiveID *uuid.UUID
 
-	// TaskID optionally links this question to a specific Task.
+	// TaskID optionally links this question to a specific Task (always mirrors TaskIDs[0] when linked).
 	TaskID *uuid.UUID
+
+	// TaskIDs holds all unique active Task UUIDs linked to this question in deterministic order.
+	TaskIDs []uuid.UUID
 
 	// SequenceNumber is the 1-based monotonic per-project number backing Identifier.
 	SequenceNumber int64
@@ -81,6 +142,18 @@ type Question struct {
 
 	// PriorityRank orders urgency within the project (0=none, 1=P1/urgent .. 4=P4/low).
 	PriorityRank int32
+
+	// AnswerMode controls whether answers are free-form text, single_select, or multi_select.
+	AnswerMode AnswerMode
+
+	// Options lists selectable choices when AnswerMode is single_select or multi_select.
+	Options []Option
+
+	// AllowCustomAnswer indicates whether custom notes or free-form answers are permitted.
+	AllowCustomAnswer bool
+
+	// SelectedOptionIDs records option IDs selected when answering a structured Question.
+	SelectedOptionIDs []string
 
 	// Answer holds the authoritative Markdown answer or dismissal rationale once resolved.
 	Answer string
@@ -115,6 +188,15 @@ func (q Question) Clone() Question {
 		v := *q.TaskID
 		out.TaskID = &v
 	}
+	if len(q.TaskIDs) > 0 {
+		out.TaskIDs = append([]uuid.UUID(nil), q.TaskIDs...)
+	}
+	if len(q.Options) > 0 {
+		out.Options = append([]Option(nil), q.Options...)
+	}
+	if len(q.SelectedOptionIDs) > 0 {
+		out.SelectedOptionIDs = append([]string(nil), q.SelectedOptionIDs...)
+	}
 	if q.AnsweredByActorID != nil {
 		v := *q.AnsweredByActorID
 		out.AnsweredByActorID = &v
@@ -141,8 +223,11 @@ type CreateQuestionInput struct {
 	// ObjectiveID optionally links the question to an Objective.
 	ObjectiveID *uuid.UUID
 
-	// TaskID optionally links the question to a Task.
+	// TaskID optionally links the question to a Task (merged with TaskIDs).
 	TaskID *uuid.UUID
+
+	// TaskIDs optionally links the question to multiple Tasks in order.
+	TaskIDs []uuid.UUID
 
 	// Title is the concise question headline (1..300 characters).
 	Title string
@@ -152,6 +237,18 @@ type CreateQuestionInput struct {
 
 	// PriorityRank optionally sets urgency (0..4; defaults to 2 when nil).
 	PriorityRank *int32
+
+	// AnswerMode selects text, single_select, or multi_select (defaults to single_select when Options are provided, else text).
+	AnswerMode AnswerMode
+
+	// Options defines 2..12 selectable choices for structured answer modes.
+	Options []Option
+
+	// AllowCustomAnswer optionally overrides whether custom notes/answers are permitted (defaults to true).
+	AllowCustomAnswer *bool
+
+	// Force bypasses the soft server-side deduplication check when true.
+	Force bool
 }
 
 // UpdateQuestionInput carries partial metadata and link updates for an existing Question.
@@ -177,11 +274,35 @@ type UpdateQuestionInput struct {
 	// ClearObjective detaches the question from its current Objective when true.
 	ClearObjective bool
 
-	// TaskID sets a new Task link when non-nil.
+	// TaskID sets a new legacy single Task link when non-nil.
 	TaskID *uuid.UUID
 
-	// ClearTask detaches the question from its current Task when true.
+	// ClearTask detaches the question from all linked Tasks when true.
 	ClearTask bool
+
+	// TaskIDs replaces linked Tasks when ReplaceTaskIDs is true.
+	TaskIDs []uuid.UUID
+
+	// ReplaceTaskIDs replaces all linked Tasks with TaskIDs when true.
+	ReplaceTaskIDs bool
+
+	// AddTaskIDs appends Task links without removing existing ones.
+	AddTaskIDs []uuid.UUID
+
+	// RemoveTaskIDs detaches the specified Task UUIDs from this Question.
+	RemoveTaskIDs []uuid.UUID
+
+	// AnswerMode updates the answer interaction mode when non-nil (rejected when already answered).
+	AnswerMode *AnswerMode
+
+	// Options replaces structured choices when ReplaceOptions is true.
+	Options []Option
+
+	// ReplaceOptions updates structured choices from Options when true.
+	ReplaceOptions bool
+
+	// AllowCustomAnswer updates whether custom notes/answers are permitted when non-nil.
+	AllowCustomAnswer *bool
 }
 
 // AnswerQuestionInput carries parameters for recording an answer on a Question.
@@ -192,8 +313,11 @@ type AnswerQuestionInput struct {
 	// QuestionID identifies the Question being answered.
 	QuestionID uuid.UUID
 
-	// Answer holds the non-empty Markdown answer or decision.
+	// Answer holds the optional Markdown answer, decision, or supplemental note.
 	Answer string
+
+	// SelectedOptionIDs lists option IDs chosen for single_select or multi_select questions.
+	SelectedOptionIDs []string
 }
 
 // ReopenQuestionInput carries parameters for returning a resolved Question to StatusOpen.

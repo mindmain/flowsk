@@ -275,7 +275,7 @@ func (r *memQuestionRepo) Update(_ context.Context, q question.Question) error {
 	})
 }
 
-func (r *memQuestionRepo) Answer(_ context.Context, workspaceID, questionID, actorID uuid.UUID, answer string, answeredAt time.Time) (question.Question, error) {
+func (r *memQuestionRepo) Answer(_ context.Context, workspaceID, questionID, actorID uuid.UUID, answer string, selectedOptionIDs []string, answeredAt time.Time) (question.Question, error) {
 	const op = "mem.QuestionRepo.Answer"
 	var out question.Question
 	err := r.writeState(op, func(s *memScope) error {
@@ -285,6 +285,7 @@ func (r *memQuestionRepo) Answer(_ context.Context, workspaceID, questionID, act
 		}
 		cur.Status = question.StatusAnswered
 		cur.Answer = answer
+		cur.SelectedOptionIDs = append([]string(nil), selectedOptionIDs...)
 		a := actorID
 		cur.AnsweredByActorID = &a
 		ts := answeredAt.UTC()
@@ -551,5 +552,167 @@ func TestQuestionValidationAndAuditRollback(t *testing.T) {
 	}
 	if len(items) != 0 {
 		t.Fatalf("expected 0 questions after audit rollback, got %d", len(items))
+	}
+}
+
+func TestQuestionModesMultiTaskAndDeduplication(t *testing.T) {
+	env := newMemQuestionEnv()
+	wsID := uuid.New()
+	projID := uuid.New()
+	objID := uuid.New()
+	t1 := uuid.New()
+	t2 := uuid.New()
+	t3 := uuid.New()
+	actorID := uuid.New()
+	env.prefixes[projID] = "FLW"
+	ctx := authCtx(wsID, actorID)
+
+	svc := question.NewService(newMemQuestionRepo(env), env)
+
+	// 1. Single-select auto-inferred when options are supplied.
+	allowFalse := false
+	qSingle, err := svc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID:       wsID,
+		ProjectID:         projID,
+		ObjectiveID:       &objID,
+		TaskIDs:           []uuid.UUID{t1, t2, t1},
+		Title:             "Choose equity star rating source",
+		Options: []question.Option{
+			{ID: "quant", Label: "Quantitative rating", Recommended: true},
+			{ID: "analyst", Label: "Analyst rating"},
+		},
+		AllowCustomAnswer: &allowFalse,
+	})
+	if err != nil {
+		t.Fatalf("CreateQuestion single_select failed: %v", err)
+	}
+	if qSingle.AnswerMode != question.AnswerModeSingleSelect || len(qSingle.TaskIDs) != 2 || qSingle.TaskID == nil || *qSingle.TaskID != t1 {
+		t.Fatalf("unexpected single_select state: %+v", qSingle)
+	}
+	if qSingle.AllowCustomAnswer {
+		t.Fatal("expected AllowCustomAnswer=false")
+	}
+
+	// Custom-only answer must be rejected when AllowCustomAnswer=false.
+	if _, err := svc.AnswerQuestion(ctx, question.AnswerQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  qSingle.ID,
+		Answer:      "Custom freeform text",
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for disallowed custom answer, got %v", err)
+	}
+
+	// Selecting multiple options on single_select must be rejected.
+	if _, err := svc.AnswerQuestion(ctx, question.AnswerQuestionInput{
+		WorkspaceID:       wsID,
+		QuestionID:        qSingle.ID,
+		SelectedOptionIDs: []string{"quant", "analyst"},
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for >1 option on single_select, got %v", err)
+	}
+
+	// Answer single_select with option ID only; readable Answer must be synthesized.
+	answeredSingle, err := svc.AnswerQuestion(ctx, question.AnswerQuestionInput{
+		WorkspaceID:       wsID,
+		QuestionID:        qSingle.ID,
+		SelectedOptionIDs: []string{"quant"},
+	})
+	if err != nil {
+		t.Fatalf("AnswerQuestion single_select failed: %v", err)
+	}
+	if answeredSingle.Answer != "Quantitative rating" || len(answeredSingle.SelectedOptionIDs) != 1 || answeredSingle.SelectedOptionIDs[0] != "quant" {
+		t.Fatalf("unexpected answered single_select: %+v", answeredSingle)
+	}
+
+	// Updating mode/options on an answered question must fail until reopened.
+	newMode := question.AnswerModeText
+	if _, err := svc.UpdateQuestion(ctx, question.UpdateQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  qSingle.ID,
+		AnswerMode:  &newMode,
+	}); !errors.Is(err, errs.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed updating mode on answered question, got %v", err)
+	}
+
+	// Multi-task add/remove must work even while answered.
+	updatedLinks, err := svc.UpdateQuestion(ctx, question.UpdateQuestionInput{
+		WorkspaceID:   wsID,
+		QuestionID:    qSingle.ID,
+		AddTaskIDs:    []uuid.UUID{t3},
+		RemoveTaskIDs: []uuid.UUID{t1},
+	})
+	if err != nil {
+		t.Fatalf("UpdateQuestion links failed: %v", err)
+	}
+	if len(updatedLinks.TaskIDs) != 2 || updatedLinks.TaskIDs[0] != t2 || updatedLinks.TaskIDs[1] != t3 || *updatedLinks.TaskID != t2 {
+		t.Fatalf("unexpected task links after add/remove: %+v", updatedLinks.TaskIDs)
+	}
+
+	// 2. Soft deduplication must block near-duplicate against answered/open questions unless Force=true.
+	_, dupErr := svc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		ObjectiveID: &objID,
+		Title:       "Choose equity star rating source for stocks",
+	})
+	if !errors.Is(dupErr, errs.ErrConflict) {
+		t.Fatalf("expected ErrConflict for near-duplicate question, got %v", dupErr)
+	}
+	if !strings.Contains(dupErr.Error(), qSingle.Identifier) {
+		t.Fatalf("expected conflict error to mention %s, got %q", qSingle.Identifier, dupErr.Error())
+	}
+
+	// Force=true bypasses deduplication cleanly.
+	forced, err := svc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		ObjectiveID: &objID,
+		Title:       "Choose equity star rating source for stocks",
+		AnswerMode:  question.AnswerModeMultiSelect,
+		Options: []question.Option{
+			{Label: "Morningstar Quant"},
+			{Label: "Analyst Medalist"},
+		},
+		Force: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateQuestion with Force=true failed: %v", err)
+	}
+	if len(forced.Options) != 2 || forced.Options[0].ID != "opt-1" || forced.Options[1].ID != "opt-2" {
+		t.Fatalf("expected auto-assigned option IDs, got %+v", forced.Options)
+	}
+
+	// Multi-select answer with supplemental note.
+	ansMulti, err := svc.AnswerQuestion(ctx, question.AnswerQuestionInput{
+		WorkspaceID:       wsID,
+		QuestionID:        forced.ID,
+		SelectedOptionIDs: []string{"opt-1", "opt-2"},
+		Answer:            "Use Quant as fallback",
+	})
+	if err != nil {
+		t.Fatalf("AnswerQuestion multi_select failed: %v", err)
+	}
+	if !strings.Contains(ansMulti.Answer, "- Morningstar Quant") || !strings.Contains(ansMulti.Answer, "Note: Use Quant as fallback") {
+		t.Fatalf("unexpected multi_select composed answer: %q", ansMulti.Answer)
+	}
+
+	// Dismissed questions are ignored by deduplication.
+	qDismissed, err := svc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Title:       "Should we migrate legacy archive cache format",
+	})
+	if err != nil {
+		t.Fatalf("CreateQuestion qDismissed failed: %v", err)
+	}
+	if _, err := svc.DismissQuestion(ctx, question.DismissQuestionInput{WorkspaceID: wsID, QuestionID: qDismissed.ID}); err != nil {
+		t.Fatalf("DismissQuestion failed: %v", err)
+	}
+	if _, err := svc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Title:       "Should we migrate legacy archive cache format",
+	}); err != nil {
+		t.Fatalf("expected dismissed question not to block re-asking, got %v", err)
 	}
 }

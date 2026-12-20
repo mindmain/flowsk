@@ -36,6 +36,7 @@ var (
 	_ objective.Repository            = (*ObjectiveRepository)(nil)
 	_ task.Repository                 = (*TaskRepository)(nil)
 	_ question.Repository             = (*QuestionRepository)(nil)
+	_ db.QuestionFullTextSearcher     = (*QuestionRepository)(nil)
 	_ audit.Repository                = (*AuditRepository)(nil)
 	_ db.InstanceRepository           = (*InstanceRepository)(nil)
 )
@@ -2929,7 +2930,7 @@ func resolvePostgresQuestionResolutionMeta(
 	return actorPtr, tsPtr, nil
 }
 
-func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Actor) question.Question {
+func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Actor, linkedTaskIDs []uuid.UUID) question.Question {
 	var objID *uuid.UUID
 	if row.ObjectiveID != nil && *row.ObjectiveID != uuid.Nil {
 		v := *row.ObjectiveID
@@ -2939,6 +2940,24 @@ func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Ac
 	if row.TaskID != nil && *row.TaskID != uuid.Nil {
 		v := *row.TaskID
 		taskID = &v
+	}
+	taskIDs := make([]uuid.UUID, 0, len(linkedTaskIDs)+1)
+	seenTasks := make(map[uuid.UUID]struct{}, len(linkedTaskIDs)+1)
+	for _, tid := range linkedTaskIDs {
+		if tid == uuid.Nil {
+			continue
+		}
+		if _, dup := seenTasks[tid]; dup {
+			continue
+		}
+		seenTasks[tid] = struct{}{}
+		taskIDs = append(taskIDs, tid)
+	}
+	if len(taskIDs) == 0 && taskID != nil {
+		taskIDs = append(taskIDs, *taskID)
+	} else if taskID == nil && len(taskIDs) > 0 {
+		first := taskIDs[0]
+		taskID = &first
 	}
 
 	askedBy, _, _ := resolvePostgresPrincipalFromActorMap(actorMap, row.AskedByActorID)
@@ -2960,6 +2979,14 @@ func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Ac
 		t := row.DeletedAt.UTC()
 		deletedAt = &t
 	}
+	mode := question.AnswerMode(row.AnswerMode)
+	if !mode.Valid() {
+		mode = question.AnswerModeText
+	}
+	allowCustom := row.AllowCustomAnswer
+	if mode == question.AnswerModeText {
+		allowCustom = true
+	}
 
 	return question.Question{
 		ID:                row.ID,
@@ -2967,12 +2994,17 @@ func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Ac
 		ProjectID:         row.ProjectID,
 		ObjectiveID:       objID,
 		TaskID:            taskID,
+		TaskIDs:           taskIDs,
 		SequenceNumber:    row.SequenceNumber,
 		Identifier:        row.Identifier,
 		Title:             row.Title,
 		Context:           row.Context,
 		Status:            question.Status(row.Status),
 		PriorityRank:      row.PriorityRank,
+		AnswerMode:        mode,
+		Options:           db.DecodeQuestionOptionsJSON(row.OptionsJson),
+		AllowCustomAnswer: allowCustom,
+		SelectedOptionIDs: db.DecodeSelectedOptionIDsJSON(row.SelectedOptionIdsJson),
 		Answer:            row.Answer,
 		AskedByActorID:    askedBy,
 		AnsweredByActorID: answeredBy,
@@ -2981,6 +3013,210 @@ func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Ac
 		UpdatedAt:         row.UpdatedAt.UTC(),
 		DeletedAt:         deletedAt,
 	}
+}
+
+func loadPostgresQuestionTaskLinksByQuestion(ctx context.Context, q sqlcgen.Querier, workspaceID, questionID uuid.UUID) []uuid.UUID {
+	rows, err := q.ListQuestionTaskLinksByQuestion(ctx, sqlcgen.ListQuestionTaskLinksByQuestionParams{
+		WorkspaceID: workspaceID,
+		QuestionID:  questionID,
+	})
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	out := make([]uuid.UUID, 0, len(rows))
+	for _, r := range rows {
+		if r.TaskID != uuid.Nil {
+			out = append(out, r.TaskID)
+		}
+	}
+	return out
+}
+
+func loadPostgresQuestionTaskLinksMap(ctx context.Context, q sqlcgen.Querier, workspaceID uuid.UUID) map[uuid.UUID][]uuid.UUID {
+	rows, err := q.ListQuestionTaskLinksByWorkspace(ctx, workspaceID)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	out := make(map[uuid.UUID][]uuid.UUID)
+	for _, r := range rows {
+		if r.TaskID != uuid.Nil {
+			out[r.QuestionID] = append(out[r.QuestionID], r.TaskID)
+		}
+	}
+	return out
+}
+
+func collectPostgresQuestionTaskIDs(primary *uuid.UUID, many []uuid.UUID) []uuid.UUID {
+	var out []uuid.UUID
+	seen := make(map[uuid.UUID]struct{}, len(many)+1)
+	if primary != nil && *primary != uuid.Nil {
+		seen[*primary] = struct{}{}
+		out = append(out, *primary)
+	}
+	for _, tid := range many {
+		if tid == uuid.Nil {
+			continue
+		}
+		if _, ok := seen[tid]; !ok {
+			seen[tid] = struct{}{}
+			out = append(out, tid)
+		}
+	}
+	return out
+}
+
+func syncPostgresQuestionTasks(
+	ctx context.Context,
+	op string,
+	q sqlcgen.Querier,
+	workspaceID, questionID uuid.UUID,
+	taskIDs []uuid.UUID,
+) (*uuid.UUID, error) {
+	if err := q.DeleteQuestionTasksByQuestion(ctx, sqlcgen.DeleteQuestionTasksByQuestionParams{
+		WorkspaceID: workspaceID,
+		QuestionID:  questionID,
+	}); err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	var primary *uuid.UUID
+	seen := make(map[uuid.UUID]struct{}, len(taskIDs))
+	for _, tid := range taskIDs {
+		if tid == uuid.Nil {
+			continue
+		}
+		if _, dup := seen[tid]; dup {
+			continue
+		}
+		seen[tid] = struct{}{}
+		if _, err := q.GetTaskByID(ctx, sqlcgen.GetTaskByIDParams{
+			WorkspaceID: workspaceID,
+			ID:          tid,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, errs.New(errs.ErrNotFound, op, "task not found in workspace")
+			}
+			return nil, db.MapSQLDriverError(op, err)
+		}
+		if err := q.InsertQuestionTask(ctx, sqlcgen.InsertQuestionTaskParams{
+			WorkspaceID: workspaceID,
+			QuestionID:  questionID,
+			TaskID:      tid,
+		}); err != nil {
+			return nil, db.MapSQLDriverError(op, err)
+		}
+		if primary == nil {
+			first := tid
+			primary = &first
+		}
+	}
+	return primary, nil
+}
+
+// SearchQuestionsFullText searches active questions inside workspaceID (and optionally
+// projectID) using PostgreSQL's partial GIN `to_tsvector('simple', ...)` index and
+// `ts_rank_cd` scoring.
+func (r *QuestionRepository) SearchQuestionsFullText(
+	ctx context.Context,
+	workspaceID uuid.UUID,
+	projectID *uuid.UUID,
+	terms []string,
+	limit int,
+) ([]db.QuestionSearchMatch, error) {
+	const op = "postgres.QuestionRepository.SearchQuestionsFullText"
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	if workspaceID == uuid.Nil {
+		return nil, errs.Validation(op, "workspace_id is required", errs.FieldViolation{
+			Field:       "workspace_id",
+			Description: "workspaceID must not be uuid.Nil",
+		})
+	}
+	tsQuery := db.BuildPostgresPrefixTSQuery(terms)
+	if tsQuery == "" {
+		return nil, nil
+	}
+	effectiveLimit := limit
+	if effectiveLimit <= 0 {
+		effectiveLimit = 100
+	}
+
+	var dbtx sqlcgen.DBTX
+	if r.scoped {
+		if r.scope == nil || r.scope.TxHandle() == nil {
+			return nil, errs.New(errs.ErrPreconditionFailed, op, "transaction scope carries a nil dialect handle")
+		}
+		switch h := r.scope.TxHandle().(type) {
+		case TxHandle:
+			dbtx = h.PgxTx
+		case *TxHandle:
+			if h != nil {
+				dbtx = h.PgxTx
+			}
+		}
+		if dbtx == nil {
+			return nil, errs.New(errs.ErrPreconditionFailed, op, "postgresql transaction handle holds a nil pgx.Tx")
+		}
+	} else {
+		_, bridge, err := r.adapter.ensurePool(ctx, op)
+		if err != nil {
+			return nil, err
+		}
+		dbtx = bridge.PoolDBTX()
+	}
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	const docExpr = `to_tsvector('simple', coalesce(identifier, '') || ' ' || coalesce(title, '') || ' ' || coalesce(context, '') || ' ' || coalesce(options_json, '') || ' ' || coalesce(answer, ''))`
+	if projectID != nil && *projectID != uuid.Nil {
+		rows, err = dbtx.Query(ctx,
+			`SELECT id, ts_rank_cd(`+docExpr+`, to_tsquery('simple', $3)) AS rank
+			 FROM questions
+			 WHERE workspace_id = $1
+			   AND project_id = $2
+			   AND deleted_at IS NULL
+			   AND `+docExpr+` @@ to_tsquery('simple', $3)
+			 ORDER BY rank DESC, id ASC
+			 LIMIT $4`,
+			workspaceID, *projectID, tsQuery, effectiveLimit,
+		)
+	} else {
+		rows, err = dbtx.Query(ctx,
+			`SELECT id, ts_rank_cd(`+docExpr+`, to_tsquery('simple', $2)) AS rank
+			 FROM questions
+			 WHERE workspace_id = $1
+			   AND deleted_at IS NULL
+			   AND `+docExpr+` @@ to_tsquery('simple', $2)
+			 ORDER BY rank DESC, id ASC
+			 LIMIT $3`,
+			workspaceID, tsQuery, effectiveLimit,
+		)
+	}
+	if err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	defer rows.Close()
+
+	matches := make([]db.QuestionSearchMatch, 0)
+	for rows.Next() {
+		var (
+			qID  uuid.UUID
+			rank float64
+		)
+		if scanErr := rows.Scan(&qID, &rank); scanErr != nil {
+			return nil, db.MapSQLDriverError(op, scanErr)
+		}
+		matches = append(matches, db.QuestionSearchMatch{
+			QuestionID: qID,
+			Score:      rank,
+		})
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, db.MapSQLDriverError(op, rowsErr)
+	}
+	return matches, nil
 }
 
 // NextSequence verifies that (workspaceID, projectID) refers to an active Project and
@@ -3028,7 +3264,13 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		return db.MapSQLDriverError(op, err)
 	}
 
-	objPtr, taskPtr, err := resolvePostgresQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, qst.TaskID)
+	allTaskIDs := collectPostgresQuestionTaskIDs(qst.TaskID, qst.TaskIDs)
+	var firstTaskPtr *uuid.UUID
+	if len(allTaskIDs) > 0 {
+		first := allTaskIDs[0]
+		firstTaskPtr = &first
+	}
+	objPtr, taskPtr, err := resolvePostgresQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, firstTaskPtr)
 	if err != nil {
 		return err
 	}
@@ -3040,6 +3282,14 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 	status := qst.Status
 	if status == "" {
 		status = question.StatusOpen
+	}
+	mode := qst.AnswerMode
+	if !mode.Valid() {
+		mode = question.AnswerModeText
+	}
+	allowCustom := true
+	if mode != question.AnswerModeText {
+		allowCustom = qst.AllowCustomAnswer
 	}
 
 	var askedByPtr *uuid.UUID
@@ -3067,23 +3317,35 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 	}
 
 	_, err = q.CreateQuestion(ctx, sqlcgen.CreateQuestionParams{
-		ID:                qID,
-		WorkspaceID:       qst.WorkspaceID,
-		ProjectID:         qst.ProjectID,
-		ObjectiveID:       objPtr,
-		TaskID:            taskPtr,
-		SequenceNumber:    qst.SequenceNumber,
-		Identifier:        strings.ToUpper(strings.TrimSpace(qst.Identifier)),
-		Title:             qst.Title,
-		Context:           qst.Context,
-		Status:            string(status),
-		PriorityRank:      qst.PriorityRank,
-		Answer:            qst.Answer,
-		AskedByActorID:    askedByPtr,
-		AnsweredByActorID: answeredByPtr,
-		AnsweredAt:        answeredAtPtr,
+		ID:                    qID,
+		WorkspaceID:           qst.WorkspaceID,
+		ProjectID:             qst.ProjectID,
+		ObjectiveID:           objPtr,
+		TaskID:                taskPtr,
+		SequenceNumber:        qst.SequenceNumber,
+		Identifier:            strings.ToUpper(strings.TrimSpace(qst.Identifier)),
+		Title:                 qst.Title,
+		Context:               qst.Context,
+		Status:                string(status),
+		PriorityRank:          qst.PriorityRank,
+		Answer:                qst.Answer,
+		AnswerMode:            string(mode),
+		OptionsJson:           db.EncodeQuestionOptionsJSON(qst.Options),
+		AllowCustomAnswer:     allowCustom,
+		SelectedOptionIdsJson: db.EncodeSelectedOptionIDsJSON(qst.SelectedOptionIDs),
+		AskedByActorID:        askedByPtr,
+		AnsweredByActorID:     answeredByPtr,
+		AnsweredAt:            answeredAtPtr,
 	})
-	return db.MapSQLDriverError(op, err)
+	if err != nil {
+		return db.MapSQLDriverError(op, err)
+	}
+	if len(allTaskIDs) > 0 {
+		if _, err := syncPostgresQuestionTasks(ctx, op, q, qst.WorkspaceID, qID, allTaskIDs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetByID retrieves an active Question by (workspaceID, questionID).
@@ -3103,7 +3365,8 @@ func (r *QuestionRepository) GetByID(ctx context.Context, workspaceID, questionI
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+	links := loadPostgresQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID), links), nil
 }
 
 // GetByIdentifier retrieves an active Question by normalized (workspaceID, identifier).
@@ -3127,10 +3390,12 @@ func (r *QuestionRepository) GetByIdentifier(ctx context.Context, workspaceID uu
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+	links := loadPostgresQuestionTaskLinksByQuestion(ctx, q, workspaceID, row.ID)
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID), links), nil
 }
 
 // List returns active Questions matching filter within filter.WorkspaceID ordered
+// by PostgreSQL full-text rank when SearchQuery matches GIN terms, or otherwise
 // by open status first, priority rank ascending, and sequence number ascending.
 func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuestionsFilter) ([]question.Question, error) {
 	const op = "postgres.QuestionRepository.List"
@@ -3155,13 +3420,23 @@ func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuest
 		t := *filter.TaskID
 		taskPtr = &t
 	}
-	var statusPtr, searchPtr *string
+	var statusPtr *string
 	if filter.Status != nil && *filter.Status != "" {
 		s := string(*filter.Status)
 		statusPtr = &s
 	}
-	if trimmed := strings.TrimSpace(filter.SearchQuery); trimmed != "" {
-		searchPtr = &trimmed
+
+	terms := db.TokenizeQuestionSearchTerms(filter.SearchQuery)
+	var ftsRank map[uuid.UUID]int
+	if len(terms) > 0 {
+		if alnum := db.ExtractAlnumSearchTerms(terms); len(alnum) > 0 {
+			if hits, ftsErr := r.SearchQuestionsFullText(ctx, filter.WorkspaceID, projPtr, alnum, 500); ftsErr == nil && len(hits) > 0 {
+				ftsRank = make(map[uuid.UUID]int, len(hits))
+				for idx, h := range hits {
+					ftsRank[h.QuestionID] = idx
+				}
+			}
+		}
 	}
 
 	rows, err := q.ListQuestions(ctx, sqlcgen.ListQuestionsParams{
@@ -3170,22 +3445,46 @@ func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuest
 		ObjectiveID: objPtr,
 		TaskID:      taskPtr,
 		Status:      statusPtr,
-		SearchQuery: searchPtr,
+		SearchQuery: nil,
 	})
 	if err != nil {
 		return nil, db.MapSQLDriverError(op, err)
 	}
 
 	actorMap := buildPostgresActorLookup(ctx, q, filter.WorkspaceID)
-	mapped := make([]question.Question, len(rows))
-	for i, row := range rows {
-		mapped[i] = mapPostgresQuestion(row, actorMap)
+	linksByQ := loadPostgresQuestionTaskLinksMap(ctx, q, filter.WorkspaceID)
+	mapped := make([]question.Question, 0, len(rows))
+	for _, row := range rows {
+		item := mapPostgresQuestion(row, actorMap, linksByQ[row.ID])
+		if len(terms) > 0 {
+			_, inFTS := ftsRank[item.ID]
+			if !inFTS && !db.QuestionMatchesAllTerms(item, terms) {
+				continue
+			}
+		}
+		mapped = append(mapped, item)
+	}
+	if len(ftsRank) > 0 {
+		slices.SortStableFunc(mapped, func(a, b question.Question) int {
+			ra, okA := ftsRank[a.ID]
+			rb, okB := ftsRank[b.ID]
+			if okA && okB {
+				return cmp.Compare(ra, rb)
+			}
+			if okA {
+				return -1
+			}
+			if okB {
+				return 1
+			}
+			return 0
+		})
 	}
 	return db.PaginateSlice(mapped, filter.Offset, filter.Limit), nil
 }
 
-// Update persists mutable metadata and optional Objective/Task link modifications
-// on an active Question matching (qst.WorkspaceID, qst.ID).
+// Update persists mutable metadata, answer mode/options, and multi-task link
+// modifications on an active Question matching (qst.WorkspaceID, qst.ID).
 func (r *QuestionRepository) Update(ctx context.Context, qst question.Question) error {
 	const op = "postgres.QuestionRepository.Update"
 	if err := ctx.Err(); err != nil {
@@ -3196,7 +3495,12 @@ func (r *QuestionRepository) Update(ctx context.Context, qst question.Question) 
 		return err
 	}
 
-	objPtr, taskPtr, err := resolvePostgresQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, qst.TaskID)
+	allTaskIDs := collectPostgresQuestionTaskIDs(qst.TaskID, qst.TaskIDs)
+	objPtr, _, err := resolvePostgresQuestionLinks(ctx, op, q, qst.WorkspaceID, qst.ObjectiveID, nil)
+	if err != nil {
+		return err
+	}
+	taskPtr, err := syncPostgresQuestionTasks(ctx, op, q, qst.WorkspaceID, qst.ID, allTaskIDs)
 	if err != nil {
 		return err
 	}
@@ -3204,24 +3508,38 @@ func (r *QuestionRepository) Update(ctx context.Context, qst question.Question) 
 	title := qst.Title
 	ctxBody := qst.Context
 	prio := qst.PriorityRank
+	mode := qst.AnswerMode
+	if !mode.Valid() {
+		mode = question.AnswerModeText
+	}
+	modeStr := string(mode)
+	optsJSON := db.EncodeQuestionOptionsJSON(qst.Options)
+	allowCustom := true
+	if mode != question.AnswerModeText {
+		allowCustom = qst.AllowCustomAnswer
+	}
 	_, err = q.UpdateQuestion(ctx, sqlcgen.UpdateQuestionParams{
-		ObjectiveID:  objPtr,
-		TaskID:       taskPtr,
-		Title:        &title,
-		Context:      &ctxBody,
-		PriorityRank: &prio,
-		WorkspaceID:  qst.WorkspaceID,
-		ID:           qst.ID,
+		ObjectiveID:       objPtr,
+		TaskID:            taskPtr,
+		Title:             &title,
+		Context:           &ctxBody,
+		PriorityRank:      &prio,
+		AnswerMode:        &modeStr,
+		OptionsJson:       &optsJSON,
+		AllowCustomAnswer: &allowCustom,
+		WorkspaceID:       qst.WorkspaceID,
+		ID:                qst.ID,
 	})
 	return db.MapSQLDriverError(op, err)
 }
 
 // Answer transitions an active Question to StatusAnswered and persists the
-// authoritative answer, resolver actor UUID, and resolution timestamp.
+// authoritative answer, selected option IDs, resolver actor UUID, and resolution timestamp.
 func (r *QuestionRepository) Answer(
 	ctx context.Context,
 	workspaceID, questionID, actorID uuid.UUID,
 	answer string,
+	selectedOptionIDs []string,
 	answeredAt time.Time,
 ) (question.Question, error) {
 	const op = "postgres.QuestionRepository.Answer"
@@ -3238,16 +3556,18 @@ func (r *QuestionRepository) Answer(
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
 	row, err := q.AnswerQuestion(ctx, sqlcgen.AnswerQuestionParams{
-		Answer:            answer,
-		AnsweredByActorID: actorPtr,
-		AnsweredAt:        tsPtr,
-		WorkspaceID:       workspaceID,
-		ID:                questionID,
+		Answer:                answer,
+		SelectedOptionIdsJson: db.EncodeSelectedOptionIDsJSON(selectedOptionIDs),
+		AnsweredByActorID:     actorPtr,
+		AnsweredAt:            tsPtr,
+		WorkspaceID:           workspaceID,
+		ID:                    questionID,
 	})
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+	links := loadPostgresQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID), links), nil
 }
 
 // Reopen transitions an active Question back to StatusOpen, clears resolution
@@ -3269,7 +3589,8 @@ func (r *QuestionRepository) Reopen(ctx context.Context, workspaceID, questionID
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+	links := loadPostgresQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID), links), nil
 }
 
 // Dismiss transitions an active Question to StatusDismissed and persists the
@@ -3303,7 +3624,8 @@ func (r *QuestionRepository) Dismiss(
 	if err != nil {
 		return question.Question{}, db.MapSQLDriverError(op, err)
 	}
-	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID)), nil
+	links := loadPostgresQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID), links), nil
 }
 
 // SoftDelete marks (workspaceID, questionID) as soft-deleted.

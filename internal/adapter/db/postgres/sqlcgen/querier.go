@@ -74,6 +74,8 @@ type Querier interface {
 	// DeleteProjectBindingsForProject detaches all parent/child binding edges referencing a soft-deleted project
 	// so surviving child sub-projects automatically become independent top-level projects.
 	DeleteProjectBindingsForProject(ctx context.Context, arg DeleteProjectBindingsForProjectParams) error
+	// DeleteQuestionTasksByQuestion removes all task link rows for a question within a workspace.
+	DeleteQuestionTasksByQuestion(ctx context.Context, arg DeleteQuestionTasksByQuestionParams) error
 	// DeleteTaskRelation physically deletes a task relation edge within a workspace.
 	DeleteTaskRelation(ctx context.Context, arg DeleteTaskRelationParams) (int64, error)
 	// DetachSubtasksFromParent clears parent_task_id on child tasks before physically deleting a parent task.
@@ -142,6 +144,8 @@ type Querier interface {
 	// InsertInstanceMetadataIfAbsent atomically initializes the permanent singleton instance_id if absent.
 	// Concurrent startups settle safely via ON CONFLICT (singleton_key) DO NOTHING without overwriting instance_id.
 	InsertInstanceMetadataIfAbsent(ctx context.Context, arg InsertInstanceMetadataIfAbsentParams) error
+	// InsertQuestionTask links an active question and active task inside the same workspace idempotently.
+	InsertQuestionTask(ctx context.Context, arg InsertQuestionTaskParams) error
 	// ListActorsByWorkspace lists active actors in a workspace with optional kind filtering ('human' or 'agent').
 	ListActorsByWorkspace(ctx context.Context, arg ListActorsByWorkspaceParams) ([]Actor, error)
 	// ListAgentClaimableTasks discovers actionable, unblocked tasks eligible to be claimed by an autonomous agent.
@@ -172,6 +176,10 @@ type Querier interface {
 	ListProjectBindingsByWorkspace(ctx context.Context, arg ListProjectBindingsByWorkspaceParams) ([]ProjectBinding, error)
 	// ListProjectsByWorkspace lists active projects in a workspace with optional lifecycle status filtering.
 	ListProjectsByWorkspace(ctx context.Context, arg ListProjectsByWorkspaceParams) ([]Project, error)
+	// ListQuestionTaskLinksByQuestion returns all active task links for a single question inside a workspace.
+	ListQuestionTaskLinksByQuestion(ctx context.Context, arg ListQuestionTaskLinksByQuestionParams) ([]QuestionTask, error)
+	// ListQuestionTaskLinksByWorkspace returns all active question-to-task links inside a workspace ordered deterministically.
+	ListQuestionTaskLinksByWorkspace(ctx context.Context, workspaceID uuid.UUID) ([]QuestionTask, error)
 	// ListQuestions returns active questions across active workspace projects with optional filters
 	// for project, objective, task, status, and case-insensitive substring search.
 	ListQuestions(ctx context.Context, arg ListQuestionsParams) ([]Question, error)
