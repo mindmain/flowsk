@@ -96,12 +96,15 @@ func (h *integrationHandler) newClickUpGroupCommand() *cobra.Command {
 
 	cmd.AddCommand(
 		h.newClickUpConfigureCommand(),
+		h.newClickUpListCommand(),
+		h.newClickUpDeleteCommand(),
 		h.newClickUpTestCommand(),
 		h.newClickUpDiscoverCommand(),
 		h.newClickUpBindCommand(),
 		h.newClickUpUnbindCommand(),
 		h.newClickUpStatusCommand(),
 		h.newClickUpSyncCommand(),
+		h.newClickUpSyncRepliesCommand(),
 	)
 	return cmd
 }
@@ -118,6 +121,8 @@ func (h *integrationHandler) newClickUpConfigureCommand() *cobra.Command {
 		displayName     string
 		defaultTeamID   string
 		defaultTeamName string
+		connectionRef   string
+		createNew       bool
 	)
 
 	cmd := &cobra.Command{
@@ -199,6 +204,8 @@ func (h *integrationHandler) newClickUpConfigureCommand() *cobra.Command {
 
 			in := IntegrationConfigureInput{
 				Workspace:           defaultWorkspace(h.opts.Workspace),
+				Connection:          strings.TrimSpace(connectionRef),
+				CreateNew:           createNew,
 				Provider:            clickupProviderSlug,
 				Actor:               strings.TrimSpace(h.opts.Actor),
 				APIToken:            resolvedToken,
@@ -246,11 +253,75 @@ func (h *integrationHandler) newClickUpConfigureCommand() *cobra.Command {
 	cmd.Flags().StringVar(&displayName, "display-name", "", "Optional display label for this workspace ClickUp connection")
 	cmd.Flags().StringVar(&defaultTeamID, "default-team-id", "", "Optional default ClickUp workspace/team ID")
 	cmd.Flags().StringVar(&defaultTeamName, "default-team-name", "", "Optional default ClickUp workspace/team display name")
+	cmd.Flags().StringVar(&connectionRef, "connection", "", "Optional existing ClickUp connection UUID or display name to update")
+	cmd.Flags().BoolVar(&createNew, "new", false, "Create a new ClickUp connection even if one already exists in this workspace")
+	return cmd
+}
+
+func (h *integrationHandler) newClickUpListCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:     "list",
+		Aliases: []string{"ls-connections", "connections"},
+		Short:   "List all active ClickUp connections configured in the workspace",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("integration clickup list context canceled: %w", err)
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			view, err := h.client.ListConnections(ctx, defaultWorkspace(h.opts.Workspace), clickupProviderSlug)
+			if err != nil {
+				return err
+			}
+			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, view)
+		},
+	}
+}
+
+func (h *integrationHandler) newClickUpDeleteCommand() *cobra.Command {
+	var connectionRef string
+
+	cmd := &cobra.Command{
+		Use:     "delete",
+		Aliases: []string{"rm-connection"},
+		Short:   "Soft-delete a ClickUp connection and cascade removal to its project bindings",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("integration clickup delete context canceled: %w", err)
+			}
+			ref := strings.TrimSpace(connectionRef)
+			if ref == "" {
+				return errors.New("--connection is required")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			res, err := h.client.DeleteConnection(ctx, IntegrationDeleteConnectionInput{
+				Workspace:  defaultWorkspace(h.opts.Workspace),
+				Provider:   clickupProviderSlug,
+				Connection: ref,
+				Actor:      strings.TrimSpace(h.opts.Actor),
+			})
+			if err != nil {
+				return err
+			}
+			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, res)
+		},
+	}
+
+	cmd.Flags().StringVar(&connectionRef, "connection", "", "Required ClickUp connection UUID or display name to delete")
 	return cmd
 }
 
 func (h *integrationHandler) newClickUpTestCommand() *cobra.Command {
-	return &cobra.Command{
+	var connectionRef string
+
+	cmd := &cobra.Command{
 		Use:   "test",
 		Short: "Verify saved ClickUp credentials against the upstream API",
 		Args:  cobra.NoArgs,
@@ -263,9 +334,10 @@ func (h *integrationHandler) newClickUpTestCommand() *cobra.Command {
 				return ErrNotImplemented
 			}
 			res, err := h.client.Test(ctx, IntegrationTestInput{
-				Workspace: defaultWorkspace(h.opts.Workspace),
-				Provider:  clickupProviderSlug,
-				Actor:     strings.TrimSpace(h.opts.Actor),
+				Workspace:  defaultWorkspace(h.opts.Workspace),
+				Connection: strings.TrimSpace(connectionRef),
+				Provider:   clickupProviderSlug,
+				Actor:      strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
 				return err
@@ -273,10 +345,16 @@ func (h *integrationHandler) newClickUpTestCommand() *cobra.Command {
 			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, res)
 		},
 	}
+
+	cmd.Flags().StringVar(&connectionRef, "connection", "", "Optional ClickUp connection UUID or display name to test")
+	return cmd
 }
 
 func (h *integrationHandler) newClickUpDiscoverCommand() *cobra.Command {
-	var teamID string
+	var (
+		teamID        string
+		connectionRef string
+	)
 
 	cmd := &cobra.Command{
 		Use:     "discover",
@@ -292,10 +370,11 @@ func (h *integrationHandler) newClickUpDiscoverCommand() *cobra.Command {
 				return ErrNotImplemented
 			}
 			hierarchy, err := h.client.Discover(ctx, IntegrationDiscoverInput{
-				Workspace: defaultWorkspace(h.opts.Workspace),
-				Provider:  clickupProviderSlug,
-				TeamID:    strings.TrimSpace(teamID),
-				Actor:     strings.TrimSpace(h.opts.Actor),
+				Workspace:  defaultWorkspace(h.opts.Workspace),
+				Connection: strings.TrimSpace(connectionRef),
+				Provider:   clickupProviderSlug,
+				TeamID:     strings.TrimSpace(teamID),
+				Actor:      strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
 				return err
@@ -305,6 +384,7 @@ func (h *integrationHandler) newClickUpDiscoverCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&teamID, "team", "", "Optional ClickUp team/workspace ID filter")
+	cmd.Flags().StringVar(&connectionRef, "connection", "", "Optional ClickUp connection UUID or display name")
 	return cmd
 }
 
@@ -323,6 +403,7 @@ func (h *integrationHandler) newClickUpBindCommand() *cobra.Command {
 		includeClosed  bool
 		statusMapPairs []string
 		disabled       bool
+		connectionRef  string
 	)
 
 	cmd := &cobra.Command{
@@ -359,6 +440,7 @@ func (h *integrationHandler) newClickUpBindCommand() *cobra.Command {
 			binding, err := h.client.Bind(ctx, IntegrationBindInput{
 				Workspace:          ws,
 				Project:            proj,
+				Connection:         strings.TrimSpace(connectionRef),
 				Provider:           clickupProviderSlug,
 				Actor:              strings.TrimSpace(h.opts.Actor),
 				ExternalTeamID:     strings.TrimSpace(teamID),
@@ -394,6 +476,7 @@ func (h *integrationHandler) newClickUpBindCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&includeClosed, "include-closed", false, "Include closed/completed ClickUp tasks during pulls")
 	cmd.Flags().StringSliceVar(&statusMapPairs, "status-map", nil, "Comma-separated status rules (upstream=flowsk, pull:upstream=flowsk, or push:flowsk=upstream)")
 	cmd.Flags().BoolVar(&disabled, "disabled", false, "Create or update the binding in a paused/disabled state")
+	cmd.Flags().StringVar(&connectionRef, "connection", "", "Optional ClickUp connection UUID or display name to bind")
 	return cmd
 }
 
@@ -488,9 +571,10 @@ func (h *integrationHandler) newClickUpStatusCommand() *cobra.Command {
 
 func (h *integrationHandler) newClickUpSyncCommand() *cobra.Command {
 	var (
-		projectRef string
-		bindingID  string
-		dryRun     bool
+		projectRef    string
+		bindingID     string
+		connectionRef string
+		dryRun        bool
 	)
 
 	cmd := &cobra.Command{
@@ -513,12 +597,13 @@ func (h *integrationHandler) newClickUpSyncCommand() *cobra.Command {
 			}
 			proj := firstNonEmptyCLI(strings.TrimSpace(projectRef), strings.TrimSpace(h.opts.Project))
 			res, err := h.client.Sync(ctx, IntegrationSyncInput{
-				Workspace: defaultWorkspace(h.opts.Workspace),
-				Project:   proj,
-				Provider:  clickupProviderSlug,
-				BindingID: normBindingID,
-				DryRun:    dryRun,
-				Actor:     strings.TrimSpace(h.opts.Actor),
+				Workspace:  defaultWorkspace(h.opts.Workspace),
+				Project:    proj,
+				Provider:   clickupProviderSlug,
+				BindingID:  normBindingID,
+				Connection: strings.TrimSpace(connectionRef),
+				DryRun:     dryRun,
+				Actor:      strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
 				return err
@@ -529,7 +614,46 @@ func (h *integrationHandler) newClickUpSyncCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&projectRef, "project", "", "Optional Flowsk project key, slug, or UUID scope")
 	cmd.Flags().StringVar(&bindingID, "binding-id", "", "Optional specific binding UUID to synchronize")
+	cmd.Flags().StringVar(&connectionRef, "connection", "", "Optional ClickUp connection UUID or display name filter")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview sync counts without committing DB writes or upstream status updates")
+	return cmd
+}
+
+func (h *integrationHandler) newClickUpSyncRepliesCommand() *cobra.Command {
+	var (
+		projectRef  string
+		questionRef string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "sync-replies",
+		Short: "Pull threaded ClickUp replies for submitted externally-linked questions",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("integration clickup sync-replies context canceled: %w", err)
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			proj := firstNonEmptyCLI(strings.TrimSpace(projectRef), strings.TrimSpace(h.opts.Project))
+			res, err := h.client.SyncReplies(ctx, IntegrationSyncRepliesInput{
+				Workspace: defaultWorkspace(h.opts.Workspace),
+				Project:   proj,
+				Question:  strings.TrimSpace(questionRef),
+				Provider:  clickupProviderSlug,
+				Actor:     strings.TrimSpace(h.opts.Actor),
+			})
+			if err != nil {
+				return err
+			}
+			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, res)
+		},
+	}
+
+	cmd.Flags().StringVar(&projectRef, "project", "", "Optional Flowsk project key, slug, or UUID filter")
+	cmd.Flags().StringVar(&questionRef, "question", "", "Optional specific question UUID or compact key to refresh")
 	return cmd
 }
 

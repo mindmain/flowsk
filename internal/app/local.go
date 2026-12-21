@@ -241,9 +241,10 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 		projSvc = projSvc.WithMarkdownStore(mdFileStore)
 		taskSvc = taskSvc.WithMarkdownResources(mdFileStore, &projectDocBridge{repo: projRepo})
 	}
+	qSvc := question.NewService(qRepo, txMgr)
 	trkLocks := tracker.NewBindingLocks()
 	trkRegistry := tracker.NewRegistry(clickup.NewClient(clickup.Config{}))
-	trkSvc := tracker.NewService(trkRepo, taskSvc, projSvc, txMgr, trkRegistry).WithBindingLocks(trkLocks)
+	trkSvc := tracker.NewService(trkRepo, taskSvc, projSvc, txMgr, trkRegistry).WithBindingLocks(trkLocks).WithQuestionService(qSvc)
 
 	eng := &localEngine{
 		adapter:       adapter,
@@ -259,7 +260,7 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 		projectSvc:    projSvc,
 		objectiveSvc:  objective.NewService(objRepo, txMgr),
 		taskSvc:       taskSvc,
-		questionSvc:   question.NewService(qRepo, txMgr),
+		questionSvc:   qSvc,
 		trackerRegistry: trkRegistry,
 		trackerSvc:      trkSvc,
 		auditSvc:      audit.NewService(auditRepo, txMgr),
@@ -3246,6 +3247,27 @@ func (c *dualModeClient) SubmitQuestion(ctx context.Context, in cli.SubmitQuesti
 	if err != nil {
 		return cli.QuestionView{}, err
 	}
+	if in.PushClickUp {
+		var connIDPtr *uuid.UUID
+		if ref := strings.TrimSpace(in.Connection); ref != "" {
+			cid, cErr := eng.resolveTrackerConnectionID(authCtx, ws.ID, tracker.ProviderClickUp, ref)
+			if cErr != nil {
+				return cli.QuestionView{}, cErr
+			}
+			connIDPtr = &cid
+		}
+		res, pErr := eng.trackerSvc.PublishQuestionComment(authCtx, tracker.PublishQuestionCommentInput{
+			WorkspaceID:  ws.ID,
+			QuestionID:   target.ID,
+			ConnectionID: connIDPtr,
+			CommentBody:  in.CommentBody,
+			NotifyAll:    in.NotifyAll,
+		})
+		if pErr != nil {
+			return cli.QuestionView{}, pErr
+		}
+		return eng.buildQuestionView(authCtx, ws.ID, res.Question), nil
+	}
 	submitted, err := eng.questionSvc.SubmitQuestion(authCtx, question.SubmitQuestionInput{
 		WorkspaceID: ws.ID,
 		QuestionID:  target.ID,
@@ -3428,36 +3450,61 @@ func (e *localEngine) buildQuestionViews(ctx context.Context, wsID uuid.UUID, it
 			ts := q.SubmittedAt.UTC()
 			submittedAtCopy = &ts
 		}
+		var extLastSyncedCopy *time.Time
+		if q.ExternalLastSyncedAt != nil && !q.ExternalLastSyncedAt.IsZero() {
+			ts := q.ExternalLastSyncedAt.UTC()
+			extLastSyncedCopy = &ts
+		}
+		var extReplies []cli.QuestionExternalReplyView
+		if len(q.ExternalReplies) > 0 {
+			extReplies = make([]cli.QuestionExternalReplyView, 0, len(q.ExternalReplies))
+			for _, r := range q.ExternalReplies {
+				extReplies = append(extReplies, cli.QuestionExternalReplyView{
+					ID:         r.ID,
+					AuthorID:   r.AuthorID,
+					AuthorName: r.AuthorName,
+					Body:       r.Body,
+					CreatedAt:  r.CreatedAt.UTC(),
+					IsSelf:     r.IsSelf,
+				})
+			}
+		}
 		var answeredAtCopy *time.Time
 		if q.AnsweredAt != nil && !q.AnsweredAt.IsZero() {
 			ts := q.AnsweredAt.UTC()
 			answeredAtCopy = &ts
 		}
 		out = append(out, cli.QuestionView{
-			ID:                q.ID.String(),
-			WorkspaceID:       q.WorkspaceID.String(),
-			ProjectID:         q.ProjectID.String(),
-			Key:               q.Identifier,
-			ObjectiveKey:      objKey,
-			TaskKey:           taskKey,
-			TaskKeys:          resolvedTaskKeys,
-			TaskIDs:           resolvedTaskIDs,
-			Title:             q.Title,
-			Context:           q.Context,
-			Status:            string(q.Status),
-			Priority:          int(q.PriorityRank),
-			AnswerMode:        answerMode,
-			Options:           domainQuestionOptionsToCLI(q.Options),
-			AllowCustomAnswer: q.AllowCustomAnswer,
-			SelectedOptionIDs: selectedIDs,
-			Answer:            q.Answer,
-			SubmittedAt:       submittedAtCopy,
-			SubmittedNote:     q.SubmittedNote,
-			AskedBy:           askedBy,
-			AnsweredBy:        answeredBy,
-			AnsweredAt:        answeredAtCopy,
-			CreatedAt:         q.CreatedAt,
-			UpdatedAt:         q.UpdatedAt,
+			ID:                   q.ID.String(),
+			WorkspaceID:          q.WorkspaceID.String(),
+			ProjectID:            q.ProjectID.String(),
+			Key:                  q.Identifier,
+			ObjectiveKey:         objKey,
+			TaskKey:              taskKey,
+			TaskKeys:             resolvedTaskKeys,
+			TaskIDs:              resolvedTaskIDs,
+			Title:                q.Title,
+			Context:              q.Context,
+			Status:               string(q.Status),
+			Priority:             int(q.PriorityRank),
+			AnswerMode:           answerMode,
+			Options:              domainQuestionOptionsToCLI(q.Options),
+			AllowCustomAnswer:    q.AllowCustomAnswer,
+			SelectedOptionIDs:    selectedIDs,
+			Answer:               q.Answer,
+			SubmittedAt:          submittedAtCopy,
+			SubmittedNote:        q.SubmittedNote,
+			ExternalProvider:     q.ExternalProvider,
+			ExternalTaskID:       q.ExternalTaskID,
+			ExternalCommentID:    q.ExternalCommentID,
+			ExternalCommentURL:   q.ExternalCommentURL,
+			ExternalReplies:      extReplies,
+			ExternalLastSyncedAt: extLastSyncedCopy,
+			AskedBy:              askedBy,
+			AnsweredBy:           answeredBy,
+			AnsweredAt:           answeredAtCopy,
+			CreatedAt:            q.CreatedAt,
+			UpdatedAt:            q.UpdatedAt,
 		})
 	}
 	return out
@@ -3958,21 +4005,37 @@ func (c *dualModeClient) Configure(ctx context.Context, in cli.IntegrationConfig
 
 	req := tracker.UpsertConnectionInput{
 		WorkspaceID:   ws.ID,
+		CreateNew:     in.CreateNew,
 		Provider:      prov,
 		APIToken:      in.APIToken,
 		ClearAPIToken: in.ClearAPIToken,
 		Enabled:       true,
 	}
-	existing, getErr := eng.trackerSvc.GetConnection(authCtx, ws.ID, prov)
-	if getErr == nil {
-		req.DisplayName = existing.DisplayName
-		req.APIBaseURL = existing.APIBaseURL
-		req.DefaultTeamID = existing.DefaultTeamID
-		req.DefaultTeamName = existing.DefaultTeamName
-		req.Enabled = existing.Enabled
-		req.PollIntervalSeconds = existing.PollIntervalSeconds
-	} else if !errors.Is(getErr, errs.ErrNotFound) {
-		return cli.IntegrationConnectionView{}, getErr
+	if !in.CreateNew {
+		var (
+			existing tracker.ConnectionSummary
+			getErr   error
+		)
+		if ref := strings.TrimSpace(in.Connection); ref != "" {
+			cid, rErr := eng.resolveTrackerConnectionID(authCtx, ws.ID, prov, ref)
+			if rErr != nil {
+				return cli.IntegrationConnectionView{}, rErr
+			}
+			req.ConnectionID = &cid
+			existing, getErr = eng.trackerSvc.GetConnectionByID(authCtx, ws.ID, cid)
+		} else {
+			existing, getErr = eng.trackerSvc.GetConnection(authCtx, ws.ID, prov)
+		}
+		if getErr == nil {
+			req.DisplayName = existing.DisplayName
+			req.APIBaseURL = existing.APIBaseURL
+			req.DefaultTeamID = existing.DefaultTeamID
+			req.DefaultTeamName = existing.DefaultTeamName
+			req.Enabled = existing.Enabled
+			req.PollIntervalSeconds = existing.PollIntervalSeconds
+		} else if !errors.Is(getErr, errs.ErrNotFound) {
+			return cli.IntegrationConnectionView{}, getErr
+		}
 	}
 
 	if in.DisplayName != nil {
@@ -4001,6 +4064,69 @@ func (c *dualModeClient) Configure(ctx context.Context, in cli.IntegrationConfig
 	return trackerConnToCLI(conn), nil
 }
 
+// ListConnections lists all active redacted tracker connections for the requested provider.
+func (c *dualModeClient) ListConnections(ctx context.Context, workspaceRef, provider string) (cli.IntegrationConnectionsListView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationListConnections(ctx, opts, workspaceRef, provider)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationConnectionsListView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), opts.Actor, "")
+	prov, err := tracker.ParseProviderKind(provider)
+	if err != nil {
+		return cli.IntegrationConnectionsListView{}, err
+	}
+	items, err := eng.trackerSvc.ListConnections(authCtx, ws.ID)
+	if err != nil {
+		return cli.IntegrationConnectionsListView{}, err
+	}
+	out := cli.IntegrationConnectionsListView{
+		WorkspaceID: ws.ID.String(),
+		Provider:    string(prov),
+		Connections: make([]cli.IntegrationConnectionView, 0, len(items)),
+	}
+	for _, item := range items {
+		if item.Provider == prov {
+			out.Connections = append(out.Connections, trackerConnToCLI(item))
+		}
+	}
+	return out, nil
+}
+
+// DeleteConnection soft-deletes a specific tracker connection and cascades removal to its bindings.
+func (c *dualModeClient) DeleteConnection(ctx context.Context, in cli.IntegrationDeleteConnectionInput) (cli.IntegrationDeleteConnectionView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationDeleteConnection(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationDeleteConnectionView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	prov, err := tracker.ParseProviderKind(in.Provider)
+	if err != nil {
+		return cli.IntegrationDeleteConnectionView{}, err
+	}
+	cid, err := eng.resolveTrackerConnectionID(authCtx, ws.ID, prov, in.Connection)
+	if err != nil {
+		return cli.IntegrationDeleteConnectionView{}, err
+	}
+	deleted, err := eng.trackerSvc.DeleteConnectionByID(authCtx, ws.ID, cid)
+	if err != nil {
+		return cli.IntegrationDeleteConnectionView{}, err
+	}
+	return cli.IntegrationDeleteConnectionView{
+		WorkspaceID:  ws.ID.String(),
+		Provider:     string(prov),
+		ConnectionID: cid.String(),
+		Deleted:      deleted,
+	}, nil
+}
+
 // Test verifies saved upstream credentials for the requested workspace provider.
 func (c *dualModeClient) Test(ctx context.Context, in cli.IntegrationTestInput) (cli.IntegrationTestView, error) {
 	opts := c.rt.optionsFromCtx(ctx)
@@ -4016,9 +4142,18 @@ func (c *dualModeClient) Test(ctx context.Context, in cli.IntegrationTestInput) 
 	if err != nil {
 		return cli.IntegrationTestView{}, err
 	}
+	var connIDPtr *uuid.UUID
+	if ref := strings.TrimSpace(in.Connection); ref != "" {
+		cid, rErr := eng.resolveTrackerConnectionID(authCtx, ws.ID, prov, ref)
+		if rErr != nil {
+			return cli.IntegrationTestView{}, rErr
+		}
+		connIDPtr = &cid
+	}
 	res, err := eng.trackerSvc.TestConnection(authCtx, tracker.TestConnectionInput{
-		WorkspaceID: ws.ID,
-		Provider:    prov,
+		WorkspaceID:  ws.ID,
+		ConnectionID: connIDPtr,
+		Provider:     prov,
 	})
 	if err != nil {
 		return cli.IntegrationTestView{}, err
@@ -4051,10 +4186,19 @@ func (c *dualModeClient) Discover(ctx context.Context, in cli.IntegrationDiscove
 	if err != nil {
 		return cli.IntegrationHierarchyView{}, err
 	}
+	var connIDPtr *uuid.UUID
+	if ref := strings.TrimSpace(in.Connection); ref != "" {
+		cid, rErr := eng.resolveTrackerConnectionID(authCtx, ws.ID, prov, ref)
+		if rErr != nil {
+			return cli.IntegrationHierarchyView{}, rErr
+		}
+		connIDPtr = &cid
+	}
 	h, err := eng.trackerSvc.DiscoverHierarchy(authCtx, tracker.DiscoverHierarchyInput{
-		WorkspaceID: ws.ID,
-		Provider:    prov,
-		TeamID:      in.TeamID,
+		WorkspaceID:  ws.ID,
+		ConnectionID: connIDPtr,
+		Provider:     prov,
+		TeamID:       in.TeamID,
 	})
 	if err != nil {
 		return cli.IntegrationHierarchyView{}, err
@@ -4089,8 +4233,17 @@ func (c *dualModeClient) Bind(ctx context.Context, in cli.IntegrationBindInput) 
 	if err != nil {
 		return cli.IntegrationBindingView{}, err
 	}
+	var connIDPtr *uuid.UUID
+	if ref := strings.TrimSpace(in.Connection); ref != "" {
+		cid, rErr := eng.resolveTrackerConnectionID(authCtx, ws.ID, prov, ref)
+		if rErr != nil {
+			return cli.IntegrationBindingView{}, rErr
+		}
+		connIDPtr = &cid
+	}
 	b, err := eng.trackerSvc.UpsertProjectBinding(authCtx, tracker.UpsertProjectBindingInput{
 		WorkspaceID:        ws.ID,
+		ConnectionID:       connIDPtr,
 		ProjectID:          proj.ID,
 		Provider:           prov,
 		ExternalTeamID:     in.ExternalTeamID,
@@ -4209,12 +4362,19 @@ func (c *dualModeClient) Status(ctx context.Context, workspaceRef, projectRef, p
 		Provider:    string(prov),
 		Bindings:    []cli.IntegrationBindingView{},
 	}
-	conn, cErr := eng.trackerSvc.GetConnection(authCtx, ws.ID, prov)
-	if cErr == nil {
-		v := trackerConnToCLI(conn)
-		out.Connection = &v
-	} else if !errors.Is(cErr, errs.ErrNotFound) {
-		return cli.IntegrationStatusView{}, cErr
+	conns, lcErr := eng.trackerSvc.ListConnections(authCtx, ws.ID)
+	if lcErr != nil {
+		return cli.IntegrationStatusView{}, lcErr
+	}
+	for _, conn := range conns {
+		if conn.Provider == prov {
+			v := trackerConnToCLI(conn)
+			out.Connections = append(out.Connections, v)
+			if out.Connection == nil {
+				vc := v
+				out.Connection = &vc
+			}
+		}
 	}
 
 	bindings, bErr := eng.trackerSvc.ListProjectBindings(authCtx, ws.ID, projIDPtr)
@@ -4263,12 +4423,21 @@ func (c *dualModeClient) Sync(ctx context.Context, in cli.IntegrationSyncInput) 
 		bindingIDPtr = &parsed
 	}
 
+	var connIDPtr *uuid.UUID
+	if ref := strings.TrimSpace(in.Connection); ref != "" {
+		cid, rErr := eng.resolveTrackerConnectionID(authCtx, ws.ID, prov, ref)
+		if rErr != nil {
+			return cli.IntegrationTriggerSyncView{}, rErr
+		}
+		connIDPtr = &cid
+	}
 	res, err := eng.trackerSvc.TriggerSync(authCtx, tracker.TriggerSyncInput{
-		WorkspaceID: ws.ID,
-		Provider:    prov,
-		ProjectID:   projIDPtr,
-		BindingID:   bindingIDPtr,
-		DryRun:      in.DryRun,
+		WorkspaceID:  ws.ID,
+		Provider:     prov,
+		ProjectID:    projIDPtr,
+		BindingID:    bindingIDPtr,
+		ConnectionID: connIDPtr,
+		DryRun:       in.DryRun,
 	})
 	if err != nil {
 		return cli.IntegrationTriggerSyncView{}, err
@@ -4282,6 +4451,89 @@ func (c *dualModeClient) Sync(ctx context.Context, in cli.IntegrationSyncInput) 
 		Summary:  trackerSyncSummaryToCLI(res.Summary),
 		Bindings: bindingViews,
 	}, nil
+}
+
+// SyncReplies pulls threaded ClickUp replies for submitted externally-linked questions.
+func (c *dualModeClient) SyncReplies(ctx context.Context, in cli.IntegrationSyncRepliesInput) (cli.IntegrationSyncRepliesView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteIntegrationSyncReplies(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.IntegrationSyncRepliesView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	prov, err := tracker.ParseProviderKind(in.Provider)
+	if err != nil {
+		return cli.IntegrationSyncRepliesView{}, err
+	}
+	var projIDPtr *uuid.UUID
+	if pRef := strings.TrimSpace(in.Project); pRef != "" {
+		proj, pErr := eng.resolveProject(authCtx, ws.ID, pRef)
+		if pErr != nil {
+			return cli.IntegrationSyncRepliesView{}, pErr
+		}
+		pid := proj.ID
+		projIDPtr = &pid
+	}
+	var qIDPtr *uuid.UUID
+	if qRef := strings.TrimSpace(in.Question); qRef != "" {
+		qTarget, qErr := eng.resolveQuestionInProjectRef(authCtx, ws.ID, in.Project, qRef)
+		if qErr != nil {
+			return cli.IntegrationSyncRepliesView{}, qErr
+		}
+		qid := qTarget.ID
+		qIDPtr = &qid
+	}
+	res, err := eng.trackerSvc.SyncQuestionReplies(authCtx, tracker.SyncQuestionRepliesInput{
+		WorkspaceID: ws.ID,
+		ProjectID:   projIDPtr,
+		QuestionID:  qIDPtr,
+		Provider:    prov,
+	})
+	if err != nil {
+		return cli.IntegrationSyncRepliesView{}, err
+	}
+	return cli.IntegrationSyncRepliesView{
+		WorkspaceID:     ws.ID.String(),
+		Provider:        string(prov),
+		CheckedCount:    res.CheckedCount,
+		UpdatedCount:    res.UpdatedCount,
+		NewRepliesCount: res.NewRepliesCount,
+		Questions:       eng.buildQuestionViews(authCtx, ws.ID, res.Questions),
+	}, nil
+}
+
+func (e *localEngine) resolveTrackerConnectionID(ctx context.Context, wsID uuid.UUID, prov tracker.ProviderKind, ref string) (uuid.UUID, error) {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return uuid.Nil, errs.Validation("app.resolveTrackerConnectionID", "connection reference must not be empty")
+	}
+	if parsed, err := uuid.Parse(trimmed); err == nil && parsed != uuid.Nil {
+		conn, gErr := e.trackerSvc.GetConnectionByID(ctx, wsID, parsed)
+		if gErr != nil {
+			return uuid.Nil, gErr
+		}
+		return conn.ID, nil
+	}
+	conns, err := e.trackerSvc.ListConnections(ctx, wsID)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	var matches []uuid.UUID
+	for _, c := range conns {
+		if c.Provider == prov && strings.EqualFold(strings.TrimSpace(c.DisplayName), trimmed) {
+			matches = append(matches, c.ID)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return uuid.Nil, errs.Validation("app.resolveTrackerConnectionID", fmt.Sprintf("multiple %s connections named %q; pass connection UUID instead", prov, trimmed))
+	}
+	return uuid.Nil, errs.New(errs.ErrNotFound, "app.resolveTrackerConnectionID", fmt.Sprintf("no %s connection matching %q", prov, trimmed))
 }
 
 func trackerConnToCLI(c tracker.ConnectionSummary) cli.IntegrationConnectionView {
@@ -4432,9 +4684,10 @@ func trackerSyncSummaryToCLI(s tracker.SyncRunSummary) cli.IntegrationSyncSummar
 		Updated:     s.Updated,
 		Pushed:      s.Pushed,
 		Drifted:     s.Drifted,
-		Skipped:     s.Skipped,
-		Errors:      s.Errors,
-		StartedAt:   s.StartedAt,
+		Skipped:               s.Skipped,
+		Errors:                s.Errors,
+		QuestionRepliesSynced: s.QuestionRepliesSynced,
+		StartedAt:             s.StartedAt,
 		CompletedAt: s.CompletedAt,
 		Items:       items,
 	}

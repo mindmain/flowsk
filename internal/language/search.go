@@ -297,7 +297,7 @@ declare const flowsk: {
   };
 };
 // Task & TaskDetail expose externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, externalUpstreamDrifted, markdown (when hasMarkdownDoc is true), and questions (linked non-dismissed Question[] on TaskDetail).
-// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "submitted" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, submittedAt, submittedNote, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
+// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "submitted" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, submittedAt, submittedNote, externalProvider, externalTaskId, externalCommentId, externalCommentUrl, externalReplies (read-only synced thread replies: {id, authorId, authorName, body, createdAt, isSelf}[]), externalLastSyncedAt, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
 // Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).`
 }
 

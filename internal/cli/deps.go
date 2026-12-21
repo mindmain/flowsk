@@ -2410,8 +2410,41 @@ type SubmitQuestionInput struct {
 	// Note records an optional external tracking reference (e.g., ClickUp ticket/comment link).
 	Note string `json:"note,omitempty"`
 
+	// PushClickUp posts a neutral zero-branding comment to the linked ClickUp task and links the thread.
+	PushClickUp bool `json:"push_clickup,omitempty"`
+
+	// CommentBody optionally overrides the auto-composed neutral comment body when PushClickUp is true.
+	CommentBody string `json:"comment_body,omitempty"`
+
+	// NotifyAll requests upstream participant notifications when PushClickUp is true.
+	NotifyAll bool `json:"notify_all,omitempty"`
+
+	// Connection optionally selects a ClickUp connection UUID or display name when PushClickUp is true.
+	Connection string `json:"connection,omitempty"`
+
 	// Actor identifies the principal marking the question as submitted externally.
 	Actor string `json:"actor,omitempty"`
+}
+
+// QuestionExternalReplyView represents one synchronized reply posted on an external tracker thread.
+type QuestionExternalReplyView struct {
+	// ID is the immutable upstream reply identifier.
+	ID string `json:"id"`
+
+	// AuthorID is the optional upstream user identifier of the reply author.
+	AuthorID string `json:"author_id,omitempty"`
+
+	// AuthorName is the display name of the reply author.
+	AuthorName string `json:"author_name,omitempty"`
+
+	// Body is the reply text returned by the external tracker.
+	Body string `json:"body"`
+
+	// CreatedAt is the UTC timestamp when the reply was authored.
+	CreatedAt time.Time `json:"created_at"`
+
+	// IsSelf reports whether the reply was authored by the connected tracker account.
+	IsSelf bool `json:"is_self,omitempty"`
 }
 
 // ReopenQuestionInput carries parameters for `flowsk question reopen`.
@@ -2523,6 +2556,24 @@ type QuestionView struct {
 
 	// SubmittedNote records an optional external tracking note (e.g., ClickUp reference).
 	SubmittedNote string `json:"submitted_note,omitempty"`
+
+	// ExternalProvider identifies the linked upstream tracker provider (e.g., "clickup").
+	ExternalProvider string `json:"external_provider,omitempty"`
+
+	// ExternalTaskID identifies the upstream task hosting the published question comment.
+	ExternalTaskID string `json:"external_task_id,omitempty"`
+
+	// ExternalCommentID identifies the top-level upstream comment thread root.
+	ExternalCommentID string `json:"external_comment_id,omitempty"`
+
+	// ExternalCommentURL holds an optional validated HTTP(S) link to the upstream task/comment.
+	ExternalCommentURL string `json:"external_comment_url,omitempty"`
+
+	// ExternalReplies holds chronologically ordered replies synced from the external thread.
+	ExternalReplies []QuestionExternalReplyView `json:"external_replies,omitempty"`
+
+	// ExternalLastSyncedAt records the UTC timestamp of the last reply sync attempt.
+	ExternalLastSyncedAt *time.Time `json:"external_last_synced_at,omitempty"`
 
 	// AskedBy identifies the actor handle or UUID that raised the question.
 	AskedBy string `json:"asked_by,omitempty"`
@@ -4161,6 +4212,9 @@ type IntegrationSyncSummaryView struct {
 	// Errors counts per-task errors encountered without aborting unaffected items.
 	Errors int32 `json:"errors"`
 
+	// QuestionRepliesSynced counts newly discovered external replies synced onto submitted questions.
+	QuestionRepliesSynced int32 `json:"question_replies_synced,omitempty"`
+
 	// StartedAt records the UTC start timestamp.
 	StartedAt time.Time `json:"started_at"`
 
@@ -4278,8 +4332,92 @@ type IntegrationStatusView struct {
 	// Connection carries the redacted workspace connection summary (nil when not configured).
 	Connection *IntegrationConnectionView `json:"connection,omitempty"`
 
+	// Connections lists all active redacted workspace connections for the requested provider.
+	Connections []IntegrationConnectionView `json:"connections,omitempty"`
+
 	// Bindings lists active project-to-list bindings for the requested scope.
 	Bindings []IntegrationBindingView `json:"bindings"`
+}
+
+// IntegrationConnectionsListView wraps active redacted tracker connections for `flowsk integration <provider> list`.
+type IntegrationConnectionsListView struct {
+	// WorkspaceID identifies the queried workspace UUID or slug.
+	WorkspaceID string `json:"workspace_id"`
+
+	// Provider identifies the queried external tracker provider.
+	Provider string `json:"provider"`
+
+	// Connections lists all active redacted connections in creation order.
+	Connections []IntegrationConnectionView `json:"connections"`
+}
+
+// IntegrationDeleteConnectionInput carries parameters for `flowsk integration <provider> delete`.
+type IntegrationDeleteConnectionInput struct {
+	// Workspace selects the target workspace slug or UUID.
+	Workspace string
+
+	// Provider selects the canonical tracker provider.
+	Provider string
+
+	// Connection selects the connection UUID or display name to delete.
+	Connection string
+
+	// Actor selects the caller handle.
+	Actor string
+}
+
+// IntegrationDeleteConnectionView reports the outcome of deleting a tracker connection.
+type IntegrationDeleteConnectionView struct {
+	// WorkspaceID identifies the owning workspace UUID.
+	WorkspaceID string `json:"workspace_id"`
+
+	// Provider identifies the external tracker backend.
+	Provider string `json:"provider"`
+
+	// ConnectionID identifies the soft-deleted connection UUID.
+	ConnectionID string `json:"connection_id"`
+
+	// Deleted reports whether the connection was soft-deleted.
+	Deleted bool `json:"deleted"`
+}
+
+// IntegrationSyncRepliesInput carries parameters for `flowsk integration <provider> sync-replies`.
+type IntegrationSyncRepliesInput struct {
+	// Workspace selects the target workspace slug or UUID.
+	Workspace string
+
+	// Project optionally scopes reply sync to one Flowsk project.
+	Project string
+
+	// Question optionally refreshes one submitted externally-linked Question UUID or key.
+	Question string
+
+	// Provider selects the canonical tracker provider.
+	Provider string
+
+	// Actor selects the caller handle.
+	Actor string
+}
+
+// IntegrationSyncRepliesView reports threaded question reply synchronization counts.
+type IntegrationSyncRepliesView struct {
+	// WorkspaceID identifies the owning workspace UUID.
+	WorkspaceID string `json:"workspace_id"`
+
+	// Provider identifies the external tracker backend.
+	Provider string `json:"provider"`
+
+	// CheckedCount counts submitted externally-linked questions checked upstream.
+	CheckedCount int32 `json:"checked_count"`
+
+	// UpdatedCount counts questions whose stored reply list changed or refreshed.
+	UpdatedCount int32 `json:"updated_count"`
+
+	// NewRepliesCount counts newly observed replies added across checked questions.
+	NewRepliesCount int32 `json:"new_replies_count"`
+
+	// Questions holds updated Question views returned by the sync pass.
+	Questions []QuestionView `json:"questions,omitempty"`
 }
 
 // IntegrationTestView summarizes upstream credential verification without exposing secrets.
@@ -4317,6 +4455,12 @@ type IntegrationConfigureInput struct {
 	// Workspace selects the target workspace slug or UUID.
 	Workspace string
 
+	// Connection optionally selects an existing connection UUID or display name to update.
+	Connection string
+
+	// CreateNew forces creating a new connection even when another connection exists for Provider.
+	CreateNew bool
+
 	// Provider selects the canonical tracker provider (for example, "clickup").
 	Provider string
 
@@ -4353,6 +4497,9 @@ type IntegrationTestInput struct {
 	// Workspace selects the target workspace slug or UUID.
 	Workspace string
 
+	// Connection optionally selects a saved connection UUID or display name to test.
+	Connection string
+
 	// Provider selects the canonical tracker provider.
 	Provider string
 
@@ -4364,6 +4511,9 @@ type IntegrationTestInput struct {
 type IntegrationDiscoverInput struct {
 	// Workspace selects the target workspace slug or UUID.
 	Workspace string
+
+	// Connection optionally selects a saved connection UUID or display name for discovery.
+	Connection string
 
 	// Provider selects the canonical tracker provider.
 	Provider string
@@ -4382,6 +4532,9 @@ type IntegrationBindInput struct {
 
 	// Project selects the Flowsk logical project key, slug, or UUID.
 	Project string
+
+	// Connection optionally selects the workspace connection UUID or display name to bind.
+	Connection string
 
 	// Provider selects the canonical tracker provider.
 	Provider string
@@ -4461,6 +4614,9 @@ type IntegrationSyncInput struct {
 	// BindingID optionally targets a single binding UUID.
 	BindingID string
 
+	// Connection optionally restricts sync to bindings owned by one connection UUID or display name.
+	Connection string
+
 	// DryRun simulates synchronization without committing DB writes or upstream pushes.
 	DryRun bool
 
@@ -4474,6 +4630,12 @@ type IntegrationSyncInput struct {
 type IntegrationClient interface {
 	// Configure creates or updates a workspace external tracker connection with write-only credentials.
 	Configure(ctx context.Context, in IntegrationConfigureInput) (IntegrationConnectionView, error)
+
+	// ListConnections returns all active redacted tracker connections for the requested provider.
+	ListConnections(ctx context.Context, workspaceRef, provider string) (IntegrationConnectionsListView, error)
+
+	// DeleteConnection soft-deletes a specific tracker connection and cascades removal to its bindings.
+	DeleteConnection(ctx context.Context, in IntegrationDeleteConnectionInput) (IntegrationDeleteConnectionView, error)
 
 	// Test verifies stored credentials upstream without disclosing secret token material.
 	Test(ctx context.Context, in IntegrationTestInput) (IntegrationTestView, error)
@@ -4492,6 +4654,9 @@ type IntegrationClient interface {
 
 	// Sync triggers immediate live or dry-run synchronization across matching enabled bindings.
 	Sync(ctx context.Context, in IntegrationSyncInput) (IntegrationTriggerSyncView, error)
+
+	// SyncReplies pulls threaded replies for submitted externally-linked questions.
+	SyncReplies(ctx context.Context, in IntegrationSyncRepliesInput) (IntegrationSyncRepliesView, error)
 }
 
 // IntegrationDependency optionally provides external tracker operations to `flowsk integration`.

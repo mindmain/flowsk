@@ -2095,3 +2095,71 @@ func TestCodeModeEngine_InlineTaskQuestionsBundleTaskLinksAndSubmit(t *testing.T
 		}
 	}
 }
+
+func TestCodeModeExposesExternalRepliesReadOnlyAndNoCommentPublishVerb(t *testing.T) {
+	t.Parallel()
+	eng, adapter, authCtx, wsID, projID := setupCodeModeTestEnv(t)
+
+	qSvc := question.NewService(adapter.QuestionRepository(), adapter.TxManager())
+	q, err := qSvc.CreateQuestion(authCtx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Title:       "Which SLA tier applies?",
+	})
+	if err != nil {
+		t.Fatalf("CreateQuestion: %v", err)
+	}
+	if _, err := qSvc.LinkExternalComment(authCtx, question.LinkExternalCommentInput{
+		WorkspaceID:        wsID,
+		QuestionID:         q.ID,
+		Provider:           "clickup",
+		ExternalTaskID:     "869sla1",
+		ExternalCommentID:  "cu-c-1",
+		ExternalCommentURL: "https://app.clickup.com/t/869sla1",
+		SubmittedAt:        time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("LinkExternalComment: %v", err)
+	}
+	if _, _, err := qSvc.SyncExternalReplies(authCtx, question.SyncExternalRepliesInput{
+		WorkspaceID: wsID,
+		QuestionID:  q.ID,
+		Replies: []question.ExternalReply{
+			{ID: "r-1", AuthorID: "202", AuthorName: "Client Lead", Body: "Gold tier", CreatedAt: time.Date(2026, 12, 21, 12, 10, 0, 0, time.UTC)},
+		},
+		SyncedAt: time.Date(2026, 12, 21, 12, 11, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("SyncExternalReplies: %v", err)
+	}
+
+	res, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		DryRun:           true,
+		Script: fmt.Sprintf(`
+			const q = flowsk.questions.get(%q);
+			const b = flowsk.projects.bundle();
+			return {
+				extProvider: q.externalProvider,
+				extCommentId: q.externalCommentId,
+				repliesLen: q.externalReplies.length,
+				replyBody: q.externalReplies[0].body,
+				hasPublishOnIntegrations: typeof flowsk.integrations.publishQuestionComment !== "undefined" || typeof flowsk.integrations.postComment !== "undefined",
+				hasPublishOnQuestions: typeof flowsk.questions.publishClickUp !== "undefined" || typeof flowsk.questions.pushClickUp !== "undefined",
+				bundleHasDiscussion: b.markdown.includes("**External Discussion (ClickUp):**") && b.markdown.includes("Gold tier"),
+			};
+		`, q.Identifier),
+	})
+	if err != nil {
+		t.Fatalf("Execute read-only external replies failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	if m["extProvider"] != "clickup" || m["extCommentId"] != "cu-c-1" || m["repliesLen"] != int64(1) || m["replyBody"] != "Gold tier" {
+		t.Fatalf("unexpected read-only external fields: %+v", m)
+	}
+	if m["hasPublishOnIntegrations"] != false || m["hasPublishOnQuestions"] != false {
+		t.Fatalf("Code Mode must NOT expose any ClickUp comment-publishing verb: %+v", m)
+	}
+	if m["bundleHasDiscussion"] != true {
+		t.Fatalf("expected bundle markdown to include synced External Discussion: %+v", m)
+	}
+}

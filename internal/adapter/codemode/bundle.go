@@ -713,6 +713,29 @@ func writeBundleQuestionsSections(
 			if note := strings.TrimSpace(q.SubmittedNote); note != "" {
 				fmt.Fprintf(b, "**External Note:** %s\n\n", note)
 			}
+			if len(q.ExternalReplies) > 0 {
+				label := "ClickUp"
+				if prov := strings.TrimSpace(q.ExternalProvider); prov != "" && !strings.EqualFold(prov, "clickup") {
+					label = prov
+				}
+				fmt.Fprintf(b, "**External Discussion (%s):**\n", label)
+				for _, r := range q.ExternalReplies {
+					role := "Client"
+					if r.IsSelf {
+						role = "You"
+					}
+					author := strings.TrimSpace(r.AuthorName)
+					if author == "" {
+						author = "Unknown"
+					}
+					ts := ""
+					if !r.CreatedAt.IsZero() {
+						ts = " " + r.CreatedAt.UTC().Format("2006-01-02 15:04Z")
+					}
+					fmt.Fprintf(b, "- [%s] **%s**%s: %s\n", role, author, ts, strings.TrimSpace(r.Body))
+				}
+				b.WriteByte('\n')
+			}
 			if ctx := strings.TrimSpace(q.Context); ctx != "" {
 				fmt.Fprintf(b, "%s\n\n", ctx)
 			}

@@ -670,14 +670,21 @@ func (h *questionHandler) newAnswerSubcommand() *cobra.Command {
 }
 
 func (h *questionHandler) newSubmitSubcommand() *cobra.Command {
-	var note string
+	var (
+		note          string
+		pushClickUp   bool
+		commentBody   string
+		notifyAll     bool
+		connectionRef string
+	)
 
 	cmd := &cobra.Command{
 		Use:     "submit <question-id-or-key>",
 		Aliases: []string{"mark-submitted"},
-		Short:   "Mark a question as externally submitted (e.g., posted on ClickUp, awaiting client reply)",
-		Example: `  flowsk question submit FLW-Q1 --note "Posted on ClickUp #CU-881"`,
-		Args:    cobra.ExactArgs(1),
+		Short:   "Mark a question as externally submitted (optionally posting a neutral ClickUp comment)",
+		Example: `  flowsk question submit FLW-Q1 --note "Posted on ClickUp #CU-881"
+  flowsk question submit FLW-Q1 --push-clickup`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			if err := ctx.Err(); err != nil {
@@ -687,16 +694,23 @@ func (h *questionHandler) newSubmitSubcommand() *cobra.Command {
 			if ref == "" {
 				return errors.New("question identifier must not be empty")
 			}
+			if !pushClickUp && (cmd.Flags().Changed("body") || notifyAll || cmd.Flags().Changed("connection")) {
+				return errors.New("--body, --notify-all, and --connection require --push-clickup")
+			}
 			if h.client == nil {
 				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
 			qv, err := h.client.SubmitQuestion(ctx, SubmitQuestionInput{
-				Workspace: ws,
-				Project:   proj,
-				Question:  ref,
-				Note:      strings.TrimSpace(note),
-				Actor:     strings.TrimSpace(h.opts.Actor),
+				Workspace:   ws,
+				Project:     proj,
+				Question:    ref,
+				Note:        strings.TrimSpace(note),
+				PushClickUp: pushClickUp,
+				CommentBody: strings.TrimSpace(commentBody),
+				NotifyAll:   notifyAll,
+				Connection:  strings.TrimSpace(connectionRef),
+				Actor:       strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
 				return err
@@ -706,6 +720,10 @@ func (h *questionHandler) newSubmitSubcommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&note, "note", "", "Optional external tracking note (e.g., ClickUp ticket or comment reference)")
+	cmd.Flags().BoolVar(&pushClickUp, "push-clickup", false, "Post a neutral comment (zero Flowsk branding) to the linked ClickUp task")
+	cmd.Flags().StringVar(&commentBody, "body", "", "Optional edited neutral comment body when --push-clickup is set")
+	cmd.Flags().BoolVar(&notifyAll, "notify-all", false, "Notify ClickUp task watchers when posting with --push-clickup")
+	cmd.Flags().StringVar(&connectionRef, "connection", "", "Optional ClickUp connection UUID or display name for --push-clickup")
 	return cmd
 }
 

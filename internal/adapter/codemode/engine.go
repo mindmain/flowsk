@@ -257,6 +257,9 @@ func (e *Engine) Execute(ctx context.Context, in ExecuteInput) (ExecuteOutput, e
 		if e.deps.TrackerRepo != nil && e.deps.TrackerRegistry != nil {
 			scopedTrackerRepo := e.deps.TrackerRepo.WithScope(scope)
 			trkSvc := tracker.NewService(scopedTrackerRepo, taskSvc, projSvc, reentrantTx, e.deps.TrackerRegistry).WithTryLockOnly()
+			if questionSvc != nil {
+				trkSvc = trkSvc.WithQuestionService(questionSvc)
+			}
 			if e.deps.TrackerLocks != nil {
 				trkSvc = trkSvc.WithBindingLocks(e.deps.TrackerLocks)
 			}
@@ -2516,6 +2519,16 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		} else if !errors.Is(cErr, errs.ErrNotFound) {
 			s.throwErr(vm, cErr)
 		}
+		allConns, lcErr := s.trackerSvc.ListConnections(s.ctx, s.wsID)
+		if lcErr != nil {
+			s.throwErr(vm, lcErr)
+		}
+		connMaps := make([]map[string]any, 0, len(allConns))
+		for _, c := range allConns {
+			if c.Provider == prov {
+				connMaps = append(connMaps, trackerConnectionSummaryMap(c))
+			}
+		}
 
 		bindings, bErr := s.trackerSvc.ListProjectBindings(s.ctx, s.wsID, projIDPtr)
 		if bErr != nil {
@@ -2529,9 +2542,10 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			bindingMaps = append(bindingMaps, trackerBindingMap(b))
 		}
 		return vm.ToValue(map[string]any{
-			"provider":   string(prov),
-			"connection": connVal,
-			"bindings":   bindingMaps,
+			"provider":    string(prov),
+			"connection":  connVal,
+			"connections": connMaps,
+			"bindings":    bindingMaps,
 		})
 	}))
 	_ = integrationsObj.Set("sync", s.hostFn(func(call goja.FunctionCall) goja.Value {
@@ -2580,7 +2594,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		if syncErr != nil {
 			s.throwErr(vm, syncErr)
 		}
-		if !effectiveDryRun && (res.Summary.Created > 0 || res.Summary.Updated > 0 || res.Summary.Pushed > 0 || res.Summary.Drifted > 0) {
+		if !effectiveDryRun && (res.Summary.Created > 0 || res.Summary.Updated > 0 || res.Summary.Pushed > 0 || res.Summary.Drifted > 0 || res.Summary.QuestionRepliesSynced > 0) {
 			s.mutations++
 		}
 		bindingMaps := make([]map[string]any, 0, len(res.Bindings))
@@ -3374,35 +3388,60 @@ func (s *scriptSession) buildQuestionMaps(
 			updatedAt = q.UpdatedAt.UTC().Format(time.RFC3339Nano)
 		}
 
+		var extLastSynced any
+		if q.ExternalLastSyncedAt != nil && !q.ExternalLastSyncedAt.IsZero() {
+			extLastSynced = q.ExternalLastSyncedAt.UTC().Format(time.RFC3339)
+		}
+		extReplies := make([]map[string]any, 0, len(q.ExternalReplies))
+		for _, r := range q.ExternalReplies {
+			created := ""
+			if !r.CreatedAt.IsZero() {
+				created = r.CreatedAt.UTC().Format(time.RFC3339)
+			}
+			extReplies = append(extReplies, map[string]any{
+				"id":         r.ID,
+				"authorId":   r.AuthorID,
+				"authorName": r.AuthorName,
+				"body":       r.Body,
+				"createdAt":  created,
+				"isSelf":     r.IsSelf,
+			})
+		}
 		out = append(out, map[string]any{
-			"id":                q.ID.String(),
-			"key":               q.Identifier,
-			"identifier":        q.Identifier,
-			"sequenceNumber":    q.SequenceNumber,
-			"project":           projKey,
-			"projectId":         q.ProjectID.String(),
-			"objective":         objSlug,
-			"objectiveId":       objID,
-			"task":              taskKey,
-			"taskId":            taskID,
-			"tasks":             taskKeys,
-			"taskIds":           taskIDStrs,
-			"title":             q.Title,
-			"context":           q.Context,
-			"status":            string(q.Status),
-			"priority":          int(q.PriorityRank),
-			"mode":              string(mode),
-			"options":           optMaps,
-			"allowCustom":       allowCustom,
-			"selectedOptionIds": selIDs,
-			"answer":            q.Answer,
-			"submittedAt":       submittedAt,
-			"submittedNote":     q.SubmittedNote,
-			"askedByActorId":    askedBy,
-			"answeredByActorId": answeredBy,
-			"answeredAt":        answeredAt,
-			"createdAt":         createdAt,
-			"updatedAt":         updatedAt,
+			"id":                   q.ID.String(),
+			"key":                  q.Identifier,
+			"identifier":           q.Identifier,
+			"sequenceNumber":       q.SequenceNumber,
+			"project":              projKey,
+			"projectId":            q.ProjectID.String(),
+			"objective":            objSlug,
+			"objectiveId":          objID,
+			"task":                 taskKey,
+			"taskId":               taskID,
+			"tasks":                taskKeys,
+			"taskIds":              taskIDStrs,
+			"title":                q.Title,
+			"context":              q.Context,
+			"status":               string(q.Status),
+			"priority":             int(q.PriorityRank),
+			"mode":                 string(mode),
+			"options":              optMaps,
+			"allowCustom":          allowCustom,
+			"selectedOptionIds":    selIDs,
+			"answer":               q.Answer,
+			"submittedAt":          submittedAt,
+			"submittedNote":        q.SubmittedNote,
+			"externalProvider":     q.ExternalProvider,
+			"externalTaskId":       q.ExternalTaskID,
+			"externalCommentId":    q.ExternalCommentID,
+			"externalCommentUrl":   q.ExternalCommentURL,
+			"externalReplies":      extReplies,
+			"externalLastSyncedAt": extLastSynced,
+			"askedByActorId":       askedBy,
+			"answeredByActorId":    answeredBy,
+			"answeredAt":           answeredAt,
+			"createdAt":            createdAt,
+			"updatedAt":            updatedAt,
 		})
 	}
 	return out
@@ -4420,9 +4459,10 @@ func syncRunSummaryMap(s tracker.SyncRunSummary) map[string]any {
 		"updated":     s.Updated,
 		"pushed":      s.Pushed,
 		"drifted":     s.Drifted,
-		"skipped":     s.Skipped,
-		"errors":      s.Errors,
-		"startedAt":   s.StartedAt.UTC().Format(time.RFC3339Nano),
+		"skipped":               s.Skipped,
+		"errors":                s.Errors,
+		"questionRepliesSynced": s.QuestionRepliesSynced,
+		"startedAt":             s.StartedAt.UTC().Format(time.RFC3339Nano),
 		"completedAt": s.CompletedAt.UTC().Format(time.RFC3339Nano),
 		"items":       items,
 	}

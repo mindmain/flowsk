@@ -2355,6 +2355,28 @@ func (c *dualModeClient) remoteSubmitQuestion(ctx context.Context, opts cli.Glob
 	if err != nil {
 		return cli.QuestionView{}, err
 	}
+	if in.PushClickUp {
+		pbReq := &flowsk_tracker_pb.PublishQuestionCommentRequest{
+			WorkspaceId: sess.workspaceID.String(),
+			QuestionId:  target.GetId(),
+			NotifyAll:   in.NotifyAll,
+		}
+		if body := strings.TrimSpace(in.CommentBody); body != "" {
+			pbReq.CommentBody = &body
+		}
+		if ref := strings.TrimSpace(in.Connection); ref != "" {
+			cid, rErr := sess.resolveRemoteTrackerConnectionID(flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_CLICKUP, ref)
+			if rErr != nil {
+				return cli.QuestionView{}, rErr
+			}
+			pbReq.ConnectionId = &cid
+		}
+		resp, pErr := sess.prov.TrackerClient().PublishQuestionComment(sess.ctx, connect.NewRequest(pbReq))
+		if pErr != nil {
+			return cli.QuestionView{}, pErr
+		}
+		return sess.protoQuestionToCLI(resp.Msg.GetQuestion()), nil
+	}
 	resp, err := sess.prov.QuestionClient().SubmitQuestion(sess.ctx, connect.NewRequest(&flowsk_question_pb.SubmitQuestionRequest{
 		WorkspaceId: sess.workspaceID.String(),
 		ActorId:     sess.actorID.String(),
@@ -2558,36 +2580,68 @@ func (s *remoteSession) protoQuestionsToCLI(items []*flowsk_question_pb.Question
 			ts := q.GetSubmittedAt().AsTime().UTC()
 			submittedAt = &ts
 		}
+		var extLastSynced *time.Time
+		if q.GetExternalLastSyncedAt() != nil && !q.GetExternalLastSyncedAt().AsTime().IsZero() {
+			ts := q.GetExternalLastSyncedAt().AsTime().UTC()
+			extLastSynced = &ts
+		}
+		var extReplies []cli.QuestionExternalReplyView
+		if len(q.GetExternalReplies()) > 0 {
+			extReplies = make([]cli.QuestionExternalReplyView, 0, len(q.GetExternalReplies()))
+			for _, r := range q.GetExternalReplies() {
+				if r == nil {
+					continue
+				}
+				var createdAt time.Time
+				if r.GetCreatedAt() != nil && !r.GetCreatedAt().AsTime().IsZero() {
+					createdAt = r.GetCreatedAt().AsTime().UTC()
+				}
+				extReplies = append(extReplies, cli.QuestionExternalReplyView{
+					ID:         r.GetId(),
+					AuthorID:   r.GetAuthorId(),
+					AuthorName: r.GetAuthorName(),
+					Body:       r.GetBody(),
+					CreatedAt:  createdAt,
+					IsSelf:     r.GetIsSelf(),
+				})
+			}
+		}
 		var answeredAt *time.Time
 		if q.GetAnsweredAt() != nil && !q.GetAnsweredAt().AsTime().IsZero() {
 			ts := q.GetAnsweredAt().AsTime().UTC()
 			answeredAt = &ts
 		}
 		out = append(out, cli.QuestionView{
-			ID:                q.GetId(),
-			WorkspaceID:       q.GetWorkspaceId(),
-			ProjectID:         q.GetProjectId(),
-			Key:               q.GetIdentifier(),
-			ObjectiveKey:      objKey,
-			TaskKey:           taskKey,
-			TaskKeys:          resolvedTaskKeys,
-			TaskIDs:           resolvedTaskIDs,
-			Title:             q.GetTitle(),
-			Context:           q.GetContext(),
-			Status:            status,
-			Priority:          int(q.GetPriorityRank()),
-			AnswerMode:        mapProtoQuestionAnswerModeToCLI(q.GetAnswerMode()),
-			Options:           mapProtoQuestionOptionsToCLI(q.GetOptions()),
-			AllowCustomAnswer: q.GetAllowCustomAnswer(),
-			SelectedOptionIDs: selectedIDs,
-			Answer:            q.GetAnswer(),
-			SubmittedAt:       submittedAt,
-			SubmittedNote:     q.GetSubmittedNote(),
-			AskedBy:           askedBy,
-			AnsweredBy:        answeredBy,
-			AnsweredAt:        answeredAt,
-			CreatedAt:         q.GetCreatedAt().AsTime(),
-			UpdatedAt:         q.GetUpdatedAt().AsTime(),
+			ID:                   q.GetId(),
+			WorkspaceID:          q.GetWorkspaceId(),
+			ProjectID:            q.GetProjectId(),
+			Key:                  q.GetIdentifier(),
+			ObjectiveKey:         objKey,
+			TaskKey:              taskKey,
+			TaskKeys:             resolvedTaskKeys,
+			TaskIDs:              resolvedTaskIDs,
+			Title:                q.GetTitle(),
+			Context:              q.GetContext(),
+			Status:               status,
+			Priority:             int(q.GetPriorityRank()),
+			AnswerMode:           mapProtoQuestionAnswerModeToCLI(q.GetAnswerMode()),
+			Options:              mapProtoQuestionOptionsToCLI(q.GetOptions()),
+			AllowCustomAnswer:    q.GetAllowCustomAnswer(),
+			SelectedOptionIDs:    selectedIDs,
+			Answer:               q.GetAnswer(),
+			SubmittedAt:          submittedAt,
+			SubmittedNote:        q.GetSubmittedNote(),
+			ExternalProvider:     q.GetExternalProvider(),
+			ExternalTaskID:       q.GetExternalTaskId(),
+			ExternalCommentID:    q.GetExternalCommentId(),
+			ExternalCommentURL:   q.GetExternalCommentUrl(),
+			ExternalReplies:      extReplies,
+			ExternalLastSyncedAt: extLastSynced,
+			AskedBy:              askedBy,
+			AnsweredBy:           answeredBy,
+			AnsweredAt:           answeredAt,
+			CreatedAt:            q.GetCreatedAt().AsTime(),
+			UpdatedAt:            q.GetUpdatedAt().AsTime(),
 		})
 	}
 	return out
@@ -3146,25 +3200,37 @@ func (c *dualModeClient) remoteIntegrationConfigure(ctx context.Context, opts cl
 
 	req := &flowsk_tracker_pb.UpsertConnectionRequest{
 		WorkspaceId:   sess.workspaceID.String(),
+		CreateNew:     in.CreateNew,
 		Provider:      pbProv,
 		ApiToken:      in.APIToken,
 		ClearApiToken: in.ClearAPIToken,
 		Enabled:       true,
 	}
-	existing, getErr := sess.prov.TrackerClient().GetConnection(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.GetConnectionRequest{
-		WorkspaceId: sess.workspaceID.String(),
-		Provider:    pbProv,
-	}))
-	if getErr == nil && existing.Msg.GetConnection() != nil {
-		cur := existing.Msg.GetConnection()
-		req.DisplayName = cur.GetDisplayName()
-		req.ApiBaseUrl = cur.GetApiBaseUrl()
-		req.DefaultTeamId = cur.GetDefaultTeamId()
-		req.DefaultTeamName = cur.GetDefaultTeamName()
-		req.Enabled = cur.GetEnabled()
-		req.PollIntervalSeconds = cur.GetPollIntervalSeconds()
-	} else if getErr != nil && connect.CodeOf(getErr) != connect.CodeNotFound {
-		return cli.IntegrationConnectionView{}, getErr
+	if !in.CreateNew {
+		getReq := &flowsk_tracker_pb.GetConnectionRequest{
+			WorkspaceId: sess.workspaceID.String(),
+			Provider:    pbProv,
+		}
+		if ref := strings.TrimSpace(in.Connection); ref != "" {
+			cid, rErr := sess.resolveRemoteTrackerConnectionID(pbProv, ref)
+			if rErr != nil {
+				return cli.IntegrationConnectionView{}, rErr
+			}
+			req.ConnectionId = &cid
+			getReq.ConnectionId = &cid
+		}
+		existing, getErr := sess.prov.TrackerClient().GetConnection(sess.ctx, connect.NewRequest(getReq))
+		if getErr == nil && existing.Msg.GetConnection() != nil {
+			cur := existing.Msg.GetConnection()
+			req.DisplayName = cur.GetDisplayName()
+			req.ApiBaseUrl = cur.GetApiBaseUrl()
+			req.DefaultTeamId = cur.GetDefaultTeamId()
+			req.DefaultTeamName = cur.GetDefaultTeamName()
+			req.Enabled = cur.GetEnabled()
+			req.PollIntervalSeconds = cur.GetPollIntervalSeconds()
+		} else if getErr != nil && connect.CodeOf(getErr) != connect.CodeNotFound {
+			return cli.IntegrationConnectionView{}, getErr
+		}
 	}
 
 	if in.DisplayName != nil {
@@ -3193,6 +3259,63 @@ func (c *dualModeClient) remoteIntegrationConfigure(ctx context.Context, opts cl
 	return protoTrackerConnToCLI(resp.Msg.GetConnection()), nil
 }
 
+func (c *dualModeClient) remoteIntegrationListConnections(ctx context.Context, opts cli.GlobalOptions, workspaceRef, provider string) (cli.IntegrationConnectionsListView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, workspaceRef, opts.Actor)
+	if err != nil {
+		return cli.IntegrationConnectionsListView{}, err
+	}
+	pbProv, err := mapCLITrackerProviderToProto(provider)
+	if err != nil {
+		return cli.IntegrationConnectionsListView{}, err
+	}
+	resp, err := sess.prov.TrackerClient().ListConnections(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.ListConnectionsRequest{
+		WorkspaceId: sess.workspaceID.String(),
+	}))
+	if err != nil {
+		return cli.IntegrationConnectionsListView{}, err
+	}
+	out := cli.IntegrationConnectionsListView{
+		WorkspaceID: sess.workspaceID.String(),
+		Provider:    strings.ToLower(strings.TrimSpace(provider)),
+		Connections: make([]cli.IntegrationConnectionView, 0, len(resp.Msg.GetConnections())),
+	}
+	for _, item := range resp.Msg.GetConnections() {
+		if item != nil && item.GetProvider() == pbProv {
+			out.Connections = append(out.Connections, protoTrackerConnToCLI(item))
+		}
+	}
+	return out, nil
+}
+
+func (c *dualModeClient) remoteIntegrationDeleteConnection(ctx context.Context, opts cli.GlobalOptions, in cli.IntegrationDeleteConnectionInput) (cli.IntegrationDeleteConnectionView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.IntegrationDeleteConnectionView{}, err
+	}
+	pbProv, err := mapCLITrackerProviderToProto(in.Provider)
+	if err != nil {
+		return cli.IntegrationDeleteConnectionView{}, err
+	}
+	cid, err := sess.resolveRemoteTrackerConnectionID(pbProv, in.Connection)
+	if err != nil {
+		return cli.IntegrationDeleteConnectionView{}, err
+	}
+	resp, err := sess.prov.TrackerClient().DeleteConnection(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.DeleteConnectionRequest{
+		WorkspaceId:  sess.workspaceID.String(),
+		Provider:     pbProv,
+		ConnectionId: &cid,
+	}))
+	if err != nil {
+		return cli.IntegrationDeleteConnectionView{}, err
+	}
+	return cli.IntegrationDeleteConnectionView{
+		WorkspaceID:  sess.workspaceID.String(),
+		Provider:     strings.ToLower(strings.TrimSpace(in.Provider)),
+		ConnectionID: cid,
+		Deleted:      resp.Msg.GetDeleted(),
+	}, nil
+}
+
 func (c *dualModeClient) remoteIntegrationTest(ctx context.Context, opts cli.GlobalOptions, in cli.IntegrationTestInput) (cli.IntegrationTestView, error) {
 	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
 	if err != nil {
@@ -3202,10 +3325,18 @@ func (c *dualModeClient) remoteIntegrationTest(ctx context.Context, opts cli.Glo
 	if err != nil {
 		return cli.IntegrationTestView{}, err
 	}
-	resp, err := sess.prov.TrackerClient().TestConnection(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.TestConnectionRequest{
+	req := &flowsk_tracker_pb.TestConnectionRequest{
 		WorkspaceId: sess.workspaceID.String(),
 		Provider:    pbProv,
-	}))
+	}
+	if ref := strings.TrimSpace(in.Connection); ref != "" {
+		cid, rErr := sess.resolveRemoteTrackerConnectionID(pbProv, ref)
+		if rErr != nil {
+			return cli.IntegrationTestView{}, rErr
+		}
+		req.ConnectionId = &cid
+	}
+	resp, err := sess.prov.TrackerClient().TestConnection(sess.ctx, connect.NewRequest(req))
 	if err != nil {
 		return cli.IntegrationTestView{}, err
 	}
@@ -3231,11 +3362,19 @@ func (c *dualModeClient) remoteIntegrationDiscover(ctx context.Context, opts cli
 	if err != nil {
 		return cli.IntegrationHierarchyView{}, err
 	}
-	resp, err := sess.prov.TrackerClient().DiscoverHierarchy(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.DiscoverHierarchyRequest{
+	req := &flowsk_tracker_pb.DiscoverHierarchyRequest{
 		WorkspaceId: sess.workspaceID.String(),
 		Provider:    pbProv,
 		TeamId:      in.TeamID,
-	}))
+	}
+	if ref := strings.TrimSpace(in.Connection); ref != "" {
+		cid, rErr := sess.resolveRemoteTrackerConnectionID(pbProv, ref)
+		if rErr != nil {
+			return cli.IntegrationHierarchyView{}, rErr
+		}
+		req.ConnectionId = &cid
+	}
+	resp, err := sess.prov.TrackerClient().DiscoverHierarchy(sess.ctx, connect.NewRequest(req))
 	if err != nil {
 		return cli.IntegrationHierarchyView{}, err
 	}
@@ -3264,7 +3403,7 @@ func (c *dualModeClient) remoteIntegrationBind(ctx context.Context, opts cli.Glo
 	if err != nil {
 		return cli.IntegrationBindingView{}, err
 	}
-	resp, err := sess.prov.TrackerClient().UpsertProjectBinding(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.UpsertProjectBindingRequest{
+	req := &flowsk_tracker_pb.UpsertProjectBindingRequest{
 		WorkspaceId:        sess.workspaceID.String(),
 		ProjectId:          p.GetId(),
 		Provider:           pbProv,
@@ -3283,7 +3422,15 @@ func (c *dualModeClient) remoteIntegrationBind(ctx context.Context, opts cli.Glo
 			PushMap: in.StatusMapping.PushMap,
 		},
 		Enabled: in.Enabled,
-	}))
+	}
+	if ref := strings.TrimSpace(in.Connection); ref != "" {
+		cid, rErr := sess.resolveRemoteTrackerConnectionID(pbProv, ref)
+		if rErr != nil {
+			return cli.IntegrationBindingView{}, rErr
+		}
+		req.ConnectionId = &cid
+	}
+	resp, err := sess.prov.TrackerClient().UpsertProjectBinding(sess.ctx, connect.NewRequest(req))
 	if err != nil {
 		return cli.IntegrationBindingView{}, err
 	}
@@ -3370,15 +3517,21 @@ func (c *dualModeClient) remoteIntegrationStatus(ctx context.Context, opts cli.G
 		Provider:    strings.ToLower(strings.TrimSpace(provider)),
 		Bindings:    []cli.IntegrationBindingView{},
 	}
-	connResp, cErr := sess.prov.TrackerClient().GetConnection(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.GetConnectionRequest{
+	listResp, cErr := sess.prov.TrackerClient().ListConnections(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.ListConnectionsRequest{
 		WorkspaceId: sess.workspaceID.String(),
-		Provider:    pbProv,
 	}))
-	if cErr == nil && connResp.Msg.GetConnection() != nil {
-		v := protoTrackerConnToCLI(connResp.Msg.GetConnection())
-		out.Connection = &v
-	} else if cErr != nil && connect.CodeOf(cErr) != connect.CodeNotFound {
+	if cErr != nil {
 		return cli.IntegrationStatusView{}, cErr
+	}
+	for _, conn := range listResp.Msg.GetConnections() {
+		if conn != nil && conn.GetProvider() == pbProv {
+			v := protoTrackerConnToCLI(conn)
+			out.Connections = append(out.Connections, v)
+			if out.Connection == nil {
+				vc := v
+				out.Connection = &vc
+			}
+		}
 	}
 
 	bindResp, bErr := sess.prov.TrackerClient().ListProjectBindings(sess.ctx, connect.NewRequest(&flowsk_tracker_pb.ListProjectBindingsRequest{
@@ -3422,6 +3575,13 @@ func (c *dualModeClient) remoteIntegrationSync(ctx context.Context, opts cli.Glo
 	if bidRaw := strings.TrimSpace(in.BindingID); bidRaw != "" {
 		req.BindingId = &bidRaw
 	}
+	if ref := strings.TrimSpace(in.Connection); ref != "" {
+		cid, rErr := sess.resolveRemoteTrackerConnectionID(pbProv, ref)
+		if rErr != nil {
+			return cli.IntegrationTriggerSyncView{}, rErr
+		}
+		req.ConnectionId = &cid
+	}
 
 	resp, err := sess.prov.TrackerClient().TriggerSync(sess.ctx, connect.NewRequest(req))
 	if err != nil {
@@ -3436,6 +3596,73 @@ func (c *dualModeClient) remoteIntegrationSync(ctx context.Context, opts cli.Glo
 		Summary:  protoTrackerSyncSummaryToCLI(resp.Msg.GetSummary()),
 		Bindings: bindings,
 	}, nil
+}
+
+func (c *dualModeClient) remoteIntegrationSyncReplies(ctx context.Context, opts cli.GlobalOptions, in cli.IntegrationSyncRepliesInput) (cli.IntegrationSyncRepliesView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.IntegrationSyncRepliesView{}, err
+	}
+	req := &flowsk_tracker_pb.SyncQuestionRepliesRequest{
+		WorkspaceId: sess.workspaceID.String(),
+	}
+	if pRef := strings.TrimSpace(in.Project); pRef != "" {
+		p, pErr := sess.resolveRemoteProject(pRef)
+		if pErr != nil {
+			return cli.IntegrationSyncRepliesView{}, pErr
+		}
+		pid := p.GetId()
+		req.ProjectId = &pid
+	}
+	if qRef := strings.TrimSpace(in.Question); qRef != "" {
+		q, qErr := sess.resolveRemoteQuestion(in.Project, qRef)
+		if qErr != nil {
+			return cli.IntegrationSyncRepliesView{}, qErr
+		}
+		qid := q.GetId()
+		req.QuestionId = &qid
+	}
+	resp, err := sess.prov.TrackerClient().SyncQuestionReplies(sess.ctx, connect.NewRequest(req))
+	if err != nil {
+		return cli.IntegrationSyncRepliesView{}, err
+	}
+	return cli.IntegrationSyncRepliesView{
+		WorkspaceID:     sess.workspaceID.String(),
+		Provider:        strings.ToLower(strings.TrimSpace(in.Provider)),
+		CheckedCount:    resp.Msg.GetCheckedCount(),
+		UpdatedCount:    resp.Msg.GetUpdatedCount(),
+		NewRepliesCount: resp.Msg.GetNewRepliesCount(),
+		Questions:       sess.protoQuestionsToCLI(resp.Msg.GetQuestions()),
+	}, nil
+}
+
+func (s *remoteSession) resolveRemoteTrackerConnectionID(pbProv flowsk_tracker_pb.TrackerProvider, ref string) (string, error) {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return "", errs.Validation("app.resolveRemoteTrackerConnectionID", "connection reference must not be empty")
+	}
+	if parsed, err := uuid.Parse(trimmed); err == nil && parsed != uuid.Nil {
+		return parsed.String(), nil
+	}
+	resp, err := s.prov.TrackerClient().ListConnections(s.ctx, connect.NewRequest(&flowsk_tracker_pb.ListConnectionsRequest{
+		WorkspaceId: s.workspaceID.String(),
+	}))
+	if err != nil {
+		return "", err
+	}
+	var matches []string
+	for _, c := range resp.Msg.GetConnections() {
+		if c != nil && c.GetProvider() == pbProv && strings.EqualFold(strings.TrimSpace(c.GetDisplayName()), trimmed) {
+			matches = append(matches, c.GetId())
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return "", errs.Validation("app.resolveRemoteTrackerConnectionID", fmt.Sprintf("multiple connections named %q; pass connection UUID instead", trimmed))
+	}
+	return "", errs.New(errs.ErrNotFound, "app.resolveRemoteTrackerConnectionID", fmt.Sprintf("no connection matching %q", trimmed))
 }
 
 func mapCLITrackerProviderToProto(raw string) (flowsk_tracker_pb.TrackerProvider, error) {
@@ -3677,9 +3904,10 @@ func protoTrackerSyncSummaryToCLI(s *flowsk_tracker_pb.TrackerSyncRunSummary) cl
 		Updated:     s.GetUpdated(),
 		Pushed:      s.GetPushed(),
 		Drifted:     s.GetDrifted(),
-		Skipped:     s.GetSkipped(),
-		Errors:      s.GetErrors(),
-		StartedAt:   protoTimeValue(s.GetStartedAt()),
+		Skipped:               s.GetSkipped(),
+		Errors:                s.GetErrors(),
+		QuestionRepliesSynced: s.GetQuestionRepliesSynced(),
+		StartedAt:             protoTimeValue(s.GetStartedAt()),
 		CompletedAt: protoTimeValue(s.GetCompletedAt()),
 		Items:       items,
 	}

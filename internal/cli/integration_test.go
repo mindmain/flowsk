@@ -21,8 +21,11 @@ type mockIntegrationClient struct {
 	discoverFn  func(ctx context.Context, in IntegrationDiscoverInput) (IntegrationHierarchyView, error)
 	bindFn      func(ctx context.Context, in IntegrationBindInput) (IntegrationBindingView, error)
 	unbindFn    func(ctx context.Context, in IntegrationUnbindInput) (IntegrationUnbindView, error)
-	statusFn    func(ctx context.Context, workspaceRef, projectRef, provider string) (IntegrationStatusView, error)
-	syncFn      func(ctx context.Context, in IntegrationSyncInput) (IntegrationTriggerSyncView, error)
+	statusFn     func(ctx context.Context, workspaceRef, projectRef, provider string) (IntegrationStatusView, error)
+	syncFn       func(ctx context.Context, in IntegrationSyncInput) (IntegrationTriggerSyncView, error)
+	listConnsFn  func(ctx context.Context, workspaceRef, provider string) (IntegrationConnectionsListView, error)
+	deleteConnFn func(ctx context.Context, in IntegrationDeleteConnectionInput) (IntegrationDeleteConnectionView, error)
+	syncReplyFn  func(ctx context.Context, in IntegrationSyncRepliesInput) (IntegrationSyncRepliesView, error)
 }
 
 func (m *mockIntegrationClient) Configure(ctx context.Context, in IntegrationConfigureInput) (IntegrationConnectionView, error) {
@@ -72,6 +75,27 @@ func (m *mockIntegrationClient) Sync(ctx context.Context, in IntegrationSyncInpu
 		return m.syncFn(ctx, in)
 	}
 	return IntegrationTriggerSyncView{}, nil
+}
+
+func (m *mockIntegrationClient) ListConnections(ctx context.Context, workspaceRef, provider string) (IntegrationConnectionsListView, error) {
+	if m.listConnsFn != nil {
+		return m.listConnsFn(ctx, workspaceRef, provider)
+	}
+	return IntegrationConnectionsListView{Provider: provider}, nil
+}
+
+func (m *mockIntegrationClient) DeleteConnection(ctx context.Context, in IntegrationDeleteConnectionInput) (IntegrationDeleteConnectionView, error) {
+	if m.deleteConnFn != nil {
+		return m.deleteConnFn(ctx, in)
+	}
+	return IntegrationDeleteConnectionView{Provider: in.Provider, Deleted: true}, nil
+}
+
+func (m *mockIntegrationClient) SyncReplies(ctx context.Context, in IntegrationSyncRepliesInput) (IntegrationSyncRepliesView, error) {
+	if m.syncReplyFn != nil {
+		return m.syncReplyFn(ctx, in)
+	}
+	return IntegrationSyncRepliesView{Provider: in.Provider}, nil
 }
 
 type mockIntegrationDeps struct {
@@ -591,5 +615,74 @@ func TestIntegrationClickUpBindUnbindDiscoverStatusSync(t *testing.T) {
 	}
 	if gotUnbind.Project != "CORE" || gotUnbind.ExternalListID != "lst_42" {
 		t.Fatalf("unexpected unbind input: %+v", gotUnbind)
+	}
+}
+
+func TestIntegrationClickUpMultiConnectionAndSyncRepliesCLI(t *testing.T) {
+	t.Parallel()
+	var (
+		gotCfg       IntegrationConfigureInput
+		gotDel       IntegrationDeleteConnectionInput
+		gotSyncReply IntegrationSyncRepliesInput
+		gotBind      IntegrationBindInput
+	)
+	client := &mockIntegrationClient{
+		configureFn: func(_ context.Context, in IntegrationConfigureInput) (IntegrationConnectionView, error) {
+			gotCfg = in
+			return IntegrationConnectionView{ID: "conn-2", Provider: "clickup", DisplayName: "Client B", Enabled: true, HasAPIToken: true, APITokenHint: "pk_...BBBB"}, nil
+		},
+		listConnsFn: func(_ context.Context, _, provider string) (IntegrationConnectionsListView, error) {
+			return IntegrationConnectionsListView{
+				Provider: provider,
+				Connections: []IntegrationConnectionView{
+					{ID: "conn-1", Provider: "clickup", DisplayName: "Client A", Enabled: true, HasAPIToken: true, APITokenHint: "pk_...AAAA"},
+					{ID: "conn-2", Provider: "clickup", DisplayName: "Client B", Enabled: true, HasAPIToken: true, APITokenHint: "pk_...BBBB"},
+				},
+			}, nil
+		},
+		bindFn: func(_ context.Context, in IntegrationBindInput) (IntegrationBindingView, error) {
+			gotBind = in
+			return IntegrationBindingView{ID: "bind-2", ProjectID: in.Project, ConnectionID: "conn-2", Provider: "clickup", ExternalListID: in.ExternalListID, Enabled: true}, nil
+		},
+		deleteConnFn: func(_ context.Context, in IntegrationDeleteConnectionInput) (IntegrationDeleteConnectionView, error) {
+			gotDel = in
+			return IntegrationDeleteConnectionView{Provider: in.Provider, ConnectionID: "conn-2", Deleted: true}, nil
+		},
+		syncReplyFn: func(_ context.Context, in IntegrationSyncRepliesInput) (IntegrationSyncRepliesView, error) {
+			gotSyncReply = in
+			return IntegrationSyncRepliesView{Provider: in.Provider, CheckedCount: 2, UpdatedCount: 1, NewRepliesCount: 3}, nil
+		},
+	}
+	deps := &mockIntegrationDeps{Dependencies: DefaultDependencies(), client: client}
+
+	if stdout, _, err := execIntegrationCLI(t, deps, "pk_secret_bbbb", "integration", "clickup", "configure", "--new", "--display-name", "Client B", "--token-stdin", "--format", "compact"); err != nil {
+		t.Fatalf("configure --new failed: %v", err)
+	} else if !gotCfg.CreateNew || !strings.Contains(stdout, `name="Client B"`) || strings.Contains(stdout, "pk_secret_bbbb") {
+		t.Fatalf("unexpected configure --new outcome: in=%+v out=%q", gotCfg, stdout)
+	}
+
+	if stdout, _, err := execIntegrationCLI(t, deps, "", "integration", "clickup", "list", "--format", "compact"); err != nil {
+		t.Fatalf("list failed: %v", err)
+	} else if !strings.Contains(stdout, "count=2") || !strings.Contains(stdout, "conn-2") {
+		t.Fatalf("unexpected list output: %q", stdout)
+	}
+
+	if _, _, err := execIntegrationCLI(t, deps, "", "integration", "clickup", "bind", "--project", "CORE", "--list", "lst_99", "--connection", "Client B"); err != nil {
+		t.Fatalf("bind --connection failed: %v", err)
+	}
+	if gotBind.Connection != "Client B" {
+		t.Fatalf("expected bind Connection='Client B', got %+v", gotBind)
+	}
+
+	if stdout, _, err := execIntegrationCLI(t, deps, "", "integration", "clickup", "sync-replies", "--project", "CORE", "--question", "CORE-Q1", "--format", "compact"); err != nil {
+		t.Fatalf("sync-replies failed: %v", err)
+	} else if gotSyncReply.Project != "CORE" || gotSyncReply.Question != "CORE-Q1" || !strings.Contains(stdout, "new_replies=3") {
+		t.Fatalf("unexpected sync-replies result: in=%+v out=%q", gotSyncReply, stdout)
+	}
+
+	if stdout, _, err := execIntegrationCLI(t, deps, "", "integration", "clickup", "delete", "--connection", "conn-2", "--format", "compact"); err != nil {
+		t.Fatalf("delete failed: %v", err)
+	} else if gotDel.Connection != "conn-2" || !strings.Contains(stdout, "deleted=true") {
+		t.Fatalf("unexpected delete result: in=%+v out=%q", gotDel, stdout)
 	}
 }

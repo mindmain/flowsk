@@ -771,6 +771,16 @@ func renderCompactAt(w io.Writer, payload any, now time.Time) error {
 		return renderCompactSyncImport(w, v)
 	case IntegrationConnectionView:
 		return renderCompactIntegrationConnection(w, v)
+	case IntegrationConnectionsListView:
+		return renderCompactIntegrationConnectionsList(w, v)
+	case IntegrationDeleteConnectionView:
+		_, err := fmt.Fprintf(w, "integration_delete provider=%s connection_id=%s deleted=%t\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug), firstNonEmptyCLI(v.ConnectionID, "-"), v.Deleted)
+		return err
+	case IntegrationSyncRepliesView:
+		_, err := fmt.Fprintf(w, "integration_sync_replies provider=%s checked=%d updated=%d new_replies=%d\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug), v.CheckedCount, v.UpdatedCount, v.NewRepliesCount)
+		return err
 	case IntegrationTestView:
 		return renderCompactIntegrationTest(w, v)
 	case IntegrationHierarchyView:
@@ -1182,7 +1192,8 @@ func renderTSV(w io.Writer, payload any) error {
 		)
 		return err
 	case IntegrationConnectionView:
-		_, err := fmt.Fprintf(w, "%s\t%t\t%s\t%t\t%d\t%s\t%s\n",
+		_, err := fmt.Fprintf(w, "%s\t%s\t%t\t%s\t%t\t%d\t%s\t%s\n",
+			firstNonEmptyCLI(v.ID, "-"),
 			firstNonEmptyCLI(v.Provider, clickupProviderSlug),
 			v.Enabled,
 			firstNonEmptyCLI(v.APITokenHint, "-"),
@@ -1191,6 +1202,26 @@ func renderTSV(w io.Writer, payload any) error {
 			firstNonEmptyCLI(v.DefaultTeamName, v.DefaultTeamID, "-"),
 			firstNonEmptyCLI(v.APIBaseURL, "-"),
 		)
+		return err
+	case IntegrationConnectionsListView:
+		for _, c := range v.Connections {
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%t\t%s\t%d\n",
+				firstNonEmptyCLI(c.ID, "-"),
+				firstNonEmptyCLI(c.Provider, clickupProviderSlug),
+				singleLine(firstNonEmptyCLI(c.DisplayName, "-")),
+				c.Enabled,
+				firstNonEmptyCLI(c.APITokenHint, "-"),
+				c.PollIntervalSeconds,
+			)
+		}
+		return nil
+	case IntegrationDeleteConnectionView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%t\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug), firstNonEmptyCLI(v.ConnectionID, "-"), v.Deleted)
+		return err
+	case IntegrationSyncRepliesView:
+		_, err := fmt.Fprintf(w, "%s\t%d\t%d\t%d\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug), v.CheckedCount, v.UpdatedCount, v.NewRepliesCount)
 		return err
 	case IntegrationTestView:
 		_, err := fmt.Fprintf(w, "%s\t%t\t%s\t%s\t%d\n",
@@ -1402,6 +1433,22 @@ func renderMarkdownAt(w io.Writer, payload any, now time.Time) error {
 		return renderMarkdownSyncImport(w, v)
 	case IntegrationConnectionView:
 		return renderMarkdownIntegrationConnection(w, v)
+	case IntegrationConnectionsListView:
+		_, _ = fmt.Fprintf(w, "## Integration Connections (`%s`, %d)\n\n", escapeCLITableCell(firstNonEmptyCLI(v.Provider, clickupProviderSlug)), len(v.Connections))
+		for _, c := range v.Connections {
+			_, _ = fmt.Fprintf(w, "- `%s` **%s** (enabled=`%t`, token=`%s`, poll=`%ds`)\n",
+				escapeCLITableCell(c.ID), escapeCLITableCell(firstNonEmptyCLI(c.DisplayName, "ClickUp")),
+				c.Enabled, escapeCLITableCell(firstNonEmptyCLI(c.APITokenHint, "none")), c.PollIntervalSeconds)
+		}
+		return nil
+	case IntegrationDeleteConnectionView:
+		_, err := fmt.Fprintf(w, "- **Deleted Connection**: `%s` (`%s`, deleted=%t)\n",
+			escapeCLITableCell(firstNonEmptyCLI(v.ConnectionID, "-")), escapeCLITableCell(firstNonEmptyCLI(v.Provider, clickupProviderSlug)), v.Deleted)
+		return err
+	case IntegrationSyncRepliesView:
+		_, err := fmt.Fprintf(w, "## Question Reply Sync (`%s`)\n\n- **Checked**: %d | **Updated**: %d | **New Replies**: %d\n",
+			escapeCLITableCell(firstNonEmptyCLI(v.Provider, clickupProviderSlug)), v.CheckedCount, v.UpdatedCount, v.NewRepliesCount)
+		return err
 	case IntegrationTestView:
 		return renderMarkdownIntegrationTest(w, v)
 	case IntegrationHierarchyView:
@@ -1886,6 +1933,29 @@ func renderHumanQuestionDetail(w io.Writer, v QuestionView) error {
 	if strings.TrimSpace(v.Answer) != "" {
 		_, _ = fmt.Fprintf(w, "Answer:      %s\n", strings.TrimSpace(v.Answer))
 	}
+	if strings.TrimSpace(v.ExternalCommentID) != "" {
+		link := firstNonEmptyCLI(v.ExternalCommentURL, v.ExternalTaskID, v.ExternalCommentID)
+		syncInfo := ""
+		if v.ExternalLastSyncedAt != nil && !v.ExternalLastSyncedAt.IsZero() {
+			syncInfo = " (last synced " + v.ExternalLastSyncedAt.UTC().Format("2006-01-02 15:04:05Z") + ")"
+		}
+		_, _ = fmt.Fprintf(w, "External:    %s %s%s\n", firstNonEmptyCLI(v.ExternalProvider, "clickup"), link, syncInfo)
+		if len(v.ExternalReplies) > 0 {
+			_, _ = fmt.Fprintln(w, "External Discussion:")
+			for _, r := range v.ExternalReplies {
+				role := "Client"
+				if r.IsSelf {
+					role = "You"
+				}
+				author := firstNonEmptyCLI(r.AuthorName, "Unknown")
+				ts := ""
+				if !r.CreatedAt.IsZero() {
+					ts = " " + r.CreatedAt.UTC().Format("2006-01-02 15:04Z")
+				}
+				_, _ = fmt.Fprintf(w, "  - [%s] %s%s: %s\n", role, author, ts, strings.TrimSpace(r.Body))
+			}
+		}
+	}
 	return nil
 }
 
@@ -2230,6 +2300,16 @@ func renderHumanAdminAndSystem(w io.Writer, payload any) error {
 		return renderHumanSyncImport(w, v)
 	case IntegrationConnectionView:
 		return renderHumanIntegrationConnection(w, v)
+	case IntegrationConnectionsListView:
+		return renderHumanIntegrationConnectionsList(w, v)
+	case IntegrationDeleteConnectionView:
+		_, err := fmt.Fprintf(w, "Deleted %s connection %s (deleted=%t)\n",
+			firstNonEmptyCLI(v.Provider, clickupProviderSlug), firstNonEmptyCLI(v.ConnectionID, "-"), v.Deleted)
+		return err
+	case IntegrationSyncRepliesView:
+		_, err := fmt.Fprintf(w, "ClickUp Reply Sync: checked=%d updated=%d new_replies=%d\n",
+			v.CheckedCount, v.UpdatedCount, v.NewRepliesCount)
+		return err
 	case IntegrationTestView:
 		return renderHumanIntegrationTest(w, v)
 	case IntegrationHierarchyView:
@@ -2859,7 +2939,9 @@ func renderMarkdownSyncDiffTable(w io.Writer, d SyncDiffSummaryView) error {
 }
 
 func renderCompactIntegrationConnection(w io.Writer, v IntegrationConnectionView) error {
-	_, err := fmt.Fprintf(w, "integration_connection provider=%s enabled=%t has_token=%t hint=%s poll_s=%d team=%s base_url=%s\n",
+	_, err := fmt.Fprintf(w, "integration_connection id=%s name=%q provider=%s enabled=%t has_token=%t hint=%s poll_s=%d team=%s base_url=%s\n",
+		firstNonEmptyCLI(v.ID, "-"),
+		firstNonEmptyCLI(v.DisplayName, "ClickUp"),
 		firstNonEmptyCLI(v.Provider, clickupProviderSlug),
 		v.Enabled,
 		v.HasAPIToken,
@@ -2869,6 +2951,17 @@ func renderCompactIntegrationConnection(w io.Writer, v IntegrationConnectionView
 		firstNonEmptyCLI(v.APIBaseURL, "default"),
 	)
 	return err
+}
+
+func renderCompactIntegrationConnectionsList(w io.Writer, v IntegrationConnectionsListView) error {
+	_, _ = fmt.Fprintf(w, "integration_connections provider=%s count=%d\n",
+		firstNonEmptyCLI(v.Provider, clickupProviderSlug), len(v.Connections))
+	for _, c := range v.Connections {
+		if err := renderCompactIntegrationConnection(w, c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func renderCompactIntegrationTest(w io.Writer, v IntegrationTestView) error {
@@ -2944,9 +3037,9 @@ func renderCompactIntegrationStatus(w io.Writer, v IntegrationStatusView) error 
 
 func renderCompactIntegrationTriggerSync(w io.Writer, v IntegrationTriggerSyncView) error {
 	s := v.Summary
-	_, _ = fmt.Fprintf(w, "integration_sync provider=%s dry_run=%t fetched=%d created=%d updated=%d pushed=%d drifted=%d skipped=%d errors=%d bindings=%d\n",
+	_, _ = fmt.Fprintf(w, "integration_sync provider=%s dry_run=%t fetched=%d created=%d updated=%d pushed=%d drifted=%d skipped=%d errors=%d replies=%d bindings=%d\n",
 		firstNonEmptyCLI(v.Provider, s.Provider, clickupProviderSlug),
-		s.DryRun, s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors, len(v.Bindings),
+		s.DryRun, s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors, s.QuestionRepliesSynced, len(v.Bindings),
 	)
 	for _, it := range s.Items {
 		_, _ = fmt.Fprintf(w, "sync_item action=%s key=%s ext=%s url=%s reason=%q\n",
@@ -2957,7 +3050,7 @@ func renderCompactIntegrationTriggerSync(w io.Writer, v IntegrationTriggerSyncVi
 }
 
 func renderHumanIntegrationConnection(w io.Writer, v IntegrationConnectionView) error {
-	_, _ = fmt.Fprintf(w, "Integration Connection: %s (%s)\n", firstNonEmptyCLI(v.Provider, clickupProviderSlug), v.ID)
+	_, _ = fmt.Fprintf(w, "Integration Connection: %s [%s] (%s)\n", firstNonEmptyCLI(v.DisplayName, "ClickUp"), firstNonEmptyCLI(v.Provider, clickupProviderSlug), v.ID)
 	_, _ = fmt.Fprintf(w, "  Enabled:      %t\n", v.Enabled)
 	_, _ = fmt.Fprintf(w, "  API Token:    configured=%t (%s)\n", v.HasAPIToken, firstNonEmptyCLI(v.APITokenHint, "not set"))
 	_, _ = fmt.Fprintf(w, "  Poll Every:   %ds\n", v.PollIntervalSeconds)
@@ -2974,6 +3067,21 @@ func renderHumanIntegrationConnection(w io.Writer, v IntegrationConnectionView) 
 		_, _ = fmt.Fprintf(w, "  Last Error:   %s\n", singleLine(v.LastError))
 	}
 	return nil
+}
+
+func renderHumanIntegrationConnectionsList(w io.Writer, v IntegrationConnectionsListView) error {
+	if len(v.Connections) == 0 {
+		_, err := fmt.Fprintf(w, "No %s connections configured.\n", firstNonEmptyCLI(v.Provider, clickupProviderSlug))
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ID\tNAME\tPROVIDER\tENABLED\tTOKEN\tPOLL")
+	for _, c := range v.Connections {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%t\t%s\t%ds\n",
+			c.ID, firstNonEmptyCLI(c.DisplayName, "ClickUp"), firstNonEmptyCLI(c.Provider, clickupProviderSlug),
+			c.Enabled, firstNonEmptyCLI(c.APITokenHint, "not set"), c.PollIntervalSeconds)
+	}
+	return tw.Flush()
 }
 
 func renderHumanIntegrationTest(w io.Writer, v IntegrationTestView) error {
@@ -3054,8 +3162,12 @@ func renderHumanIntegrationTriggerSync(w io.Writer, v IntegrationTriggerSyncView
 	if s.DryRun {
 		mode = "DRY-RUN"
 	}
-	_, _ = fmt.Fprintf(w, "ClickUp Sync [%s]: fetched=%d created=%d updated=%d pushed=%d drifted=%d skipped=%d errors=%d\n",
+	_, _ = fmt.Fprintf(w, "ClickUp Sync [%s]: fetched=%d created=%d updated=%d pushed=%d drifted=%d skipped=%d errors=%d",
 		mode, s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors)
+	if s.QuestionRepliesSynced > 0 {
+		_, _ = fmt.Fprintf(w, " replies=%d", s.QuestionRepliesSynced)
+	}
+	_, _ = fmt.Fprintln(w)
 	if len(s.Items) > 0 {
 		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 		_, _ = fmt.Fprintln(tw, "ACTION\tTASK\tEXT ID\tURL\tREASON")
@@ -3136,8 +3248,8 @@ func renderMarkdownIntegrationStatus(w io.Writer, v IntegrationStatusView) error
 func renderMarkdownIntegrationTriggerSync(w io.Writer, v IntegrationTriggerSyncView) error {
 	s := v.Summary
 	_, _ = fmt.Fprintf(w, "## ClickUp Sync (`dry_run=%t`)\n\n", s.DryRun)
-	_, _ = fmt.Fprintf(w, "- **Fetched**: %d | **Created**: %d | **Updated**: %d | **Pushed**: %d | **Drifted**: %d | **Skipped**: %d | **Errors**: %d\n",
-		s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors)
+	_, _ = fmt.Fprintf(w, "- **Fetched**: %d | **Created**: %d | **Updated**: %d | **Pushed**: %d | **Drifted**: %d | **Skipped**: %d | **Errors**: %d | **Replies**: %d\n",
+		s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors, s.QuestionRepliesSynced)
 	return nil
 }
 
