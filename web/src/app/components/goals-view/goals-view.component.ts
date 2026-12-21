@@ -45,6 +45,27 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
                 >
                   {{ summary().totalObjectives }} total
                 </span>
+                @if (store.branchFilter() !== 'all') {
+                  <span
+                    class="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded border border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+                  >
+                    <svg class="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="6" y1="3" x2="6" y2="15" />
+                      <circle cx="18" cy="6" r="3" />
+                      <circle cx="6" cy="18" r="3" />
+                      <path d="M18 9a9 9 0 0 1-9 9" />
+                    </svg>
+                    <span>{{ store.branchFilter() === 'unassigned' ? 'Unassigned (Main)' : store.branchFilter() }}</span>
+                    <button
+                      type="button"
+                      (click)="store.setBranchFilter('all')"
+                      class="ml-0.5 hover:text-zinc-900 dark:hover:text-white"
+                      title="Show all branches"
+                    >
+                      ×
+                    </button>
+                  </span>
+                }
                 @if (summary().activeAgentClaims > 0) {
                   <span
                     class="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5"
@@ -188,24 +209,45 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
             class="rounded-xl border border-dashed border-zinc-300 dark:border-zinc-800 p-10 text-center space-y-3 bg-white/50 dark:bg-zinc-900/30"
           >
             <div class="text-sm font-medium text-zinc-800 dark:text-zinc-200">
-              @if (store.objectivesWithProgress().length === 0) {
+              @if (store.branchFilter() !== 'all' && store.objectivesWithProgress().length === 0) {
+                @if (store.branchFilter() === 'unassigned') {
+                  No unassigned goals or milestones on Main
+                } @else {
+                  No goals assigned to branch "{{ store.branchFilter() }}"
+                }
+              } @else if (store.rawScopedObjectives().length === 0) {
                 No strategic goals or milestones defined yet
               } @else {
                 No goals match the active filter
               }
             </div>
             <p class="text-xs text-zinc-500 max-w-md mx-auto">
-              Define macro-objectives, milestones, or cycles and link backlog/board tasks to watch completion progress in real time.
+              @if (store.branchFilter() !== 'all' && store.objectivesWithProgress().length === 0) {
+                Switch back to all branches to inspect goals from other branches or create a new goal targeting this branch.
+              } @else {
+                Define macro-objectives, milestones, or cycles and link backlog/board tasks to watch completion progress in real time.
+              }
             </p>
-            @if (store.objectivesWithProgress().length === 0) {
-              <button
-                type="button"
-                (click)="openNewObjective.emit()"
-                class="px-4 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium"
-              >
-                + Create First Goal
-              </button>
-            }
+            <div class="flex flex-wrap items-center justify-center gap-2">
+              @if (store.branchFilter() !== 'all') {
+                <button
+                  type="button"
+                  (click)="store.setBranchFilter('all')"
+                  class="px-3.5 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                >
+                  Show all branches
+                </button>
+              }
+              @if (store.objectivesWithProgress().length === 0) {
+                <button
+                  type="button"
+                  (click)="openNewObjective.emit()"
+                  class="px-4 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium"
+                >
+                  + Create First Goal
+                </button>
+              }
+            </div>
           </div>
         }
 
@@ -250,6 +292,21 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
                       >
                         {{ obj.title }}
                       </h3>
+
+                      @if (obj.gitBranch) {
+                        <span
+                          class="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 max-w-[200px]"
+                          [title]="'Git branch: ' + obj.gitBranch"
+                        >
+                          <svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <line x1="6" y1="3" x2="6" y2="15" />
+                            <circle cx="18" cy="6" r="3" />
+                            <circle cx="6" cy="18" r="3" />
+                            <path d="M18 9a9 9 0 0 1-9 9" />
+                          </svg>
+                          <span class="truncate">{{ obj.gitBranch }}</span>
+                        </span>
+                      }
 
                       @if (obj.targetDate) {
                         <span class="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
@@ -299,6 +356,18 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
                       <option value="achieved">Achieved</option>
                       <option value="dropped">Dropped</option>
                     </select>
+
+                    @if (isObjectiveOpen(obj)) {
+                      <button
+                        type="button"
+                        (click)="markPlanReady(obj)"
+                        [disabled]="store.saving()"
+                        class="px-2.5 py-1 rounded-md text-xs border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 font-medium transition-colors"
+                        title="Mark planning complete and emit plan.completed webhook"
+                      >
+                        Mark Plan Ready
+                      </button>
+                    }
 
                     <button
                       type="button"
@@ -458,6 +527,20 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
                             >
                               {{ task.title }}
                             </span>
+                            @if (task.gitBranch && task.gitBranch !== obj.gitBranch) {
+                              <span
+                                class="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 shrink-0 max-w-[140px]"
+                                [title]="'Branch override: ' + task.gitBranch"
+                              >
+                                <svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                  <line x1="6" y1="3" x2="6" y2="15" />
+                                  <circle cx="18" cy="6" r="3" />
+                                  <circle cx="6" cy="18" r="3" />
+                                  <path d="M18 9a9 9 0 0 1-9 9" />
+                                </svg>
+                                <span class="truncate">{{ task.gitBranch }}</span>
+                              </span>
+                            }
                             @if (task.hasMarkdownDoc) {
                               <span
                                 class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-600 dark:text-sky-300 border border-sky-500/30 shrink-0"
@@ -542,6 +625,7 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
 })
 export class GoalsViewComponent {
   readonly store = inject(FlowskStore);
+  protected readonly isObjectiveOpen = isObjectiveOpen;
   readonly statusColumns = CANONICAL_STATUS_COLUMNS;
 
   readonly openNewObjective = output<void>();
@@ -711,6 +795,10 @@ export class GoalsViewComponent {
 
   openQuestionsForObjective(objectiveId: string): number {
     return this.store.openQuestionCountByObjectiveId()[objectiveId] ?? 0;
+  }
+
+  markPlanReady(obj: ObjectiveModel): void {
+    this.store.completeObjectivePlan({ payload: { objectiveId: obj.id } });
   }
 
   formatDate(iso: string): string {

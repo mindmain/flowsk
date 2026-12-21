@@ -88,6 +88,64 @@ import { FlowskStore } from '../../core/store/flowsk.store';
             </select>
           </div>
 
+          <!-- Global Git Branch Selector -->
+          <div class="flex items-center gap-1.5">
+            <span class="text-[11px] font-medium text-zinc-400 dark:text-zinc-500 hidden sm:inline">
+              Branch
+            </span>
+            <div class="relative flex items-center">
+              <svg
+                class="w-3 h-3 absolute left-2 pointer-events-none"
+                [class]="
+                  isConcreteBranchActive()
+                    ? 'text-indigo-600 dark:text-indigo-400'
+                    : 'text-zinc-400 dark:text-zinc-500'
+                "
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="6" y1="3" x2="6" y2="15" />
+                <circle cx="18" cy="6" r="3" />
+                <circle cx="6" cy="18" r="3" />
+                <path d="M18 9a9 9 0 0 1-9 9" />
+              </svg>
+              <select
+                aria-label="Filter by Git branch"
+                [ngModel]="store.branchFilter()"
+                (ngModelChange)="onBranchChange($event)"
+                class="pl-6 pr-2.5 py-1 rounded-md text-xs font-mono border focus:outline-none max-w-[210px] transition-colors"
+                [class]="
+                  isConcreteBranchActive()
+                    ? 'bg-indigo-500/10 border-indigo-500/40 text-indigo-700 dark:text-indigo-300 font-medium focus:border-indigo-500'
+                    : store.branchFilter() === 'unassigned'
+                      ? 'bg-zinc-200/80 dark:bg-zinc-800 border-zinc-300 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 font-medium'
+                      : 'bg-zinc-100 dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:border-zinc-400 dark:focus:border-zinc-600'
+                "
+              >
+                <option value="all">All Branches</option>
+                <option value="unassigned">Unassigned (Main)</option>
+                @for (branch of store.availableBranches(); track branch) {
+                  <option [value]="branch">{{ branch }}</option>
+                }
+              </select>
+            </div>
+            @if (store.branchFilter() !== 'all') {
+              <button
+                type="button"
+                (click)="store.setBranchFilter('all')"
+                class="text-[10px] px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors"
+                title="Reset branch filter to All Branches"
+              >
+                All
+              </button>
+            }
+          </div>
+
           @if (store.scopeTab() === 'archived') {
             <span class="text-xs text-zinc-400">·</span>
             <h1 class="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
@@ -382,7 +440,7 @@ import { FlowskStore } from '../../core/store/flowsk.store';
               type="search"
               [ngModel]="store.searchQuery()"
               (ngModelChange)="store.setSearchQuery($event)"
-              placeholder="Search tasks (e.g. state:in_progress is:md is:claimed ext:CU-123 @actor keyword)..."
+              placeholder="Search tasks (e.g. state:in_progress branch:feat/auth is:md is:claimed ext:CU-123 @actor keyword)..."
               class="w-full px-3 py-1.5 rounded-md text-xs bg-zinc-100/80 dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600"
             />
           </div>
@@ -482,6 +540,11 @@ export class TopbarComponent {
     });
   }
 
+  readonly isConcreteBranchActive = computed<boolean>(() => {
+    const bf = this.store.branchFilter();
+    return bf !== 'all' && bf !== 'unassigned';
+  });
+
   readonly selectedClosedObjective = computed<ObjectiveModel | null>(() => {
     const filterId = this.store.objectiveFilterId();
     if (filterId === 'all') {
@@ -498,6 +561,10 @@ export class TopbarComponent {
 
   onProjectChange(projectId: string): void {
     this.store.selectProject(projectId ? projectId : null);
+  }
+
+  onBranchChange(branch: string): void {
+    this.store.setBranchFilter(branch || 'all');
   }
 
   onProfileSelect(event: Event): void {

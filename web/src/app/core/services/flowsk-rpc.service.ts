@@ -9,6 +9,8 @@ import {
   OrphanResourcesReport,
   ProjectBindingModel,
   ProjectModel,
+  ProjectWebhookConfigModel,
+  ProjectWebhookModel,
   PruneResourcesResult,
   PublishQuestionCommentResultModel,
   PurgeArchivedResult,
@@ -39,6 +41,10 @@ import {
   UiProfileSelectResultModel,
   UiProfilesStateModel,
   UpdateStatusModel,
+  WebhookDeliveryModel,
+  WebhookDeliveryStatus,
+  WebhookEventDescriptorModel,
+  WebhookTestResultModel,
   WorkflowStateModel,
   WorkspaceModel,
 } from '../models/flowsk.models';
@@ -98,6 +104,7 @@ interface RawObjectiveDto {
   title?: string;
   description?: string;
   successCriteria?: string;
+  gitBranch?: string;
   targetDate?: string;
   closedAt?: string;
   updatedAt?: string;
@@ -120,6 +127,7 @@ interface RawTaskDto {
   acceptanceCriteria?: string;
   objectiveId?: string;
   parentTaskId?: string;
+  gitBranch?: string;
   assigneeActorId?: string;
   claimedByActorId?: string;
   claimExpiresAt?: string;
@@ -162,6 +170,7 @@ export interface RawQuestionDto {
   objectiveId?: string;
   taskId?: string;
   taskIds?: string[];
+  gitBranch?: string;
   identifier?: string;
   sequenceNumber?: string | number;
   title?: string;
@@ -444,6 +453,7 @@ export class FlowskRpcService {
     title: string;
     description: string;
     successCriteria?: string;
+    gitBranch?: string;
     targetDate?: string;
   }): Observable<ObjectiveModel> {
     const kindEnum = toObjectiveKindEnum(params.kind);
@@ -458,6 +468,10 @@ export class FlowskRpcService {
       description: params.description,
       successCriteria: params.successCriteria?.trim() ?? '',
     };
+    const trimmedBranch = params.gitBranch?.trim() ?? '';
+    if (trimmedBranch) {
+      body['gitBranch'] = trimmedBranch;
+    }
     const isoTarget = toProtoTimestampIso(params.targetDate);
     if (isoTarget) {
       body['targetDate'] = isoTarget;
@@ -475,6 +489,8 @@ export class FlowskRpcService {
     description?: string;
     successCriteria?: string;
     status?: ObjectiveStatus;
+    gitBranch?: string;
+    clearGitBranch?: boolean;
     targetDate?: string;
     clearTargetDate?: boolean;
   }): Observable<ObjectiveModel> {
@@ -494,6 +510,11 @@ export class FlowskRpcService {
     }
     if (params.status !== undefined) {
       body['status'] = toObjectiveStatusEnum(params.status);
+    }
+    if (params.clearGitBranch || (params.gitBranch !== undefined && params.gitBranch.trim() === '')) {
+      body['clearGitBranch'] = true;
+    } else if (params.gitBranch !== undefined) {
+      body['gitBranch'] = params.gitBranch.trim();
     }
     if (params.clearTargetDate || params.targetDate === '') {
       body['clearTargetDate'] = true;
@@ -531,6 +552,22 @@ export class FlowskRpcService {
         objectiveId,
         terminalStatus: achieved ? 'OBJECTIVE_STATUS_ACHIEVED' : 'OBJECTIVE_STATUS_DROPPED',
         resolutionSummary: achieved ? 'Completed from Flowsk Web UI' : 'Dropped from Flowsk Web UI',
+      })
+      .pipe(map((res) => mapObjective(res.objective)));
+  }
+
+  completeObjectivePlan(
+    workspaceId: string,
+    actorId: string,
+    objectiveId: string,
+    note = '',
+  ): Observable<ObjectiveModel> {
+    return this.http
+      .post<{ objective?: RawObjectiveDto }>('/flowsk.objective.v1.ObjectiveService/CompletePlan', {
+        workspaceId,
+        actorId,
+        objectiveId,
+        note,
       })
       .pipe(map((res) => mapObjective(res.objective)));
   }
@@ -600,6 +637,7 @@ export class FlowskRpcService {
     priority: TaskPriority;
     workflowStateId?: string;
     objectiveId?: string;
+    gitBranch?: string;
   }): Observable<TaskModel> {
     const body: Record<string, unknown> = {
       workspaceId: params.workspaceId,
@@ -617,6 +655,10 @@ export class FlowskRpcService {
     if (params.objectiveId) {
       body['objectiveId'] = params.objectiveId;
     }
+    const trimmedBranch = params.gitBranch?.trim() ?? '';
+    if (trimmedBranch) {
+      body['gitBranch'] = trimmedBranch;
+    }
     return this.http
       .post<{ task?: RawTaskDto }>('/flowsk.task.v1.TaskService/CreateTask', body)
       .pipe(map((res) => mapTask(res.task)));
@@ -633,13 +675,57 @@ export class FlowskRpcService {
     priority?: TaskPriority;
     objectiveId?: string;
     clearObjective?: boolean;
+    gitBranch?: string;
+    clearGitBranch?: boolean;
     externalProvider?: string;
     externalUrl?: string;
     externalStatus?: string;
     acknowledgeExternalDrift?: boolean;
   }): Observable<TaskModel> {
+    const body: Record<string, unknown> = {
+      workspaceId: params.workspaceId,
+      actorId: params.actorId,
+      taskId: params.taskId,
+    };
+    if (params.title !== undefined) {
+      body['title'] = params.title;
+    }
+    if (params.description !== undefined) {
+      body['description'] = params.description;
+    }
+    if (params.acceptanceCriteria !== undefined) {
+      body['acceptanceCriteria'] = params.acceptanceCriteria;
+    }
+    if (params.kind !== undefined) {
+      body['kind'] = params.kind;
+    }
+    if (params.priority !== undefined) {
+      body['priority'] = params.priority;
+    }
+    if (params.clearObjective) {
+      body['clearObjective'] = true;
+    } else if (params.objectiveId !== undefined) {
+      body['objectiveId'] = params.objectiveId;
+    }
+    if (params.clearGitBranch || (params.gitBranch !== undefined && params.gitBranch.trim() === '')) {
+      body['clearGitBranch'] = true;
+    } else if (params.gitBranch !== undefined) {
+      body['gitBranch'] = params.gitBranch.trim();
+    }
+    if (params.externalProvider !== undefined) {
+      body['externalProvider'] = params.externalProvider;
+    }
+    if (params.externalUrl !== undefined) {
+      body['externalUrl'] = params.externalUrl;
+    }
+    if (params.externalStatus !== undefined) {
+      body['externalStatus'] = params.externalStatus;
+    }
+    if (params.acknowledgeExternalDrift !== undefined) {
+      body['acknowledgeExternalDrift'] = params.acknowledgeExternalDrift;
+    }
     return this.http
-      .post<{ task?: RawTaskDto }>('/flowsk.task.v1.TaskService/UpdateTask', params)
+      .post<{ task?: RawTaskDto }>('/flowsk.task.v1.TaskService/UpdateTask', body)
       .pipe(map((res) => mapTask(res.task)));
   }
 
@@ -916,6 +1002,7 @@ export class FlowskRpcService {
     objectiveId?: string;
     taskId?: string;
     taskIds?: readonly string[];
+    gitBranch?: string;
     title: string;
     context?: string;
     priorityRank?: number;
@@ -935,6 +1022,10 @@ export class FlowskRpcService {
       const optObjectiveId = optionalUuid('objectiveId', params.objectiveId);
       if (optObjectiveId) {
         body['objectiveId'] = optObjectiveId;
+      }
+      const trimmedBranch = params.gitBranch?.trim() ?? '';
+      if (trimmedBranch) {
+        body['gitBranch'] = trimmedBranch;
       }
       const normalizedTaskIds: string[] = [];
       const pushTaskId = (raw?: string): void => {
@@ -995,6 +1086,8 @@ export class FlowskRpcService {
     replaceTaskIds?: boolean;
     addTaskIds?: readonly string[];
     removeTaskIds?: readonly string[];
+    gitBranch?: string;
+    clearGitBranch?: boolean;
     answerMode?: QuestionAnswerMode;
     options?: readonly QuestionOptionModel[];
     replaceOptions?: boolean;
@@ -1040,6 +1133,11 @@ export class FlowskRpcService {
       }
       if (params.removeTaskIds && params.removeTaskIds.length > 0) {
         body['removeTaskIds'] = params.removeTaskIds.map((id) => requireUuid('taskId', id));
+      }
+      if (params.clearGitBranch || (params.gitBranch !== undefined && params.gitBranch.trim() === '')) {
+        body['clearGitBranch'] = true;
+      } else if (params.gitBranch !== undefined) {
+        body['gitBranch'] = params.gitBranch.trim();
       }
       if (params.answerMode) {
         body['answerMode'] = toQuestionAnswerModeEnum(params.answerMode);
@@ -1530,6 +1628,332 @@ export class FlowskRpcService {
         );
     });
   }
+
+  getProjectWebhookConfig(workspaceId: string, projectId: string): Observable<ProjectWebhookConfigModel> {
+    return defer(() =>
+      this.http
+        .post<{ config?: RawProjectWebhookConfigDto }>(
+          '/flowsk.webhook.v1.WebhookService/GetProjectWebhookConfig',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            projectId: requireUuid('projectId', projectId),
+          },
+        )
+        .pipe(map((res) => mapWebhookConfig(res.config))),
+    );
+  }
+
+  rotateProjectWebhookToken(workspaceId: string, projectId: string): Observable<ProjectWebhookConfigModel> {
+    return defer(() =>
+      this.http
+        .post<{ config?: RawProjectWebhookConfigDto }>(
+          '/flowsk.webhook.v1.WebhookService/RotateProjectWebhookToken',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            projectId: requireUuid('projectId', projectId),
+          },
+        )
+        .pipe(map((res) => mapWebhookConfig(res.config))),
+    );
+  }
+
+  listWebhookEventCatalog(workspaceId: string): Observable<WebhookEventDescriptorModel[]> {
+    return defer(() =>
+      this.http
+        .post<{ events?: RawWebhookEventDescriptorDto[] }>(
+          '/flowsk.webhook.v1.WebhookService/ListWebhookEventCatalog',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+          },
+        )
+        .pipe(map((res) => (res.events ?? []).map(mapWebhookEventDescriptor))),
+    );
+  }
+
+  listWebhooks(workspaceId: string, projectId?: string): Observable<ProjectWebhookModel[]> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', workspaceId),
+      };
+      const pid = optionalUuid('projectId', projectId);
+      if (pid) {
+        body['projectId'] = pid;
+      }
+      return this.http
+        .post<{ webhooks?: RawProjectWebhookDto[] }>(
+          '/flowsk.webhook.v1.WebhookService/ListWebhooks',
+          body,
+        )
+        .pipe(map((res) => (res.webhooks ?? []).map(mapProjectWebhook)));
+    });
+  }
+
+  createWebhook(params: {
+    workspaceId: string;
+    projectId: string;
+    name: string;
+    targetUrl: string;
+    events: readonly string[];
+    enabled: boolean;
+  }): Observable<{ webhook: ProjectWebhookModel; config: ProjectWebhookConfigModel }> {
+    return defer(() =>
+      this.http
+        .post<{ webhook?: RawProjectWebhookDto; config?: RawProjectWebhookConfigDto }>(
+          '/flowsk.webhook.v1.WebhookService/CreateWebhook',
+          {
+            workspaceId: requireUuid('workspaceId', params.workspaceId),
+            projectId: requireUuid('projectId', params.projectId),
+            name: params.name.trim(),
+            targetUrl: params.targetUrl.trim(),
+            events: [...params.events],
+            enabled: Boolean(params.enabled),
+          },
+        )
+        .pipe(
+          map((res) => ({
+            webhook: mapProjectWebhook(res.webhook),
+            config: mapWebhookConfig(res.config),
+          })),
+        ),
+    );
+  }
+
+  updateWebhook(params: {
+    workspaceId: string;
+    webhookId: string;
+    name?: string;
+    targetUrl?: string;
+    events?: readonly string[];
+    replaceEvents?: boolean;
+    enabled?: boolean;
+  }): Observable<ProjectWebhookModel> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', params.workspaceId),
+        webhookId: requireUuid('webhookId', params.webhookId),
+        replaceEvents: Boolean(params.replaceEvents),
+      };
+      if (params.name !== undefined) {
+        body['name'] = params.name.trim();
+      }
+      if (params.targetUrl !== undefined) {
+        body['targetUrl'] = params.targetUrl.trim();
+      }
+      if (params.replaceEvents) {
+        body['events'] = [...(params.events ?? [])];
+      }
+      if (params.enabled !== undefined) {
+        body['enabled'] = Boolean(params.enabled);
+      }
+      return this.http
+        .post<{ webhook?: RawProjectWebhookDto }>(
+          '/flowsk.webhook.v1.WebhookService/UpdateWebhook',
+          body,
+        )
+        .pipe(map((res) => mapProjectWebhook(res.webhook)));
+    });
+  }
+
+  deleteWebhook(workspaceId: string, webhookId: string): Observable<string> {
+    return defer(() =>
+      this.http
+        .post<{ deletedWebhookId?: string }>(
+          '/flowsk.webhook.v1.WebhookService/DeleteWebhook',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            webhookId: requireUuid('webhookId', webhookId),
+          },
+        )
+        .pipe(map((res) => res.deletedWebhookId ?? webhookId)),
+    );
+  }
+
+  testWebhook(workspaceId: string, webhookId: string): Observable<WebhookTestResultModel> {
+    return defer(() =>
+      this.http
+        .post<{ delivery?: RawWebhookDeliveryDto; webhook?: RawProjectWebhookDto }>(
+          '/flowsk.webhook.v1.WebhookService/TestWebhook',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            webhookId: requireUuid('webhookId', webhookId),
+          },
+        )
+        .pipe(
+          map((res) => ({
+            delivery: mapWebhookDelivery(res.delivery),
+            webhook: mapProjectWebhook(res.webhook),
+          })),
+        ),
+    );
+  }
+
+  listWebhookDeliveries(
+    workspaceId: string,
+    projectId: string,
+    webhookId?: string,
+    limit = 30,
+  ): Observable<WebhookDeliveryModel[]> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', workspaceId),
+        projectId: requireUuid('projectId', projectId),
+        limit: Math.min(Math.max(Math.trunc(limit), 1), 100),
+      };
+      const whId = optionalUuid('webhookId', webhookId);
+      if (whId) {
+        body['webhookId'] = whId;
+      }
+      return this.http
+        .post<{ deliveries?: RawWebhookDeliveryDto[] }>(
+          '/flowsk.webhook.v1.WebhookService/ListWebhookDeliveries',
+          body,
+        )
+        .pipe(map((res) => (res.deliveries ?? []).map(mapWebhookDelivery)));
+    });
+  }
+
+  retryWebhookDelivery(workspaceId: string, deliveryId: string): Observable<WebhookDeliveryModel> {
+    return defer(() =>
+      this.http
+        .post<{ delivery?: RawWebhookDeliveryDto }>(
+          '/flowsk.webhook.v1.WebhookService/RetryWebhookDelivery',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            deliveryId: requireUuid('deliveryId', deliveryId),
+          },
+        )
+        .pipe(map((res) => mapWebhookDelivery(res.delivery))),
+    );
+  }
+}
+
+interface RawProjectWebhookConfigDto {
+  projectId?: string;
+  workspaceId?: string;
+  signingToken?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+interface RawWebhookEventDescriptorDto {
+  eventType?: string;
+  category?: string;
+  label?: string;
+  description?: string;
+  featured?: boolean;
+}
+
+interface RawProjectWebhookDto {
+  id?: string;
+  workspaceId?: string;
+  projectId?: string;
+  name?: string;
+  targetUrl?: string;
+  events?: string[];
+  enabled?: boolean;
+  lastDeliveryStatus?: string;
+  lastHttpStatus?: number;
+  lastDeliveredAt?: string;
+  lastError?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+interface RawWebhookDeliveryDto {
+  id?: string;
+  workspaceId?: string;
+  projectId?: string;
+  webhookId?: string;
+  eventType?: string;
+  resourceType?: string;
+  resourceId?: string;
+  targetUrl?: string;
+  payloadJson?: string;
+  status?: string;
+  attemptCount?: number;
+  maxAttempts?: number;
+  nextAttemptAt?: string;
+  httpStatus?: number;
+  responseExcerpt?: string;
+  errorMessage?: string;
+  durationMs?: string | number;
+  createdAt?: string;
+  updatedAt?: string;
+  deliveredAt?: string;
+}
+
+function mapWebhookConfig(raw?: RawProjectWebhookConfigDto): ProjectWebhookConfigModel {
+  return {
+    projectId: raw?.projectId ?? '',
+    workspaceId: raw?.workspaceId ?? '',
+    signingToken: raw?.signingToken ?? '',
+    createdAt: raw?.createdAt ?? '',
+    updatedAt: raw?.updatedAt ?? '',
+  };
+}
+
+function mapWebhookEventDescriptor(raw?: RawWebhookEventDescriptorDto): WebhookEventDescriptorModel {
+  return {
+    eventType: raw?.eventType ?? '',
+    category: raw?.category ?? 'project',
+    label: raw?.label ?? raw?.eventType ?? '',
+    description: raw?.description ?? '',
+    featured: Boolean(raw?.featured),
+  };
+}
+
+function mapProjectWebhook(raw?: RawProjectWebhookDto): ProjectWebhookModel {
+  return {
+    id: raw?.id ?? '',
+    workspaceId: raw?.workspaceId ?? '',
+    projectId: raw?.projectId ?? '',
+    name: raw?.name ?? '',
+    targetUrl: raw?.targetUrl ?? '',
+    events: [...(raw?.events ?? [])],
+    enabled: Boolean(raw?.enabled),
+    lastDeliveryStatus: raw?.lastDeliveryStatus ?? 'idle',
+    lastHttpStatus: Number(raw?.lastHttpStatus ?? 0),
+    lastDeliveredAt: raw?.lastDeliveredAt || undefined,
+    lastError: raw?.lastError ?? '',
+    createdAt: raw?.createdAt ?? '',
+    updatedAt: raw?.updatedAt ?? '',
+  };
+}
+
+function mapWebhookDelivery(raw?: RawWebhookDeliveryDto): WebhookDeliveryModel {
+  const norm = (raw?.status ?? 'WEBHOOK_DELIVERY_STATUS_PENDING')
+    .replace('WEBHOOK_DELIVERY_STATUS_', '')
+    .toLowerCase();
+  let status: WebhookDeliveryStatus = 'pending';
+  if (norm === 'delivering') {
+    status = 'delivering';
+  } else if (norm === 'succeeded') {
+    status = 'succeeded';
+  } else if (norm === 'failed') {
+    status = 'failed';
+  }
+  return {
+    id: raw?.id ?? '',
+    workspaceId: raw?.workspaceId ?? '',
+    projectId: raw?.projectId ?? '',
+    webhookId: raw?.webhookId ?? '',
+    eventType: raw?.eventType ?? '',
+    resourceType: raw?.resourceType ?? '',
+    resourceId: raw?.resourceId ?? '',
+    targetUrl: raw?.targetUrl ?? '',
+    payloadJson: raw?.payloadJson ?? '',
+    status,
+    attemptCount: Number(raw?.attemptCount ?? 0),
+    maxAttempts: Number(raw?.maxAttempts ?? 4),
+    nextAttemptAt: raw?.nextAttemptAt || undefined,
+    httpStatus: Number(raw?.httpStatus ?? 0),
+    responseExcerpt: raw?.responseExcerpt ?? '',
+    errorMessage: raw?.errorMessage ?? '',
+    durationMs: Number(raw?.durationMs ?? 0),
+    createdAt: raw?.createdAt ?? '',
+    updatedAt: raw?.updatedAt ?? '',
+    deliveredAt: raw?.deliveredAt || undefined,
+  };
 }
 
 function mapWorkspace(raw?: RawWorkspaceDto): WorkspaceModel {
@@ -1670,6 +2094,7 @@ function mapObjective(raw?: RawObjectiveDto): ObjectiveModel {
     title: raw?.title ?? '',
     description: raw?.description ?? '',
     successCriteria: criteria,
+    gitBranch: (raw?.gitBranch ?? '').trim(),
     targetDate: raw?.targetDate,
     closedAt: raw?.closedAt,
     updatedAt: raw?.updatedAt,
@@ -1696,6 +2121,7 @@ function mapTask(raw?: RawTaskDto): TaskModel {
     acceptanceCriteria: raw?.acceptanceCriteria ?? '',
     objectiveId: raw?.objectiveId,
     parentTaskId: raw?.parentTaskId,
+    gitBranch: (raw?.gitBranch ?? '').trim(),
     assigneeActorId: raw?.assigneeActorId,
     claimedByActorId: raw?.claimedByActorId,
     claimExpiresAt: raw?.claimExpiresAt,
@@ -1785,6 +2211,7 @@ export function mapQuestionDto(raw?: RawQuestionDto): QuestionModel {
     objectiveId: raw?.objectiveId || undefined,
     taskId: taskIds[0] || undefined,
     taskIds,
+    gitBranch: (raw?.gitBranch ?? '').trim(),
     identifier: raw?.identifier ?? 'PRJ-Q0',
     sequenceNumber: Number(raw?.sequenceNumber ?? 0),
     title: raw?.title ?? '',

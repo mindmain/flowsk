@@ -62,6 +62,7 @@ export interface RuntimeBootstrapConfig {
   readonly workspaceId?: string;
   readonly workspaceSlug: string;
   readonly projectSlug?: string;
+  readonly gitBranch?: string;
   readonly actorId?: string;
   readonly actorHandle?: string;
   readonly authRequired?: boolean;
@@ -186,6 +187,7 @@ export interface ObjectiveModel {
   readonly title: string;
   readonly description: string;
   readonly successCriteria: readonly string[];
+  readonly gitBranch: string;
   readonly targetDate?: string;
   readonly closedAt?: string;
   readonly updatedAt?: string;
@@ -225,6 +227,7 @@ export interface TaskModel {
   readonly acceptanceCriteria: string;
   readonly objectiveId?: string;
   readonly parentTaskId?: string;
+  readonly gitBranch: string;
   readonly assigneeActorId?: string;
   readonly claimedByActorId?: string;
   readonly claimExpiresAt?: string;
@@ -276,6 +279,7 @@ export interface QuestionModel {
   readonly objectiveId?: string;
   readonly taskId?: string;
   readonly taskIds: readonly string[];
+  readonly gitBranch: string;
   readonly identifier: string;
   readonly sequenceNumber: number;
   readonly title: string;
@@ -511,6 +515,29 @@ export function isObjectiveOpen(obj: Pick<ObjectiveModel, 'status'>): boolean {
   return obj.status !== 'achieved' && obj.status !== 'dropped';
 }
 
+const BASE_GIT_BRANCHES: ReadonlySet<string> = new Set([
+  '',
+  'main',
+  'master',
+  'dev',
+  'develop',
+  'head',
+  'detached',
+]);
+
+/**
+ * Returns true when `branch` is empty or represents a default/base or detached
+ * Git ref (`main`, `master`, `dev`, `develop`, `HEAD`, `detached`), matching
+ * case-insensitively after stripping any leading `refs/heads/` prefix.
+ */
+export function isBaseGitBranch(branch?: string | null): boolean {
+  let cleaned = (branch ?? '').trim();
+  if (cleaned.toLowerCase().startsWith('refs/heads/')) {
+    cleaned = cleaned.slice('refs/heads/'.length).trim();
+  }
+  return BASE_GIT_BRANCHES.has(cleaned.toLowerCase());
+}
+
 /**
  * Formats a compact priority badge (`P1`..`P4`, or `—` when unprioritized) for a question's 0..4 rank.
  */
@@ -735,4 +762,66 @@ export function isSafeHttpUrl(raw?: string | null): boolean {
   } catch {
     return false;
   }
+}
+
+export type WebhookDeliveryStatus = 'pending' | 'delivering' | 'succeeded' | 'failed';
+
+export interface ProjectWebhookConfigModel {
+  readonly projectId: string;
+  readonly workspaceId: string;
+  readonly signingToken: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface WebhookEventDescriptorModel {
+  readonly eventType: string;
+  readonly category: string;
+  readonly label: string;
+  readonly description: string;
+  readonly featured: boolean;
+}
+
+export interface ProjectWebhookModel {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly name: string;
+  readonly targetUrl: string;
+  readonly events: readonly string[];
+  readonly enabled: boolean;
+  readonly lastDeliveryStatus: string;
+  readonly lastHttpStatus: number;
+  readonly lastDeliveredAt?: string;
+  readonly lastError: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface WebhookDeliveryModel {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly webhookId: string;
+  readonly eventType: string;
+  readonly resourceType: string;
+  readonly resourceId: string;
+  readonly targetUrl: string;
+  readonly payloadJson: string;
+  readonly status: WebhookDeliveryStatus;
+  readonly attemptCount: number;
+  readonly maxAttempts: number;
+  readonly nextAttemptAt?: string;
+  readonly httpStatus: number;
+  readonly responseExcerpt: string;
+  readonly errorMessage: string;
+  readonly durationMs: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly deliveredAt?: string;
+}
+
+export interface WebhookTestResultModel {
+  readonly delivery: WebhookDeliveryModel;
+  readonly webhook: ProjectWebhookModel;
 }

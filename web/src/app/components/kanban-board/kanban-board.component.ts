@@ -118,6 +118,28 @@ import { FlowskStore } from '../../core/store/flowsk.store';
                   {{ task.title }}
                 </h3>
 
+                @if (store.effectiveTaskBranch(task); as effBranch) {
+                  <div class="mt-1.5">
+                    <span
+                      class="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border max-w-full"
+                      [class]="
+                        task.gitBranch
+                          ? 'border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                          : 'border-dashed border-indigo-500/30 bg-indigo-500/5 text-indigo-600/85 dark:text-indigo-300/85'
+                      "
+                      [title]="task.gitBranch ? 'Git branch: ' + effBranch : 'Inherited from goal: ' + effBranch"
+                    >
+                      <svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="6" y1="3" x2="6" y2="15" />
+                        <circle cx="18" cy="6" r="3" />
+                        <circle cx="6" cy="18" r="3" />
+                        <path d="M18 9a9 9 0 0 1-9 9" />
+                      </svg>
+                      <span class="truncate">{{ effBranch }}</span>
+                    </span>
+                  </div>
+                }
+
                 <div class="mt-2.5 flex items-center justify-between gap-2 text-[10px] text-zinc-400 dark:text-zinc-500">
                   <span>{{ kindLabel(task) }}</span>
 

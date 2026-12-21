@@ -63,6 +63,25 @@ interface ResolvedTaskRelationView {
               <span class="font-mono text-xs px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300">
                 {{ task.identifier }}
               </span>
+              @if (store.effectiveTaskBranch(task); as effBranch) {
+                <span
+                  class="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded border max-w-[200px]"
+                  [class]="
+                    task.gitBranch
+                      ? 'border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                      : 'border-dashed border-indigo-500/30 bg-indigo-500/5 text-indigo-600/85 dark:text-indigo-300/85'
+                  "
+                  [title]="task.gitBranch ? 'Git branch: ' + effBranch : 'Inherited from goal: ' + effBranch"
+                >
+                  <svg class="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="6" y1="3" x2="6" y2="15" />
+                    <circle cx="18" cy="6" r="3" />
+                    <circle cx="6" cy="18" r="3" />
+                    <path d="M18 9a9 9 0 0 1-9 9" />
+                  </svg>
+                  <span class="truncate">{{ effBranch }}</span>
+                </span>
+              }
               @if (task.externalId) {
                 @if (isSafeHttpUrl(task.externalUrl)) {
                   <a
@@ -340,6 +359,50 @@ interface ResolvedTaskRelationView {
                       <option [value]="obj.id">{{ obj.title }}{{ isObjectiveOpen(obj) ? '' : ' (' + obj.status + ')' }}</option>
                     }
                   </select>
+                </div>
+              </div>
+
+              <!-- Git Branch Assignment -->
+              <div class="space-y-1">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label for="flowsk-drawer-git-branch" class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    Git Branch
+                  </label>
+                  @if (!draftGitBranch().trim() && inheritedObjectiveBranch(); as inheritedBranch) {
+                    <span class="text-[10px] font-mono text-indigo-600/85 dark:text-indigo-300/85">
+                      inherited from goal: {{ inheritedBranch }}
+                    </span>
+                  }
+                </div>
+                <div class="flex items-center gap-2">
+                  <input
+                    id="flowsk-drawer-git-branch"
+                    type="text"
+                    list="flowsk-drawer-branches"
+                    [ngModel]="draftGitBranch()"
+                    (ngModelChange)="onDetailsFieldChange('gitBranch', $event)"
+                    (blur)="saveGitBranchIfChanged(task)"
+                    (keydown.enter)="onGitBranchEnter($event)"
+                    placeholder="Optional (e.g. feat/branch-selector; empty inherits from goal)"
+                    class="flex-1 px-2.5 py-1.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:font-sans placeholder:text-zinc-400 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600"
+                  />
+                  <datalist id="flowsk-drawer-branches">
+                    @for (b of store.availableBranches(); track b) {
+                      <option [value]="b"></option>
+                    }
+                  </datalist>
+                  @if (draftGitBranch().trim().length > 0 || task.gitBranch) {
+                    <button
+                      type="button"
+                      (mousedown)="$event.preventDefault()"
+                      (click)="clearGitBranch(task)"
+                      [disabled]="store.saving()"
+                      class="px-2.5 py-1.5 rounded-md text-[11px] border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900 disabled:opacity-50 shrink-0 transition-colors"
+                      title="Clear branch override"
+                    >
+                      Clear
+                    </button>
+                  }
                 </div>
               </div>
 
@@ -727,6 +790,7 @@ export class TaskDrawerComponent {
   readonly draftPriority = signal<TaskPriority>('TASK_PRIORITY_MEDIUM');
   readonly draftKind = signal<TaskKind>('TASK_KIND_FEATURE');
   readonly draftObjectiveId = signal<string>('');
+  readonly draftGitBranch = signal<string>('');
   readonly draftMarkdown = signal<string>('');
 
   readonly commentKind = signal<string>('TASK_COMMENT_KIND_COMMENT');
@@ -750,6 +814,18 @@ export class TaskDrawerComponent {
     return this.store
       .objectives()
       .filter((o) => o.projectId === task.projectId && (isObjectiveOpen(o) || o.id === task.objectiveId));
+  });
+
+  readonly inheritedObjectiveBranch = computed<string>(() => {
+    const task = this.store.selectedTask();
+    if (!task) {
+      return '';
+    }
+    const oid = this.draftObjectiveId() || task.objectiveId || '';
+    if (!oid) {
+      return '';
+    }
+    return (this.store.objectiveMapById()[oid]?.gitBranch ?? '').trim();
   });
 
   readonly resolvedRelations = computed<readonly ResolvedTaskRelationView[]>(() => {
@@ -831,6 +907,7 @@ export class TaskDrawerComponent {
         this.draftPriority.set(t.priority);
         this.draftKind.set(t.kind);
         this.draftObjectiveId.set(t.objectiveId ?? '');
+        this.draftGitBranch.set(t.gitBranch ?? '');
         this.draftMarkdown.set(md);
         return;
       }
@@ -842,6 +919,7 @@ export class TaskDrawerComponent {
         this.draftPriority.set(t.priority);
         this.draftKind.set(t.kind);
         this.draftObjectiveId.set(t.objectiveId ?? '');
+        this.draftGitBranch.set(t.gitBranch ?? '');
       }
 
       if (!mdLoading && !untracked(() => this.markdownDirty())) {
@@ -853,7 +931,10 @@ export class TaskDrawerComponent {
     });
   }
 
-  onDetailsFieldChange(field: 'title' | 'description' | 'acceptance' | 'objectiveId', value: string): void {
+  onDetailsFieldChange(
+    field: 'title' | 'description' | 'acceptance' | 'objectiveId' | 'gitBranch',
+    value: string,
+  ): void {
     this.detailsDirty.set(true);
     switch (field) {
       case 'title':
@@ -868,7 +949,65 @@ export class TaskDrawerComponent {
       case 'objectiveId':
         this.draftObjectiveId.set(value);
         break;
+      case 'gitBranch':
+        this.draftGitBranch.set(value);
+        break;
     }
+  }
+
+  onGitBranchEnter(event: Event): void {
+    event.preventDefault();
+    (event.target as HTMLInputElement | null)?.blur();
+  }
+
+  saveGitBranchIfChanged(task: TaskModel): void {
+    const nextBranch = this.draftGitBranch().trim();
+    const currentBranch = (task.gitBranch ?? '').trim();
+    if (nextBranch === currentBranch || this.store.saving()) {
+      return;
+    }
+    this.persistGitBranch(task, nextBranch);
+  }
+
+  clearGitBranch(task: TaskModel): void {
+    this.draftGitBranch.set('');
+    if (!(task.gitBranch ?? '').trim() || this.store.saving()) {
+      const otherChanged = this.hasNonBranchEdits(task);
+      this.detailsDirty.set(otherChanged);
+      return;
+    }
+    this.persistGitBranch(task, '');
+  }
+
+  private hasNonBranchEdits(task: TaskModel): boolean {
+    return (
+      this.draftTitle().trim() !== task.title ||
+      this.draftDescription() !== task.description ||
+      this.draftAcceptance() !== task.acceptanceCriteria ||
+      this.draftPriority() !== task.priority ||
+      this.draftKind() !== task.kind ||
+      this.draftObjectiveId() !== (task.objectiveId ?? '')
+    );
+  }
+
+  private persistGitBranch(task: TaskModel, nextBranch: string): void {
+    this.store.updateTaskDetails({
+      payload: {
+        taskId: task.id,
+        title: task.title,
+        description: task.description,
+        acceptanceCriteria: task.acceptanceCriteria,
+        kind: task.kind,
+        priority: task.priority,
+        objectiveId: task.objectiveId ?? '',
+        gitBranch: nextBranch || undefined,
+        clearGitBranch: !nextBranch,
+      },
+      onSuccess: (updated) => {
+        this.draftGitBranch.set(updated.gitBranch ?? '');
+        this.detailsDirty.set(this.hasNonBranchEdits(updated));
+      },
+    });
   }
 
   onPriorityChange(priority: TaskPriority): void {
@@ -954,6 +1093,7 @@ export class TaskDrawerComponent {
   saveOverview(taskId: string): void {
     const title = this.draftTitle().trim();
     if (!title) return;
+    const trimmedBranch = this.draftGitBranch().trim();
     this.store.updateTaskDetails({
       payload: {
         taskId,
@@ -963,6 +1103,8 @@ export class TaskDrawerComponent {
         kind: this.draftKind(),
         priority: this.draftPriority(),
         objectiveId: this.draftObjectiveId(),
+        gitBranch: trimmedBranch || undefined,
+        clearGitBranch: !trimmedBranch,
       },
       onSuccess: (updated) => {
         this.detailsDirty.set(false);
@@ -972,6 +1114,7 @@ export class TaskDrawerComponent {
         this.draftPriority.set(updated.priority);
         this.draftKind.set(updated.kind);
         this.draftObjectiveId.set(updated.objectiveId ?? '');
+        this.draftGitBranch.set(updated.gitBranch ?? '');
       },
     });
   }

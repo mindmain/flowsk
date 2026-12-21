@@ -18,6 +18,8 @@ import {
   ProjectHierarchyNode,
   ProjectModel,
   ProjectTaskCounts,
+  ProjectWebhookConfigModel,
+  ProjectWebhookModel,
   TrackerConnectionModel,
   TrackerHierarchyModel,
   TrackerProjectBindingModel,
@@ -44,9 +46,13 @@ import {
   UiProfileSummaryModel,
   UpdateStatusModel,
   ViewMode,
+  WebhookDeliveryModel,
+  WebhookEventDescriptorModel,
+  WebhookTestResultModel,
   WorkflowStateModel,
   WorkspaceModel,
   formatSignalAge,
+  isBaseGitBranch,
   isObjectiveOpen,
   isTaskLeaseActive,
   isTaskSignalGlowing,
@@ -111,6 +117,7 @@ export interface FlowskState {
   readonly searchQuery: string;
   readonly statusFilter: TaskStatus | 'all';
   readonly priorityFilter: TaskPriority | 'all';
+  readonly branchFilter: string;
   readonly objectiveFilterId: string | 'all';
   readonly questionObjectiveFilterId: string | 'all';
   readonly includeCompletedOnBoard: boolean;
@@ -142,6 +149,16 @@ export interface FlowskState {
   readonly trackerTestResult: TrackerTestResultModel | null;
   readonly lastTrackerSyncResult: TrackerSyncSummaryModel | null;
   readonly trackerError: string | null;
+
+  readonly webhookEventCatalog: readonly WebhookEventDescriptorModel[];
+  readonly webhookConfigsByProject: Readonly<Record<string, ProjectWebhookConfigModel>>;
+  readonly webhooks: readonly ProjectWebhookModel[];
+  readonly webhookDeliveries: readonly WebhookDeliveryModel[];
+  readonly webhookLoading: boolean;
+  readonly webhookSaving: boolean;
+  readonly webhookTestingId: string | null;
+  readonly webhookRetryingId: string | null;
+  readonly webhookError: string | null;
 }
 
 const EMPTY_ORPHAN_REPORT: OrphanResourcesReport = {
@@ -197,6 +214,7 @@ const INITIAL_STATE: FlowskState = {
   searchQuery: '',
   statusFilter: 'all',
   priorityFilter: 'all',
+  branchFilter: 'all',
   objectiveFilterId: 'all',
   questionObjectiveFilterId: 'all',
   includeCompletedOnBoard: true,
@@ -227,6 +245,16 @@ const INITIAL_STATE: FlowskState = {
   trackerTestResult: null,
   lastTrackerSyncResult: null,
   trackerError: null,
+
+  webhookEventCatalog: [],
+  webhookConfigsByProject: {},
+  webhooks: [],
+  webhookDeliveries: [],
+  webhookLoading: false,
+  webhookSaving: false,
+  webhookTestingId: null,
+  webhookRetryingId: null,
+  webhookError: null,
 };
 
 function isUnauthorizedError(err: unknown): boolean {
@@ -349,7 +377,7 @@ export const FlowskStore = signalStore(
       return map;
     });
 
-    const scopedObjectives = computed(() => {
+    const rawScopedObjectives = computed(() => {
       const pid = store.activeProjectId();
       const visibleIds = new Set(visibleProjects().map((p) => p.id));
       return store.objectives().filter((o) => {
@@ -360,6 +388,11 @@ export const FlowskStore = signalStore(
       });
     });
 
+    const scopedObjectives = computed(() => {
+      const bf = store.branchFilter();
+      return rawScopedObjectives().filter((o) => matchesBranchFilterValue(o.gitBranch, bf));
+    });
+
     const openScopedObjectives = computed(() => scopedObjectives().filter(isObjectiveOpen));
 
     const closedObjectivesCount = computed(
@@ -368,7 +401,7 @@ export const FlowskStore = signalStore(
 
     const activeObjectivesCount = computed(() => openScopedObjectives().length);
 
-    const scopedQuestions = computed(() => {
+    const rawScopedQuestions = computed(() => {
       const pid = store.activeProjectId();
       const visibleIds = new Set(visibleProjects().map((p) => p.id));
       return store.questions().filter((q) => {
@@ -377,6 +410,13 @@ export const FlowskStore = signalStore(
         }
         return visibleIds.has(q.projectId);
       });
+    });
+
+    const scopedQuestions = computed(() => {
+      const bf = store.branchFilter();
+      const objs = objectiveMapById();
+      const tasks = taskMapById();
+      return rawScopedQuestions().filter((q) => matchesQuestionBranchFilter(q, bf, objs, tasks));
     });
 
     const openQuestionsCount = computed(
@@ -442,13 +482,59 @@ export const FlowskStore = signalStore(
       store.workspaceTasks().filter((t) => t.status === 'archived').length,
     );
 
+    const availableBranches = computed<readonly string[]>(() => {
+      const pid = store.activeProjectId();
+      const showArch = store.showArchivedProjects();
+      const byProj = projectMapById();
+      const branchSet = new Set<string>();
+
+      for (const o of rawScopedObjectives()) {
+        const b = o.gitBranch.trim();
+        if (b) {
+          branchSet.add(b);
+        }
+      }
+      for (const t of store.workspaceTasks()) {
+        if (!isTaskInVisibleProjectScope(t, pid, showArch, byProj)) {
+          continue;
+        }
+        if (store.scopeTab() !== 'archived' && t.status === 'archived') {
+          continue;
+        }
+        const b = t.gitBranch.trim();
+        if (b) {
+          branchSet.add(b);
+        }
+      }
+      for (const q of rawScopedQuestions()) {
+        const b = q.gitBranch.trim();
+        if (b) {
+          branchSet.add(b);
+        }
+      }
+
+      const activeFilter = store.branchFilter().trim();
+      if (activeFilter && activeFilter !== 'all' && activeFilter !== 'unassigned') {
+        branchSet.add(activeFilter);
+      }
+
+      return Array.from(branchSet).sort((a, b) => a.localeCompare(b));
+    });
+
     const projectBacklogCount = computed(() => {
       const pid = store.activeProjectId();
       const showArch = store.showArchivedProjects();
       const byProj = projectMapById();
+      const objs = objectiveMapById();
+      const bf = store.branchFilter();
       return store
         .workspaceTasks()
-        .filter((t) => isTaskInVisibleProjectScope(t, pid, showArch, byProj) && t.status === 'backlog')
+        .filter(
+          (t) =>
+            isTaskInVisibleProjectScope(t, pid, showArch, byProj) &&
+            t.status === 'backlog' &&
+            matchesBranchFilterValue(resolveEffectiveTaskBranch(t, objs), bf),
+        )
         .length;
     });
 
@@ -456,14 +542,18 @@ export const FlowskStore = signalStore(
       const pid = store.activeProjectId();
       const showArch = store.showArchivedProjects();
       const byProj = projectMapById();
+      const objs = objectiveMapById();
+      const bf = store.branchFilter();
       return store
         .workspaceTasks()
         .filter(
           (t) =>
             isTaskInVisibleProjectScope(t, pid, showArch, byProj) &&
             t.status !== 'archived' &&
-            t.status !== 'cancelled',
-        ).length;
+            t.status !== 'cancelled' &&
+            matchesBranchFilterValue(resolveEffectiveTaskBranch(t, objs), bf),
+        )
+        .length;
     });
 
     const filteredTasks = computed(() => {
@@ -473,6 +563,8 @@ export const FlowskStore = signalStore(
       const stFilter = store.statusFilter();
       const prioFilter = store.priorityFilter();
       const objFilter = store.objectiveFilterId();
+      const bf = store.branchFilter();
+      const overrideBranchFilter = query.length > 0 && hasBranchSearchQualifier(query);
       const showClosedPhases = store.showClosedPhasesOnBoard();
       const actors = actorMapById();
       const objs = objectiveMapById();
@@ -505,6 +597,9 @@ export const FlowskStore = signalStore(
             return false;
           }
           if (objFilter !== 'all' && t.objectiveId !== objFilter) {
+            return false;
+          }
+          if (!overrideBranchFilter && !matchesBranchFilterValue(resolveEffectiveTaskBranch(t, objs), bf)) {
             return false;
           }
 
@@ -806,6 +901,10 @@ export const FlowskStore = signalStore(
       return profiles.find((p) => p.active) ?? null;
     });
 
+    const enabledWebhooksCount = computed<number>(
+      () => store.webhooks().filter((w) => w.enabled).length,
+    );
+
     return {
       visibleProjects,
       activeProject,
@@ -813,14 +912,17 @@ export const FlowskStore = signalStore(
       projectMapById,
       objectiveMapById,
       taskMapById,
+      rawScopedObjectives,
       scopedObjectives,
       openScopedObjectives,
       closedObjectivesCount,
       activeObjectivesCount,
+      rawScopedQuestions,
       scopedQuestions,
       openQuestionsCount,
       openQuestionCountByObjectiveId,
       openQuestionCountByTaskId,
+      availableBranches,
       projectCountsById,
       projectTree,
       flatProjectHierarchy,
@@ -839,6 +941,7 @@ export const FlowskStore = signalStore(
       selectedTask,
       showUpdateBanner,
       activeUiProfile,
+      enabledWebhooksCount,
     };
   }),
   withMethods((store) => {
@@ -849,6 +952,7 @@ export const FlowskStore = signalStore(
 
     let pendingStreamSync = false;
     let pendingStreamEvent: LiveStreamEventModel | null = null;
+    let initialBranchApplied = false;
 
     const applyThemeToDocument = (dark: boolean): void => {
       if (!isPlatformBrowser(platformId)) {
@@ -906,6 +1010,15 @@ export const FlowskStore = signalStore(
       trackerSyncing: false,
       trackerSyncingReplies: false,
       trackerPublishingQuestionId: null,
+      webhookEventCatalog: [],
+      webhookConfigsByProject: {},
+      webhooks: [],
+      webhookDeliveries: [],
+      webhookLoading: false,
+      webhookSaving: false,
+      webhookTestingId: null,
+      webhookRetryingId: null,
+      webhookError: null,
     });
 
     const connectLiveStream = rxMethod<{ workspaceId: string; actorHandle: string; enabled: boolean }>(
@@ -1045,6 +1158,7 @@ export const FlowskStore = signalStore(
                 });
                 if (store.scopeTab() === 'settings') {
                   loadTrackerSettings({ preserveError: true });
+                  loadWorkspaceWebhooks({ preserveError: true, silent: true });
                 }
               },
               error: (err: unknown) => {
@@ -1245,6 +1359,12 @@ export const FlowskStore = signalStore(
             }),
             tapResponse({
               next: (res) => {
+                const rawBootBranch = stripRefsHeads(res.boot.gitBranch);
+                const nextBranchFilter =
+                  !initialBranchApplied && rawBootBranch && !isBaseGitBranch(rawBootBranch)
+                    ? rawBootBranch
+                    : store.branchFilter();
+                initialBranchApplied = true;
                 patchState(store, {
                   initialized: true,
                   loading: false,
@@ -1263,6 +1383,7 @@ export const FlowskStore = signalStore(
                   projectBindings: res.bindings,
                   openedFromBoundFolder: res.openedFromBoundFolder,
                   activeProjectId: res.chosenId,
+                  branchFilter: nextBranchFilter,
                   workflowStates: res.states,
                   objectives: res.objectives,
                   workspaceTasks: res.tasks,
@@ -1277,6 +1398,7 @@ export const FlowskStore = signalStore(
                 loadUpdateStatus();
                 loadUiProfiles();
                 loadTrackerSettings();
+                loadWorkspaceWebhooks({ silent: true });
               },
               error: (err: unknown) => {
                 if (!handlePotentialAuthError(err)) {
@@ -1397,6 +1519,16 @@ export const FlowskStore = signalStore(
                   trackerError: null,
                   trackerSyncingReplies: false,
                   trackerPublishingQuestionId: null,
+                  webhookEventCatalog: [],
+                  webhookConfigsByProject: {},
+                  webhooks: [],
+                  webhookDeliveries: [],
+                  webhookLoading: false,
+                  webhookSaving: false,
+                  webhookTestingId: null,
+                  webhookRetryingId: null,
+                  webhookError: null,
+                  branchFilter: 'all',
                   objectiveFilterId: 'all',
                   questionObjectiveFilterId: 'all',
                   toastMessage: res.persisted
@@ -1715,7 +1847,9 @@ export const FlowskStore = signalStore(
                   saving: false,
                   projects: updatedList,
                   activeProjectId: nextActive,
-                  ...(projectChanged ? { questionObjectiveFilterId: 'all' as const } : {}),
+                  ...(projectChanged
+                    ? { branchFilter: 'all', questionObjectiveFilterId: 'all' as const }
+                    : {}),
                   toastMessage: `Project ${archived.keyPrefix} archived`,
                 });
                 flushPendingStreamSync();
@@ -1810,6 +1944,7 @@ export const FlowskStore = signalStore(
           status?: ObjectiveStatus;
           description: string;
           successCriteria?: string;
+          gitBranch?: string;
           targetDate?: string;
         },
         ObjectiveModel
@@ -1830,6 +1965,7 @@ export const FlowskStore = signalStore(
               title: payload.title.trim(),
               description: payload.description.trim(),
               successCriteria: payload.successCriteria?.trim(),
+              gitBranch: payload.gitBranch?.trim() || undefined,
               targetDate: payload.targetDate?.trim(),
             })
             .pipe(
@@ -1865,6 +2001,8 @@ export const FlowskStore = signalStore(
           description?: string;
           successCriteria?: string;
           status?: ObjectiveStatus;
+          gitBranch?: string;
+          clearGitBranch?: boolean;
           targetDate?: string;
           clearTargetDate?: boolean;
         },
@@ -1875,6 +2013,9 @@ export const FlowskStore = signalStore(
         concatMap(({ payload, onSuccess, onError }) => {
           patchState(store, { saving: true, errorBanner: null });
           const shouldClearDate = Boolean(payload.clearTargetDate) || payload.targetDate === '';
+          const shouldClearBranch =
+            Boolean(payload.clearGitBranch) ||
+            (payload.gitBranch !== undefined && payload.gitBranch.trim() === '');
           return rpc
             .updateObjective({
               workspaceId: store.workspaceId(),
@@ -1884,6 +2025,8 @@ export const FlowskStore = signalStore(
               description: payload.description,
               successCriteria: payload.successCriteria,
               status: payload.status,
+              gitBranch: shouldClearBranch ? undefined : payload.gitBranch?.trim(),
+              clearGitBranch: shouldClearBranch,
               targetDate: shouldClearDate ? '' : payload.targetDate,
               clearTargetDate: shouldClearDate,
             })
@@ -1937,6 +2080,39 @@ export const FlowskStore = signalStore(
               },
             }),
           );
+        }),
+      ),
+    );
+
+    const completeObjectivePlan = rxMethod<
+      UiActionPayload<{ objectiveId: string; note?: string }, ObjectiveModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          patchState(store, { saving: true, errorBanner: null });
+          return rpc
+            .completeObjectivePlan(store.workspaceId(), store.actorId(), payload.objectiveId, payload.note ?? '')
+            .pipe(
+              tapResponse({
+                next: (updated) => {
+                  patchState(store, {
+                    saving: false,
+                    objectives: store.objectives().map((o) => (o.id === updated.id ? updated : o)),
+                    toastMessage: `Plan marked ready for '${updated.title}' (plan.completed emitted)`,
+                  });
+                  flushPendingStreamSync();
+                  onSuccess?.(updated);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, { saving: false, errorBanner: msg });
+                    flushPendingStreamSync();
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
         }),
       ),
     );
@@ -2034,6 +2210,7 @@ export const FlowskStore = signalStore(
           priority: TaskPriority;
           initialStatus: TaskStatus;
           objectiveId?: string;
+          gitBranch?: string;
           markdownDoc?: string;
         },
         TaskModel
@@ -2070,6 +2247,7 @@ export const FlowskStore = signalStore(
                 priority: payload.priority,
                 workflowStateId: stateId ?? undefined,
                 objectiveId: payload.objectiveId || undefined,
+                gitBranch: payload.gitBranch?.trim() || undefined,
               }),
             ),
             switchMap((created) => {
@@ -2126,6 +2304,8 @@ export const FlowskStore = signalStore(
           kind: TaskKind;
           priority: TaskPriority;
           objectiveId: string;
+          gitBranch?: string;
+          clearGitBranch?: boolean;
         },
         TaskModel
       >
@@ -2133,6 +2313,9 @@ export const FlowskStore = signalStore(
       pipe(
         concatMap(({ payload, onSuccess, onError }) => {
           patchState(store, { saving: true, errorBanner: null });
+          const shouldClearBranch =
+            Boolean(payload.clearGitBranch) ||
+            (payload.gitBranch !== undefined && payload.gitBranch.trim() === '');
           return rpc
             .updateTask({
               workspaceId: store.workspaceId(),
@@ -2145,6 +2328,8 @@ export const FlowskStore = signalStore(
               priority: payload.priority,
               objectiveId: payload.objectiveId || undefined,
               clearObjective: !payload.objectiveId,
+              gitBranch: shouldClearBranch ? undefined : payload.gitBranch?.trim(),
+              clearGitBranch: shouldClearBranch,
             })
             .pipe(
               tapResponse({
@@ -2420,6 +2605,7 @@ export const FlowskStore = signalStore(
           objectiveId?: string;
           taskId?: string;
           taskIds?: readonly string[];
+          gitBranch?: string;
           title: string;
           context?: string;
           priorityRank?: number;
@@ -2457,6 +2643,7 @@ export const FlowskStore = signalStore(
               objectiveId: payload.objectiveId || undefined,
               taskId: payload.taskId || undefined,
               taskIds: payload.taskIds,
+              gitBranch: payload.gitBranch?.trim() || undefined,
               title: payload.title.trim(),
               context: payload.context ?? '',
               priorityRank: payload.priorityRank,
@@ -2505,6 +2692,8 @@ export const FlowskStore = signalStore(
           replaceTaskIds?: boolean;
           addTaskIds?: readonly string[];
           removeTaskIds?: readonly string[];
+          gitBranch?: string;
+          clearGitBranch?: boolean;
           answerMode?: QuestionAnswerMode;
           options?: readonly QuestionOptionModel[];
           replaceOptions?: boolean;
@@ -3317,6 +3506,360 @@ export const FlowskStore = signalStore(
       ),
     );
 
+    const loadWebhookCatalog = rxMethod<void>(
+      pipe(
+        switchMap(() => {
+          const wsId = store.workspaceId();
+          if (!wsId || store.authRequired()) {
+            return EMPTY;
+          }
+          return rpc.listWebhookEventCatalog(wsId).pipe(
+            tapResponse({
+              next: (events) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, { webhookEventCatalog: events });
+                }
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err) && store.workspaceId() === wsId) {
+                  patchState(store, { webhookError: extractErrorMessage(err) });
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const loadWorkspaceWebhooks = rxMethod<void | { preserveError?: boolean; silent?: boolean }>(
+      pipe(
+        switchMap((opts) => {
+          const wsId = store.workspaceId();
+          if (!wsId || store.authRequired()) {
+            return EMPTY;
+          }
+          const preserveError = opts?.preserveError ?? false;
+          const silent = opts?.silent ?? false;
+          if (!silent) {
+            patchState(store, {
+              webhookLoading: true,
+              ...(preserveError ? {} : { webhookError: null }),
+            });
+          }
+          return rpc.listWebhooks(wsId).pipe(
+            tapResponse({
+              next: (webhooks) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, {
+                    webhooks,
+                    ...(silent ? {} : { webhookLoading: false }),
+                  });
+                }
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err) && store.workspaceId() === wsId) {
+                  patchState(store, {
+                    ...(silent ? {} : { webhookLoading: false }),
+                    ...(silent || (preserveError && store.webhookError())
+                      ? {}
+                      : { webhookError: extractErrorMessage(err) }),
+                  });
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const loadProjectWebhookConfig = rxMethod<{ projectId: string }>(
+      pipe(
+        switchMap(({ projectId }) => {
+          const wsId = store.workspaceId();
+          const pid = projectId.trim();
+          if (!wsId || !pid || store.authRequired()) {
+            return EMPTY;
+          }
+          return rpc.getProjectWebhookConfig(wsId, pid).pipe(
+            tapResponse({
+              next: (cfg) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, {
+                    webhookConfigsByProject: {
+                      ...store.webhookConfigsByProject(),
+                      [pid]: cfg,
+                    },
+                  });
+                }
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err) && store.workspaceId() === wsId) {
+                  patchState(store, { webhookError: extractErrorMessage(err) });
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const rotateProjectWebhookToken = rxMethod<
+      UiActionPayload<{ projectId: string }, ProjectWebhookConfigModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          patchState(store, { webhookSaving: true, webhookError: null });
+          return rpc.rotateProjectWebhookToken(wsId, payload.projectId).pipe(
+            tapResponse({
+              next: (cfg) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, {
+                    webhookSaving: false,
+                    webhookConfigsByProject: {
+                      ...store.webhookConfigsByProject(),
+                      [payload.projectId]: cfg,
+                    },
+                    toastMessage: 'Project webhook token regenerated',
+                  });
+                }
+                onSuccess?.(cfg);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { webhookSaving: false, webhookError: msg });
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const loadWebhookDeliveries = rxMethod<{ projectId: string; webhookId?: string; limit?: number }>(
+      pipe(
+        switchMap(({ projectId, webhookId, limit }) => {
+          const wsId = store.workspaceId();
+          const pid = projectId.trim();
+          if (!wsId || !pid || store.authRequired()) {
+            return EMPTY;
+          }
+          return rpc.listWebhookDeliveries(wsId, pid, webhookId, limit ?? 30).pipe(
+            tapResponse({
+              next: (deliveries) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, { webhookDeliveries: deliveries });
+                }
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err) && store.workspaceId() === wsId) {
+                  patchState(store, { webhookError: extractErrorMessage(err) });
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const createProjectWebhook = rxMethod<
+      UiActionPayload<
+        {
+          projectId: string;
+          name: string;
+          targetUrl: string;
+          events: readonly string[];
+          enabled: boolean;
+        },
+        { webhook: ProjectWebhookModel; config: ProjectWebhookConfigModel }
+      >
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          patchState(store, { webhookSaving: true, webhookError: null });
+          return rpc.createWebhook({ workspaceId: wsId, ...payload }).pipe(
+            tapResponse({
+              next: (res) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, {
+                    webhookSaving: false,
+                    webhooks: [...store.webhooks(), res.webhook],
+                    webhookConfigsByProject: {
+                      ...store.webhookConfigsByProject(),
+                      [payload.projectId]: res.config,
+                    },
+                    toastMessage: `Webhook "${res.webhook.name || res.webhook.targetUrl}" created`,
+                  });
+                }
+                onSuccess?.(res);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { webhookSaving: false, webhookError: msg });
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const updateProjectWebhook = rxMethod<
+      UiActionPayload<
+        {
+          webhookId: string;
+          name?: string;
+          targetUrl?: string;
+          events?: readonly string[];
+          replaceEvents?: boolean;
+          enabled?: boolean;
+        },
+        ProjectWebhookModel
+      >
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          patchState(store, { webhookSaving: true, webhookError: null });
+          return rpc.updateWebhook({ workspaceId: wsId, ...payload }).pipe(
+            tapResponse({
+              next: (updated) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, {
+                    webhookSaving: false,
+                    webhooks: store.webhooks().map((w) => (w.id === updated.id ? updated : w)),
+                    toastMessage: `Webhook "${updated.name || updated.targetUrl}" updated`,
+                  });
+                }
+                onSuccess?.(updated);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { webhookSaving: false, webhookError: msg });
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const deleteProjectWebhook = rxMethod<UiActionPayload<{ webhookId: string }, string>>(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          patchState(store, { webhookSaving: true, webhookError: null });
+          return rpc.deleteWebhook(wsId, payload.webhookId).pipe(
+            tapResponse({
+              next: (deletedId) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, {
+                    webhookSaving: false,
+                    webhooks: store.webhooks().filter((w) => w.id !== deletedId),
+                    webhookDeliveries: store.webhookDeliveries().filter((d) => d.webhookId !== deletedId),
+                    toastMessage: 'Webhook deleted',
+                  });
+                }
+                onSuccess?.(deletedId);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { webhookSaving: false, webhookError: msg });
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const testProjectWebhook = rxMethod<
+      UiActionPayload<{ webhookId: string }, WebhookTestResultModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          patchState(store, { webhookTestingId: payload.webhookId, webhookError: null });
+          return rpc.testWebhook(wsId, payload.webhookId).pipe(
+            tapResponse({
+              next: (res) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, {
+                    webhookTestingId: null,
+                    webhooks: store.webhooks().map((w) => (w.id === res.webhook.id ? res.webhook : w)),
+                    webhookDeliveries: [
+                      res.delivery,
+                      ...store.webhookDeliveries().filter((d) => d.id !== res.delivery.id),
+                    ].slice(0, 100),
+                    toastMessage:
+                      res.delivery.status === 'succeeded'
+                        ? `Test delivery succeeded (HTTP ${res.delivery.httpStatus})`
+                        : `Test delivery failed (${res.delivery.errorMessage || `HTTP ${res.delivery.httpStatus}`})`,
+                  });
+                }
+                onSuccess?.(res);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { webhookTestingId: null, webhookError: msg });
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
+    const retryWebhookDelivery = rxMethod<
+      UiActionPayload<{ deliveryId: string; projectId: string; webhookFilterId?: string }, WebhookDeliveryModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          patchState(store, { webhookRetryingId: payload.deliveryId, webhookError: null });
+          return rpc.retryWebhookDelivery(wsId, payload.deliveryId).pipe(
+            tapResponse({
+              next: (retried) => {
+                if (store.workspaceId() === wsId) {
+                  patchState(store, {
+                    webhookRetryingId: null,
+                    webhookDeliveries: store
+                      .webhookDeliveries()
+                      .map((d) => (d.id === retried.id ? retried : d)),
+                    toastMessage: 'Webhook delivery queued for retry',
+                  });
+                  loadWebhookDeliveries({
+                    projectId: payload.projectId,
+                    webhookId: payload.webhookFilterId,
+                    limit: 30,
+                  });
+                }
+                onSuccess?.(retried);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { webhookRetryingId: null, webhookError: msg });
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
     return {
       bootstrap,
       loadTrackerSettings,
@@ -3330,6 +3873,16 @@ export const FlowskStore = signalStore(
       publishQuestionToClickUp,
       syncClickUpQuestionReplies,
       acknowledgeTaskExternalDrift,
+      loadWebhookCatalog,
+      loadWorkspaceWebhooks,
+      loadProjectWebhookConfig,
+      rotateProjectWebhookToken,
+      loadWebhookDeliveries,
+      createProjectWebhook,
+      updateProjectWebhook,
+      deleteProjectWebhook,
+      testProjectWebhook,
+      retryWebhookDelivery,
       loadUpdateStatus,
       loadUiProfiles,
       switchUiProfile,
@@ -3344,6 +3897,7 @@ export const FlowskStore = signalStore(
       createObjective,
       updateObjective,
       closeObjective,
+      completeObjectivePlan,
       deleteObjective,
       assignTaskToObjective,
       createTask,
@@ -3380,6 +3934,30 @@ export const FlowskStore = signalStore(
         return formatSignalAge(task.lastSignalAt, store.nowMs());
       },
 
+      effectiveTaskBranch(task: TaskModel): string {
+        return resolveEffectiveTaskBranch(task, store.objectiveMapById());
+      },
+
+      matchesBranchFilter(branch: string, filter: string): boolean {
+        return matchesBranchFilterValue(branch, filter);
+      },
+
+      questionBranchInfo(q: QuestionModel): { branch: string; inherited: boolean } | null {
+        const direct = q.gitBranch.trim();
+        if (direct) {
+          return { branch: direct, inherited: false };
+        }
+        const inherited = resolveQuestionInheritedBranches(q, store.objectiveMapById(), store.taskMapById());
+        if (inherited.length === 0) {
+          return null;
+        }
+        const activeFilter = store.branchFilter().trim();
+        if (activeFilter && activeFilter !== 'all' && activeFilter !== 'unassigned' && inherited.includes(activeFilter)) {
+          return { branch: activeFilter, inherited: true };
+        }
+        return { branch: inherited[0]!, inherited: true };
+      },
+
       tickNow(): void {
         patchState(store, { nowMs: Date.now() });
       },
@@ -3411,6 +3989,7 @@ export const FlowskStore = signalStore(
           activeProjectMarkdown: '',
           activeProjectMarkdownLoading: false,
           scopeTab: nextTab,
+          branchFilter: 'all',
           objectiveFilterId: 'all',
           questionObjectiveFilterId: 'all',
           selectedTaskId: null,
@@ -3430,6 +4009,8 @@ export const FlowskStore = signalStore(
         patchState(store, { scopeTab, statusFilter: 'all' });
         if (scopeTab === 'settings') {
           loadTrackerSettings();
+          loadWebhookCatalog();
+          loadWorkspaceWebhooks();
         }
       },
 
@@ -3443,6 +4024,36 @@ export const FlowskStore = signalStore(
 
       setPriorityFilter(priorityFilter: TaskPriority | 'all'): void {
         patchState(store, { priorityFilter });
+      },
+
+      setBranchFilter(value: string): void {
+        const trimmed = value.trim();
+        const nextBranch =
+          !trimmed || trimmed === 'all'
+            ? 'all'
+            : trimmed === 'unassigned'
+              ? 'unassigned'
+              : stripRefsHeads(trimmed);
+        const objs = store.objectiveMapById();
+        const curObjFilter = store.objectiveFilterId();
+        const curQObjFilter = store.questionObjectiveFilterId();
+        const nextObjFilter =
+          curObjFilter !== 'all' &&
+          objs[curObjFilter] &&
+          !matchesBranchFilterValue(objs[curObjFilter].gitBranch, nextBranch)
+            ? 'all'
+            : curObjFilter;
+        const nextQObjFilter =
+          curQObjFilter !== 'all' &&
+          objs[curQObjFilter] &&
+          !matchesBranchFilterValue(objs[curQObjFilter].gitBranch, nextBranch)
+            ? 'all'
+            : curQObjFilter;
+        patchState(store, {
+          branchFilter: nextBranch,
+          objectiveFilterId: nextObjFilter,
+          questionObjectiveFilterId: nextQObjFilter,
+        });
       },
 
       setObjectiveFilter(objectiveFilterId: string | 'all'): void {
@@ -3485,6 +4096,14 @@ export const FlowskStore = signalStore(
 
       dismissError(): void {
         patchState(store, { errorBanner: null });
+      },
+
+      dismissLastTrackerSyncResult(): void {
+        patchState(store, { lastTrackerSyncResult: null });
+      },
+
+      dismissWebhookError(): void {
+        patchState(store, { webhookError: null });
       },
 
       dismissToast(): void {
@@ -3617,6 +4236,89 @@ function statusProgressSortOrder(status: TaskStatus): number {
   }
 }
 
+function stripRefsHeads(branch?: string | null): string {
+  const trimmed = (branch ?? '').trim();
+  if (trimmed.toLowerCase().startsWith('refs/heads/')) {
+    return trimmed.slice('refs/heads/'.length).trim();
+  }
+  return trimmed;
+}
+
+function matchesBranchFilterValue(branch: string, filter: string): boolean {
+  const f = filter.trim();
+  if (!f || f === 'all') {
+    return true;
+  }
+  const b = branch.trim();
+  if (f === 'unassigned') {
+    return b === '';
+  }
+  return b === f;
+}
+
+function resolveEffectiveTaskBranch(
+  task: Pick<TaskModel, 'gitBranch' | 'objectiveId'>,
+  objectives: Record<string, ObjectiveModel>,
+): string {
+  const direct = (task.gitBranch ?? '').trim();
+  if (direct) {
+    return direct;
+  }
+  const objId = task.objectiveId;
+  return objId ? (objectives[objId]?.gitBranch ?? '').trim() : '';
+}
+
+function resolveQuestionInheritedBranches(
+  q: QuestionModel,
+  objectives: Record<string, ObjectiveModel>,
+  tasks: Record<string, TaskModel>,
+): string[] {
+  const branches: string[] = [];
+  const pushUnique = (raw?: string): void => {
+    const clean = (raw ?? '').trim();
+    if (clean && !branches.includes(clean)) {
+      branches.push(clean);
+    }
+  };
+  if (q.objectiveId) {
+    pushUnique(objectives[q.objectiveId]?.gitBranch);
+  }
+  const tids = q.taskIds.length > 0 ? q.taskIds : q.taskId ? [q.taskId] : [];
+  for (const tid of tids) {
+    const linkedTask = tasks[tid];
+    if (linkedTask) {
+      pushUnique(resolveEffectiveTaskBranch(linkedTask, objectives));
+    }
+  }
+  return branches;
+}
+
+function matchesQuestionBranchFilter(
+  q: QuestionModel,
+  filter: string,
+  objectives: Record<string, ObjectiveModel>,
+  tasks: Record<string, TaskModel>,
+): boolean {
+  const f = filter.trim();
+  if (!f || f === 'all') {
+    return true;
+  }
+  const direct = q.gitBranch.trim();
+  if (direct) {
+    return f === 'unassigned' ? false : direct === f;
+  }
+  const inherited = resolveQuestionInheritedBranches(q, objectives, tasks);
+  if (f === 'unassigned') {
+    return inherited.length === 0;
+  }
+  return inherited.includes(f);
+}
+
+function hasBranchSearchQualifier(rawQuery: string): boolean {
+  const tokens = rawQuery.split(/\s+/).filter(Boolean);
+  return tokens.some((tok) => tok.startsWith('branch:') || tok === 'is:unbranched');
+}
+
 function matchesSearchExpression(
   task: TaskModel,
   rawQuery: string,
@@ -3629,14 +4331,37 @@ function matchesSearchExpression(
   const holder = leaseActive && task.claimedByActorId ? (actors[task.claimedByActorId]?.handle ?? '') : '';
   const assignee = task.assigneeActorId ? (actors[task.assigneeActorId]?.handle ?? '') : '';
   const objTitle = task.objectiveId ? (objectives[task.objectiveId]?.title ?? '') : '';
+  const effBranch = resolveEffectiveTaskBranch(task, objectives);
   const tagsJoined = task.tags.join(' ');
-  const haystack = `${task.identifier} ${task.externalId} ${task.title} ${task.description} ${task.acceptanceCriteria} ${objTitle} ${holder} ${assignee} ${tagsJoined}`.toLowerCase();
+  const haystack = `${task.identifier} ${task.externalId} ${task.title} ${task.description} ${task.acceptanceCriteria} ${objTitle} ${effBranch} ${holder} ${assignee} ${tagsJoined}`.toLowerCase();
 
   for (const tok of tokens) {
     if (tok.startsWith('state:') || tok.startsWith('status:')) {
       const rawVal = tok.slice(tok.indexOf(':') + 1).replace(/-/g, '_');
       const val = rawVal === 'canceled' ? 'cancelled' : rawVal === 'todo' ? 'ready' : rawVal;
       if (val && task.status !== val) {
+        return false;
+      }
+      continue;
+    }
+    if (tok.startsWith('branch:')) {
+      const bVal = tok.slice('branch:'.length).trim();
+      if (!bVal || bVal === 'all' || bVal === '*') {
+        continue;
+      }
+      if (bVal === 'none' || bVal === 'unassigned') {
+        if (effBranch !== '') {
+          return false;
+        }
+        continue;
+      }
+      if (effBranch.toLowerCase() !== bVal.toLowerCase()) {
+        return false;
+      }
+      continue;
+    }
+    if (tok === 'is:unbranched') {
+      if (effBranch !== '') {
         return false;
       }
       continue;

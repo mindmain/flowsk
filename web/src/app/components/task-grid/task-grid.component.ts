@@ -29,6 +29,7 @@ import { FlowskStore } from '../../core/store/flowsk.store';
               <th class="py-2.5 px-3">Title</th>
               <th class="py-2.5 px-3 w-36">Status</th>
               <th class="py-2.5 px-3 w-28">Kind</th>
+              <th class="py-2.5 px-3 w-36">Branch</th>
               <th class="py-2.5 px-3 w-36">Objective</th>
               <th class="py-2.5 px-3 w-28">Lease</th>
               <th class="py-2.5 px-3 w-24 text-right">Action</th>
@@ -84,6 +85,29 @@ import { FlowskStore } from '../../core/store/flowsk.store';
                 <td class="py-2.5 px-3 text-zinc-500 dark:text-zinc-400">
                   {{ kindLabel(task) }}
                 </td>
+                <td class="py-2.5 px-3 max-w-[160px]">
+                  @if (store.effectiveTaskBranch(task); as effBranch) {
+                    <span
+                      class="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border max-w-full"
+                      [class]="
+                        task.gitBranch
+                          ? 'border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                          : 'border-dashed border-indigo-500/30 bg-indigo-500/5 text-indigo-600/85 dark:text-indigo-300/85'
+                      "
+                      [title]="task.gitBranch ? 'Git branch: ' + effBranch : 'Inherited from goal: ' + effBranch"
+                    >
+                      <svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="6" y1="3" x2="6" y2="15" />
+                        <circle cx="18" cy="6" r="3" />
+                        <circle cx="6" cy="18" r="3" />
+                        <path d="M18 9a9 9 0 0 1-9 9" />
+                      </svg>
+                      <span class="truncate">{{ effBranch }}</span>
+                    </span>
+                  } @else {
+                    <span class="text-zinc-400">—</span>
+                  }
+                </td>
                 <td class="py-2.5 px-3 text-zinc-500 dark:text-zinc-400 truncate max-w-[140px]">
                   @if (task.objectiveId; as objId) {
                     {{ store.objectiveMapById()[objId]?.title ?? '—' }}
@@ -124,7 +148,7 @@ import { FlowskStore } from '../../core/store/flowsk.store';
 
             @if (store.filteredTasks().length === 0) {
               <tr>
-                <td colspan="8" class="py-12 text-center text-xs text-zinc-400 dark:text-zinc-500">
+                <td colspan="9" class="py-12 text-center text-xs text-zinc-400 dark:text-zinc-500">
                   No tasks match the current view and filters.
                 </td>
               </tr>

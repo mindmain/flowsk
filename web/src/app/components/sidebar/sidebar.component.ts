@@ -251,25 +251,25 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           (click)="selectTab('settings')"
           class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 transition-colors"
           [class]="tabClass('settings')"
-          title="Configure ClickUp accounts, project bindings, and workspace settings"
+          [title]="settingsTooltip()"
         >
           <span class="flex items-center gap-2 min-w-0">
             <svg class="w-3.5 h-3.5 shrink-0 opacity-80" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3" />
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
-            <span class="truncate">Integrations & Settings</span>
+            <span class="truncate">Integrations &amp; Settings</span>
           </span>
-          @if (activeTrackerConnectionsCount() > 0) {
+          @if (settingsBadgeCount() > 0) {
             <span
               class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-medium shrink-0"
-              [title]="activeTrackerConnectionsCount() + ' active connection(s), ' + store.trackerBindings().length + ' bound project(s)'"
+              [title]="settingsTooltip()"
             >
               <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-              {{ store.trackerBindings().length > 0 ? store.trackerBindings().length : activeTrackerConnectionsCount() }}
+              {{ settingsBadgeCount() }}
             </span>
           } @else {
-            <span class="w-1.5 h-1.5 rounded-full bg-zinc-400/70 shrink-0" title="No active integration configured"></span>
+            <span class="w-1.5 h-1.5 rounded-full bg-zinc-400/70 shrink-0" title="No active integration or webhook configured"></span>
           }
         </button>
 
@@ -307,6 +307,29 @@ export class SidebarComponent {
   readonly activeTrackerConnectionsCount = computed<number>(
     () => this.store.trackerConnections().filter((c) => c.enabled && c.hasApiToken).length,
   );
+
+  readonly settingsBadgeCount = computed<number>(() => {
+    const trackerCount =
+      this.store.trackerBindings().length > 0
+        ? this.store.trackerBindings().length
+        : this.activeTrackerConnectionsCount();
+    return trackerCount + this.store.enabledWebhooksCount();
+  });
+
+  readonly settingsTooltip = computed<string>(() => {
+    const parts: string[] = [];
+    if (this.activeTrackerConnectionsCount() > 0 || this.store.trackerBindings().length > 0) {
+      parts.push(
+        `${this.activeTrackerConnectionsCount()} ClickUp connection(s), ${this.store.trackerBindings().length} binding(s)`,
+      );
+    }
+    if (this.store.enabledWebhooksCount() > 0) {
+      parts.push(`${this.store.enabledWebhooksCount()} enabled webhook(s)`);
+    }
+    return parts.length > 0
+      ? parts.join(' · ')
+      : 'Configure ClickUp accounts, project bindings, and outbound webhooks';
+  });
 
   selectTab(tab: ScopeTab): void {
     this.store.setScopeTab(tab);

@@ -59,6 +59,27 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           </div>
         </div>
 
+        @if (expanded() && store.openObjectivesWithProgress().length === 0 && store.branchFilter() !== 'all') {
+          <div
+            class="mt-2 px-3 py-2 rounded-lg border border-dashed border-zinc-200 dark:border-zinc-800 bg-white/60 dark:bg-zinc-900/40 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400"
+          >
+            <span>
+              @if (store.branchFilter() === 'unassigned') {
+                No unassigned open goals on Main.
+              } @else {
+                No open goals assigned to <code class="font-mono text-zinc-700 dark:text-zinc-300">{{ store.branchFilter() }}</code>.
+              }
+            </span>
+            <button
+              type="button"
+              (click)="store.setBranchFilter('all')"
+              class="px-2 py-0.5 rounded border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+            >
+              Show all branches
+            </button>
+          </div>
+        }
+
         @if (expanded() && store.openObjectivesWithProgress().length > 0) {
           <div class="mt-2 flex gap-2.5 overflow-x-auto pb-1">
             @for (obj of store.openObjectivesWithProgress(); track obj.id) {
@@ -101,6 +122,22 @@ import { FlowskStore } from '../../core/store/flowsk.store';
                 <div class="mt-1 text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
                   {{ obj.title }}
                 </div>
+                @if (obj.gitBranch) {
+                  <div class="mt-1">
+                    <span
+                      class="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 max-w-full"
+                      [title]="'Git branch: ' + obj.gitBranch"
+                    >
+                      <svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="6" y1="3" x2="6" y2="15" />
+                        <circle cx="18" cy="6" r="3" />
+                        <circle cx="6" cy="18" r="3" />
+                        <path d="M18 9a9 9 0 0 1-9 9" />
+                      </svg>
+                      <span class="truncate">{{ obj.gitBranch }}</span>
+                    </span>
+                  </div>
+                }
                 <div class="mt-2 flex items-center gap-2">
                   <div class="flex-1 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden flex">
                     @if (obj.progressPct > 0) {

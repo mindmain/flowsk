@@ -137,6 +137,37 @@ export type ActiveDialogType =
                 </select>
               }
 
+              <div class="space-y-1">
+                <label for="flowsk-new-task-branch" class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  Git Branch (optional)
+                </label>
+                <div class="flex items-center gap-2">
+                  <input
+                    id="flowsk-new-task-branch"
+                    type="text"
+                    list="flowsk-new-task-branches"
+                    [ngModel]="taskGitBranch()"
+                    (ngModelChange)="taskGitBranch.set($event)"
+                    placeholder="e.g. feat/branch-selector (empty inherits from goal)"
+                    class="flex-1 px-2.5 py-1.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:font-sans placeholder:text-zinc-400 focus:outline-none"
+                  />
+                  <datalist id="flowsk-new-task-branches">
+                    @for (b of store.availableBranches(); track b) {
+                      <option [value]="b"></option>
+                    }
+                  </datalist>
+                  @if (taskGitBranch().trim().length > 0) {
+                    <button
+                      type="button"
+                      (click)="taskGitBranch.set('')"
+                      class="px-2 py-1.5 rounded-md text-[11px] border border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                    >
+                      Clear
+                    </button>
+                  }
+                </div>
+              </div>
+
               <textarea
                 rows="3"
                 [ngModel]="taskDescription()"
@@ -386,6 +417,37 @@ export type ActiveDialogType =
                 class="w-full px-3 py-2 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
               />
 
+              <div class="space-y-1">
+                <label for="flowsk-new-obj-branch" class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  Git Branch (optional)
+                </label>
+                <div class="flex items-center gap-2">
+                  <input
+                    id="flowsk-new-obj-branch"
+                    type="text"
+                    list="flowsk-new-obj-branches"
+                    [ngModel]="objGitBranch()"
+                    (ngModelChange)="objGitBranch.set($event)"
+                    placeholder="e.g. feat/branch-selector"
+                    class="flex-1 px-2.5 py-1.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:font-sans placeholder:text-zinc-400 focus:outline-none"
+                  />
+                  <datalist id="flowsk-new-obj-branches">
+                    @for (b of store.availableBranches(); track b) {
+                      <option [value]="b"></option>
+                    }
+                  </datalist>
+                  @if (objGitBranch().trim().length > 0) {
+                    <button
+                      type="button"
+                      (click)="objGitBranch.set('')"
+                      class="px-2 py-1.5 rounded-md text-[11px] border border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                    >
+                      Clear
+                    </button>
+                  }
+                </div>
+              </div>
+
               <textarea
                 rows="2"
                 [ngModel]="objSummary()"
@@ -455,6 +517,37 @@ export type ActiveDialogType =
                   (ngModelChange)="objTargetDate.set($event)"
                   class="px-2.5 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200"
                 />
+              </div>
+
+              <div class="space-y-1">
+                <label for="flowsk-edit-obj-branch" class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  Git Branch (optional)
+                </label>
+                <div class="flex items-center gap-2">
+                  <input
+                    id="flowsk-edit-obj-branch"
+                    type="text"
+                    list="flowsk-edit-obj-branches"
+                    [ngModel]="objGitBranch()"
+                    (ngModelChange)="objGitBranch.set($event)"
+                    placeholder="e.g. feat/branch-selector (empty clears assignment)"
+                    class="flex-1 px-2.5 py-1.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:font-sans placeholder:text-zinc-400 focus:outline-none"
+                  />
+                  <datalist id="flowsk-edit-obj-branches">
+                    @for (b of store.availableBranches(); track b) {
+                      <option [value]="b"></option>
+                    }
+                  </datalist>
+                  @if (objGitBranch().trim().length > 0) {
+                    <button
+                      type="button"
+                      (click)="objGitBranch.set('')"
+                      class="px-2 py-1.5 rounded-md text-[11px] border border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                    >
+                      Clear
+                    </button>
+                  }
+                </div>
               </div>
 
               <textarea
@@ -555,6 +648,37 @@ export type ActiveDialogType =
                     <option [value]="obj.id">{{ obj.title }}{{ isObjectiveOpen(obj) ? '' : ' (' + obj.status + ')' }}</option>
                   }
                 </select>
+              </div>
+
+              <div class="space-y-1">
+                <label for="flowsk-new-q-branch" class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  Git Branch (optional)
+                </label>
+                <div class="flex items-center gap-2">
+                  <input
+                    id="flowsk-new-q-branch"
+                    type="text"
+                    list="flowsk-new-q-branches"
+                    [ngModel]="qGitBranch()"
+                    (ngModelChange)="qGitBranch.set($event)"
+                    placeholder="e.g. feat/branch-selector (empty inherits from goal/task)"
+                    class="flex-1 px-2.5 py-1.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:font-sans placeholder:text-zinc-400 focus:outline-none"
+                  />
+                  <datalist id="flowsk-new-q-branches">
+                    @for (b of store.availableBranches(); track b) {
+                      <option [value]="b"></option>
+                    }
+                  </datalist>
+                  @if (qGitBranch().trim().length > 0) {
+                    <button
+                      type="button"
+                      (click)="qGitBranch.set('')"
+                      class="px-2 py-1.5 rounded-md text-[11px] border border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                    >
+                      Clear
+                    </button>
+                  }
+                </div>
               </div>
 
               <!-- Multi-task Link Picker -->
@@ -864,6 +988,7 @@ export class DialogsComponent {
   readonly taskPriority = signal<TaskPriority>('TASK_PRIORITY_MEDIUM');
   readonly taskKind = signal<TaskKind>('TASK_KIND_FEATURE');
   readonly taskObjectiveId = signal<string>('');
+  readonly taskGitBranch = signal<string>('');
 
   readonly projKey = signal<string>('');
   readonly projName = signal<string>('');
@@ -883,10 +1008,12 @@ export class DialogsComponent {
   readonly objTitle = signal<string>('');
   readonly objSummary = signal<string>('');
   readonly objCriteria = signal<string>('');
+  readonly objGitBranch = signal<string>('');
 
   readonly qProjectId = signal<string>('');
   readonly qObjectiveId = signal<string>('');
   readonly qTaskIds = signal<string[]>([]);
+  readonly qGitBranch = signal<string>('');
   readonly qPriorityRank = signal<number>(2);
   readonly qAnswerMode = signal<QuestionAnswerMode>('single_select');
   readonly qOptions = signal<QuestionOptionModel[]>([
@@ -991,6 +1118,7 @@ export class DialogsComponent {
         this.taskKind.set('TASK_KIND_FEATURE');
         this.taskProjectId.set(resolvedProj);
         this.taskObjectiveId.set(validObj);
+        this.taskGitBranch.set(this.activeConcreteBranch());
       }
 
       if (current === 'new-project' && this.lastDialog !== 'new-project') {
@@ -1011,6 +1139,7 @@ export class DialogsComponent {
         this.objTitle.set('');
         this.objSummary.set('');
         this.objCriteria.set('');
+        this.objGitBranch.set(this.activeConcreteBranch());
       }
 
       if (
@@ -1026,6 +1155,7 @@ export class DialogsComponent {
         this.objTitle.set(editObj.title);
         this.objSummary.set(editObj.description);
         this.objCriteria.set(editObj.successCriteria.join('\n'));
+        this.objGitBranch.set(editObj.gitBranch ?? '');
       }
 
       if (current === 'new-question' && this.lastDialog !== 'new-question') {
@@ -1055,6 +1185,7 @@ export class DialogsComponent {
         this.qProjectId.set(resolvedProj);
         this.qObjectiveId.set(validObj);
         this.qTaskIds.set(validTask ? [validTask] : []);
+        this.qGitBranch.set(this.activeConcreteBranch());
         this.qPriorityRank.set(2);
         this.qAnswerMode.set('single_select');
         this.qOptions.set([
@@ -1220,11 +1351,13 @@ export class DialogsComponent {
         priority: this.taskPriority(),
         initialStatus: this.taskStatus(),
         objectiveId: this.taskObjectiveId() || undefined,
+        gitBranch: this.taskGitBranch().trim() || undefined,
         markdownDoc: this.taskMarkdownDoc(),
       },
       onSuccess: () => {
         this.taskTitle.set('');
         this.taskDescription.set('');
+        this.taskGitBranch.set('');
         this.taskMarkdownDoc.set('');
         this.close.emit();
       },
@@ -1276,12 +1409,14 @@ export class DialogsComponent {
         title: this.objTitle(),
         description: this.objSummary(),
         successCriteria: this.objCriteria(),
+        gitBranch: this.objGitBranch().trim() || undefined,
         targetDate: this.objTargetDate() || undefined,
       },
       onSuccess: () => {
         this.objTitle.set('');
         this.objSummary.set('');
         this.objCriteria.set('');
+        this.objGitBranch.set('');
         this.objTargetDate.set('');
         this.close.emit();
       },
@@ -1290,6 +1425,7 @@ export class DialogsComponent {
 
   submitEditObjective(objectiveId: string): void {
     const trimmedDate = this.objTargetDate().trim();
+    const trimmedBranch = this.objGitBranch().trim();
     this.store.updateObjective({
       payload: {
         objectiveId,
@@ -1297,6 +1433,8 @@ export class DialogsComponent {
         description: this.objSummary(),
         successCriteria: this.objCriteria(),
         status: this.objStatus(),
+        gitBranch: trimmedBranch || undefined,
+        clearGitBranch: trimmedBranch === '',
         targetDate: trimmedDate,
         clearTargetDate: trimmedDate === '',
       },
@@ -1330,6 +1468,7 @@ export class DialogsComponent {
         objectiveId: this.qObjectiveId() || undefined,
         taskId: taskIds[0] || undefined,
         taskIds,
+        gitBranch: this.qGitBranch().trim() || undefined,
         title,
         context: this.qContext(),
         priorityRank: this.qPriorityRank(),
@@ -1342,6 +1481,7 @@ export class DialogsComponent {
         this.qTitle.set('');
         this.qContext.set('');
         this.qTaskIds.set([]);
+        this.qGitBranch.set('');
         this.qPriorityRank.set(2);
         this.qAnswerMode.set('single_select');
         this.qOptions.set([
@@ -1371,5 +1511,10 @@ export class DialogsComponent {
     this.store.pruneOrphans({
       payload: { dryRun },
     });
+  }
+
+  private activeConcreteBranch(): string {
+    const bf = untracked(() => this.store.branchFilter()).trim();
+    return bf && bf !== 'all' && bf !== 'unassigned' ? bf : '';
   }
 }
