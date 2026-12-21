@@ -410,6 +410,8 @@ type SyncRunSummary struct {
 	Skipped int32 `json:"skipped"`
 	// Errors counts per-task errors encountered without aborting unaffected items.
 	Errors int32 `json:"errors"`
+	// QuestionRepliesSynced counts newly discovered external replies synced onto submitted questions.
+	QuestionRepliesSynced int32 `json:"question_replies_synced,omitempty"`
 	// StartedAt records the UTC start timestamp of the synchronization run.
 	StartedAt time.Time `json:"started_at"`
 	// CompletedAt records the UTC completion timestamp of the synchronization run.
@@ -575,6 +577,32 @@ type ListTasksOptions struct {
 	Assignees []string
 	// MaxPages bounds pagination safety (defaults to 50 pages when <= 0).
 	MaxPages int
+}
+
+// ExternalComment models a top-level comment returned after posting to an external tracker task.
+type ExternalComment struct {
+	// ID is the provider-native comment identifier.
+	ID string
+	// TaskID is the provider-native task identifier owning the comment.
+	TaskID string
+	// Body is the posted comment text.
+	Body string
+	// CreatedAt records the UTC timestamp reported by the provider when available.
+	CreatedAt time.Time
+}
+
+// ExternalCommentReply models a single reply inside an external tracker comment thread.
+type ExternalCommentReply struct {
+	// ID is the provider-native reply identifier.
+	ID string
+	// AuthorID is the provider-native author user identifier string.
+	AuthorID string
+	// AuthorName is the human-readable author username or email.
+	AuthorName string
+	// Body is the plain-text or Markdown reply text.
+	Body string
+	// CreatedAt records the UTC creation timestamp reported by the provider.
+	CreatedAt time.Time
 }
 
 // ComputeContentHash normalizes line endings (CRLF -> LF), trims trailing whitespace,

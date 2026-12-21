@@ -2979,6 +2979,11 @@ func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Ac
 		t := row.SubmittedAt.UTC()
 		submittedAt = &t
 	}
+	var externalLastSyncedAt *time.Time
+	if row.ExternalLastSyncedAt != nil {
+		t := row.ExternalLastSyncedAt.UTC()
+		externalLastSyncedAt = &t
+	}
 	var deletedAt *time.Time
 	if row.DeletedAt != nil {
 		t := row.DeletedAt.UTC()
@@ -3014,9 +3019,15 @@ func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Ac
 		AskedByActorID:    askedBy,
 		AnsweredByActorID: answeredBy,
 		AnsweredAt:        answeredAt,
-		SubmittedAt:       submittedAt,
-		SubmittedNote:     row.SubmittedNote,
-		CreatedAt:         row.CreatedAt.UTC(),
+		SubmittedAt:          submittedAt,
+		SubmittedNote:        row.SubmittedNote,
+		ExternalProvider:     row.ExternalProvider,
+		ExternalTaskID:       row.ExternalTaskID,
+		ExternalCommentID:    row.ExternalCommentID,
+		ExternalCommentURL:   row.ExternalCommentUrl,
+		ExternalReplies:      question.DecodeExternalRepliesJSON(row.ExternalRepliesJson),
+		ExternalLastSyncedAt: externalLastSyncedAt,
+		CreatedAt:            row.CreatedAt.UTC(),
 		UpdatedAt:         row.UpdatedAt.UTC(),
 		DeletedAt:         deletedAt,
 	}
@@ -3327,6 +3338,11 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		utc := qst.SubmittedAt.UTC()
 		submittedAtPtr = &utc
 	}
+	var extLastSyncedPtr *time.Time
+	if qst.ExternalLastSyncedAt != nil && !qst.ExternalLastSyncedAt.IsZero() {
+		utc := qst.ExternalLastSyncedAt.UTC()
+		extLastSyncedPtr = &utc
+	}
 
 	_, err = q.CreateQuestion(ctx, sqlcgen.CreateQuestionParams{
 		ID:                    qID,
@@ -3350,6 +3366,12 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		AnsweredAt:            answeredAtPtr,
 		SubmittedAt:           submittedAtPtr,
 		SubmittedNote:         qst.SubmittedNote,
+		ExternalProvider:      qst.ExternalProvider,
+		ExternalTaskID:        qst.ExternalTaskID,
+		ExternalCommentID:     qst.ExternalCommentID,
+		ExternalCommentUrl:    qst.ExternalCommentURL,
+		ExternalRepliesJson:   question.EncodeExternalRepliesJSON(qst.ExternalReplies),
+		ExternalLastSyncedAt:  extLastSyncedPtr,
 	})
 	if err != nil {
 		return db.MapSQLDriverError(op, err)
@@ -3616,6 +3638,117 @@ func (r *QuestionRepository) Submit(
 	}
 	links := loadPostgresQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
 	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID), links), nil
+}
+
+// LinkExternalComment attaches an external tracker comment thread to an active Question
+// and transitions its status to StatusSubmitted.
+func (r *QuestionRepository) LinkExternalComment(ctx context.Context, in question.LinkExternalCommentInput) (question.Question, error) {
+	const op = "postgres.QuestionRepository.LinkExternalComment"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+
+	var tsPtr *time.Time
+	if !in.SubmittedAt.IsZero() {
+		utc := in.SubmittedAt.UTC()
+		tsPtr = &utc
+	}
+	row, err := q.LinkQuestionExternalComment(ctx, sqlcgen.LinkQuestionExternalCommentParams{
+		SubmittedAt:          tsPtr,
+		SubmittedNote:        in.Note,
+		ExternalProvider:     in.Provider,
+		ExternalTaskID:       in.ExternalTaskID,
+		ExternalCommentID:    in.ExternalCommentID,
+		ExternalCommentUrl:   in.ExternalCommentURL,
+		ExternalLastSyncedAt: tsPtr,
+		WorkspaceID:          in.WorkspaceID,
+		ID:                   in.QuestionID,
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	links := loadPostgresQuestionTaskLinksByQuestion(ctx, q, in.WorkspaceID, in.QuestionID)
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, in.WorkspaceID), links), nil
+}
+
+// UpdateExternalReplies replaces the persisted external discussion replies and sync timestamp.
+func (r *QuestionRepository) UpdateExternalReplies(
+	ctx context.Context,
+	workspaceID, questionID uuid.UUID,
+	replies []question.ExternalReply,
+	syncedAt time.Time,
+) (question.Question, error) {
+	const op = "postgres.QuestionRepository.UpdateExternalReplies"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+
+	var tsPtr *time.Time
+	if !syncedAt.IsZero() {
+		utc := syncedAt.UTC()
+		tsPtr = &utc
+	}
+	row, err := q.UpdateQuestionExternalReplies(ctx, sqlcgen.UpdateQuestionExternalRepliesParams{
+		ExternalRepliesJson:  question.EncodeExternalRepliesJSON(replies),
+		ExternalLastSyncedAt: tsPtr,
+		WorkspaceID:          workspaceID,
+		ID:                   questionID,
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	links := loadPostgresQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID), links), nil
+}
+
+// ListWithExternalComment returns submitted active Questions linked to external comment threads.
+func (r *QuestionRepository) ListWithExternalComment(
+	ctx context.Context,
+	workspaceID uuid.UUID,
+	projectID *uuid.UUID,
+	provider string,
+) ([]question.Question, error) {
+	const op = "postgres.QuestionRepository.ListWithExternalComment"
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return nil, err
+	}
+
+	var projPtr *uuid.UUID
+	if projectID != nil && *projectID != uuid.Nil {
+		p := *projectID
+		projPtr = &p
+	}
+	var provPtr *string
+	if p := strings.ToLower(strings.TrimSpace(provider)); p != "" {
+		provPtr = &p
+	}
+	rows, err := q.ListQuestionsWithExternalComment(ctx, sqlcgen.ListQuestionsWithExternalCommentParams{
+		WorkspaceID:      workspaceID,
+		ProjectID:        projPtr,
+		ExternalProvider: provPtr,
+	})
+	if err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	actorMap := buildPostgresActorLookup(ctx, q, workspaceID)
+	linksByQ := loadPostgresQuestionTaskLinksMap(ctx, q, workspaceID)
+	out := make([]question.Question, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, mapPostgresQuestion(row, actorMap, linksByQ[row.ID]))
+	}
+	return out, nil
 }
 
 // Reopen transitions an active Question back to StatusOpen, clears resolution

@@ -75,8 +75,28 @@ type PutStatusCall struct {
 type CommentCall struct {
 	// TaskID is the upstream ClickUp task ID commented on.
 	TaskID string
+	// CommentID is the minted mock ClickUp comment ID returned to the caller.
+	CommentID string
 	// Text is the posted comment_text payload.
 	Text string
+	// NotifyAll records the notify_all boolean passed by the caller.
+	NotifyAll bool
+}
+
+// MockCommentReply models a single threaded reply served by `GET /api/v2/comment/{id}/reply`.
+type MockCommentReply struct {
+	// ID is the unique reply identifier.
+	ID string
+	// Text is the reply body text.
+	Text string
+	// UserID is the numeric or string ClickUp author ID.
+	UserID string
+	// Username is the author display name.
+	Username string
+	// Email is the author email fallback.
+	Email string
+	// Date is the reply UTC timestamp.
+	Date time.Time
 }
 
 // Server wraps an in-memory mock ClickUp API v2 `httptest.Server`.
@@ -101,7 +121,9 @@ type Server struct {
 	retryAfterSec   int
 	authHeaders     []string
 	putCalls        []PutStatusCall
+	commentSeq      int
 	commentCalls    []CommentCall
+	commentReplies  map[string][]MockCommentReply
 }
 
 type mockList struct {
@@ -350,6 +372,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "/task/") && strings.HasSuffix(path, "/comment"):
 		taskID := strings.TrimSuffix(strings.TrimPrefix(path, "/task/"), "/comment")
 		s.handleAddComment(w, r, taskID)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/comment/") && strings.HasSuffix(path, "/reply"):
+		commentID := strings.TrimSuffix(strings.TrimPrefix(path, "/comment/"), "/reply")
+		s.handleListCommentReplies(w, commentID)
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"err": "Not found", "ECODE": "NOT_FOUND"})
 	}
@@ -594,9 +619,26 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request, taskID
 	writeJSON(w, http.StatusOK, map[string]any{"id": t.ID, "status": map[string]any{"status": t.Status}})
 }
 
+// AddCommentReply appends a threaded reply returned by `GET /api/v2/comment/{commentID}/reply`.
+func (s *Server) AddCommentReply(commentID string, reply MockCommentReply) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.commentReplies == nil {
+		s.commentReplies = make(map[string][]MockCommentReply)
+	}
+	if reply.Date.IsZero() {
+		reply.Date = time.Now().UTC().Truncate(time.Millisecond)
+	}
+	if strings.TrimSpace(reply.ID) == "" {
+		reply.ID = fmt.Sprintf("reply-%d", len(s.commentReplies[commentID])+1)
+	}
+	s.commentReplies[commentID] = append(s.commentReplies[commentID], reply)
+}
+
 func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request, taskID string) {
 	var body struct {
 		CommentText string `json:"comment_text"`
+		NotifyAll   bool   `json:"notify_all"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.CommentText) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"err": "comment_text required"})
@@ -608,8 +650,38 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request, taskID
 		writeJSON(w, http.StatusNotFound, map[string]any{"err": "Task not found"})
 		return
 	}
-	s.commentCalls = append(s.commentCalls, CommentCall{TaskID: taskID, Text: body.CommentText})
-	writeJSON(w, http.StatusOK, map[string]any{"id": "comment-1"})
+	s.commentSeq++
+	commentID := fmt.Sprintf("cu-comment-%d", s.commentSeq)
+	s.commentCalls = append(s.commentCalls, CommentCall{
+		TaskID:    taskID,
+		CommentID: commentID,
+		Text:      body.CommentText,
+		NotifyAll: body.NotifyAll,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":   commentID,
+		"date": strconv.FormatInt(time.Now().UTC().UnixMilli(), 10),
+	})
+}
+
+func (s *Server) handleListCommentReplies(w http.ResponseWriter, commentID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	replies := s.commentReplies[commentID]
+	out := make([]map[string]any, 0, len(replies))
+	for _, rep := range replies {
+		out = append(out, map[string]any{
+			"id":           rep.ID,
+			"comment_text": rep.Text,
+			"date":         strconv.FormatInt(rep.Date.UTC().UnixMilli(), 10),
+			"user": map[string]any{
+				"id":       rep.UserID,
+				"username": rep.Username,
+				"email":    rep.Email,
+			},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"comments": out})
 }
 
 func inferMockStatusType(statuses []MockStatus, name string) string {

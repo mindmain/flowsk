@@ -18,6 +18,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 )
@@ -42,6 +43,10 @@ const (
 type UpsertConnectionInput struct {
 	// WorkspaceID is the mandatory tenant boundary.
 	WorkspaceID uuid.UUID
+	// ConnectionID optionally targets a specific existing connection UUID to update.
+	ConnectionID *uuid.UUID
+	// CreateNew forces creating a new connection even when another connection exists for Provider.
+	CreateNew bool
 	// Provider identifies the external tracker backend (for example, ProviderClickUp).
 	Provider ProviderKind
 	// DisplayName optionally names the connection in Settings.
@@ -66,6 +71,8 @@ type UpsertConnectionInput struct {
 type TestConnectionInput struct {
 	// WorkspaceID is the mandatory tenant boundary.
 	WorkspaceID uuid.UUID
+	// ConnectionID optionally selects a specific saved connection UUID to verify.
+	ConnectionID *uuid.UUID
 	// Provider identifies the external tracker backend to verify.
 	Provider ProviderKind
 	// APIToken optionally supplies an unsaved Personal API Token candidate to test before saving.
@@ -90,6 +97,8 @@ type TestConnectionResult struct {
 type DiscoverHierarchyInput struct {
 	// WorkspaceID is the mandatory tenant boundary.
 	WorkspaceID uuid.UUID
+	// ConnectionID optionally selects a specific saved connection UUID for discovery.
+	ConnectionID *uuid.UUID
 	// Provider identifies the external tracker backend.
 	Provider ProviderKind
 	// TeamID optionally restricts discovery to one upstream team/workspace ID.
@@ -102,6 +111,8 @@ type UpsertProjectBindingInput struct {
 	WorkspaceID uuid.UUID
 	// BindingID optionally targets an existing binding UUID for update.
 	BindingID *uuid.UUID
+	// ConnectionID optionally binds this project to a specific workspace tracker connection UUID.
+	ConnectionID *uuid.UUID
 	// ProjectID identifies the target Flowsk project within WorkspaceID.
 	ProjectID uuid.UUID
 	// Provider identifies the external tracker backend.
@@ -142,6 +153,8 @@ type TriggerSyncInput struct {
 	ProjectID *uuid.UUID
 	// BindingID optionally targets one specific binding UUID.
 	BindingID *uuid.UUID
+	// ConnectionID optionally restricts sync to bindings owned by one tracker connection UUID.
+	ConnectionID *uuid.UUID
 	// DryRun computes preview outcomes without mutating Flowsk tasks, cursors, or upstream status.
 	DryRun bool
 }
@@ -159,12 +172,16 @@ type TriggerSyncResult struct {
 type Service interface {
 	// GetConnection returns the redacted connection summary for (workspaceID, provider).
 	GetConnection(ctx context.Context, workspaceID uuid.UUID, provider ProviderKind) (ConnectionSummary, error)
+	// GetConnectionByID returns the redacted connection summary for (workspaceID, connectionID).
+	GetConnectionByID(ctx context.Context, workspaceID, connID uuid.UUID) (ConnectionSummary, error)
 	// ListConnections returns redacted connection summaries for all active providers in workspaceID.
 	ListConnections(ctx context.Context, workspaceID uuid.UUID) ([]ConnectionSummary, error)
 	// UpsertConnection creates or updates workspace tracker settings and write-only credentials.
 	UpsertConnection(ctx context.Context, in UpsertConnectionInput) (ConnectionSummary, error)
 	// DeleteConnection soft-deletes a workspace connection and cascades removal to its bindings.
 	DeleteConnection(ctx context.Context, workspaceID uuid.UUID, provider ProviderKind) (bool, error)
+	// DeleteConnectionByID soft-deletes a specific workspace connection UUID and its bindings.
+	DeleteConnectionByID(ctx context.Context, workspaceID, connID uuid.UUID) (bool, error)
 	// TestConnection verifies stored or candidate credentials upstream and records test health.
 	TestConnection(ctx context.Context, in TestConnectionInput) (TestConnectionResult, error)
 	// DiscoverHierarchy inspects accessible teams, spaces, folders, lists, and list statuses.
@@ -177,6 +194,10 @@ type Service interface {
 	DeleteProjectBinding(ctx context.Context, workspaceID, bindingID uuid.UUID) (bool, error)
 	// TriggerSync runs immediate live or dry-run synchronization across matching enabled bindings.
 	TriggerSync(ctx context.Context, in TriggerSyncInput) (TriggerSyncResult, error)
+	// PublishQuestionComment posts a neutral comment to a ClickUp task and links it to the Question.
+	PublishQuestionComment(ctx context.Context, in PublishQuestionCommentInput) (PublishQuestionCommentResult, error)
+	// SyncQuestionReplies pulls threaded replies for submitted externally-linked Questions.
+	SyncQuestionReplies(ctx context.Context, in SyncQuestionRepliesInput) (SyncQuestionRepliesResult, error)
 }
 
 type bindingLockEntry struct {
@@ -302,6 +323,7 @@ type ServiceImpl struct {
 	repo        Repository
 	taskSvc     task.Service
 	projectSvc  project.Service
+	questionSvc question.Service
 	txMgr       tx.Manager
 	registry    *Registry
 	locks       *BindingLocks
@@ -347,6 +369,41 @@ func (s *ServiceImpl) WithTryLockOnly() *ServiceImpl {
 		s.tryLockOnly = true
 	}
 	return s
+}
+
+// WithQuestionService attaches a `question.Service` so the tracker service can
+// publish neutral external question comments and synchronize threaded client replies.
+func (s *ServiceImpl) WithQuestionService(qSvc question.Service) *ServiceImpl {
+	if s != nil && qSvc != nil {
+		s.questionSvc = qSvc
+	}
+	return s
+}
+
+// GetConnectionByID returns the redacted connection summary for (workspaceID, connID).
+func (s *ServiceImpl) GetConnectionByID(ctx context.Context, workspaceID, connID uuid.UUID) (ConnectionSummary, error) {
+	const op = "tracker.Service.GetConnectionByID"
+	if err := checkContext(ctx, op); err != nil {
+		return ConnectionSummary{}, err
+	}
+	caller, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID)
+	if err != nil {
+		return ConnectionSummary{}, err
+	}
+	if s.repo == nil {
+		return ConnectionSummary{}, errs.New(errs.ErrNotImplemented, op, "tracker repository is not configured")
+	}
+	if connID == uuid.Nil {
+		return ConnectionSummary{}, errs.Validation(op, "connection_id is required", errs.FieldViolation{
+			Field:       "connection_id",
+			Description: "connection_id must be a non-nil UUID",
+		})
+	}
+	conn, err := s.repo.GetConnectionByID(ctx, caller.WorkspaceID, connID)
+	if err != nil {
+		return ConnectionSummary{}, err
+	}
+	return conn.Summary(), nil
 }
 
 // GetConnection returns the redacted connection summary for (workspaceID, provider).
@@ -457,9 +514,29 @@ func (s *ServiceImpl) UpsertConnection(ctx context.Context, in UpsertConnectionI
 		scopedRepo := s.repo.WithScope(scope)
 		now := time.Now().UTC()
 
-		existing, err := scopedRepo.GetConnectionByProvider(txCtx, caller.WorkspaceID, prov)
-		if err != nil && !errors.Is(err, errs.ErrNotFound) {
-			return err
+		var (
+			existing Connection
+			err      error
+		)
+		switch {
+		case in.CreateNew:
+			err = errs.ErrNotFound
+		case in.ConnectionID != nil && *in.ConnectionID != uuid.Nil:
+			existing, err = scopedRepo.GetConnectionByID(txCtx, caller.WorkspaceID, *in.ConnectionID)
+			if err != nil {
+				return err
+			}
+			if existing.Provider != prov {
+				return errs.Validation(op, "connection_id does not match provider", errs.FieldViolation{
+					Field:       "connection_id",
+					Description: "existing connection belongs to a different tracker provider",
+				})
+			}
+		default:
+			existing, err = scopedRepo.GetConnectionByProvider(txCtx, caller.WorkspaceID, prov)
+			if err != nil && !errors.Is(err, errs.ErrNotFound) {
+				return err
+			}
 		}
 
 		if err == nil {
@@ -628,6 +705,68 @@ func (s *ServiceImpl) DeleteConnection(ctx context.Context, workspaceID uuid.UUI
 	return true, nil
 }
 
+// DeleteConnectionByID soft-deletes a specific workspace connection UUID and cascades removal to its bindings.
+func (s *ServiceImpl) DeleteConnectionByID(ctx context.Context, workspaceID, connID uuid.UUID) (bool, error) {
+	const op = "tracker.Service.DeleteConnectionByID"
+	if err := checkContext(ctx, op); err != nil {
+		return false, err
+	}
+	caller, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID)
+	if err != nil {
+		return false, err
+	}
+	if s.repo == nil || s.txMgr == nil {
+		return false, errs.New(errs.ErrNotImplemented, op, "tracker repository or transaction manager is not configured")
+	}
+	if connID == uuid.Nil {
+		return false, errs.Validation(op, "connection_id is required", errs.FieldViolation{
+			Field:       "connection_id",
+			Description: "connection_id must be a non-nil UUID",
+		})
+	}
+	var deletedBindingIDs []uuid.UUID
+	if err := s.txMgr.WithTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		scopedRepo := s.repo.WithScope(scope)
+		conn, err := scopedRepo.GetConnectionByID(txCtx, caller.WorkspaceID, connID)
+		if err != nil {
+			return err
+		}
+		bindings, lErr := scopedRepo.ListBindings(txCtx, caller.WorkspaceID, nil)
+		if lErr != nil {
+			return lErr
+		}
+		for _, b := range bindings {
+			if b.ConnectionID == conn.ID {
+				deletedBindingIDs = append(deletedBindingIDs, b.ID)
+			}
+		}
+		oldBytes, mErr := marshalJSON(op, conn.Summary())
+		if mErr != nil {
+			return mErr
+		}
+		if bErr := scopedRepo.SoftDeleteBindingsByConnection(txCtx, caller.WorkspaceID, conn.ID); bErr != nil {
+			return bErr
+		}
+		if dErr := scopedRepo.SoftDeleteConnection(txCtx, caller.WorkspaceID, conn.ID); dErr != nil {
+			return dErr
+		}
+		return scope.Audit().Record(txCtx, tx.AuditEntry{
+			WorkspaceID:  caller.WorkspaceID,
+			ActorID:      caller.ActorID,
+			Action:       tx.AuditActionDelete,
+			ResourceType: "tracker_connection",
+			ResourceID:   conn.ID.String(),
+			OldValues:    oldBytes,
+		})
+	}); err != nil {
+		return false, err
+	}
+	for _, bid := range deletedBindingIDs {
+		s.locks.Delete(bid)
+	}
+	return true, nil
+}
+
 // TestConnection verifies credentials against the provider API and records diagnostic health on
 // saved connections without ever returning raw tokens.
 func (s *ServiceImpl) TestConnection(ctx context.Context, in TestConnectionInput) (TestConnectionResult, error) {
@@ -653,7 +792,20 @@ func (s *ServiceImpl) TestConnection(ctx context.Context, in TestConnectionInput
 
 	var stored Connection
 	hasStored := false
-	if existing, gErr := s.repo.GetConnectionByProvider(ctx, caller.WorkspaceID, prov); gErr == nil {
+	if in.ConnectionID != nil && *in.ConnectionID != uuid.Nil {
+		existing, gErr := s.repo.GetConnectionByID(ctx, caller.WorkspaceID, *in.ConnectionID)
+		if gErr != nil {
+			return TestConnectionResult{}, gErr
+		}
+		if existing.Provider != prov {
+			return TestConnectionResult{}, errs.Validation(op, "connection_id does not match provider", errs.FieldViolation{
+				Field:       "connection_id",
+				Description: "connection belongs to a different tracker provider",
+			})
+		}
+		stored = existing
+		hasStored = true
+	} else if existing, gErr := s.repo.GetConnectionByProvider(ctx, caller.WorkspaceID, prov); gErr == nil {
 		stored = existing
 		hasStored = true
 	} else if !errors.Is(gErr, errs.ErrNotFound) {
@@ -745,9 +897,23 @@ func (s *ServiceImpl) DiscoverHierarchy(ctx context.Context, in DiscoverHierarch
 	if err != nil {
 		return ExternalHierarchy{}, err
 	}
-	conn, err := s.repo.GetConnectionByProvider(ctx, caller.WorkspaceID, prov)
-	if err != nil {
-		return ExternalHierarchy{}, err
+	var (
+		conn Connection
+		cErr error
+	)
+	if in.ConnectionID != nil && *in.ConnectionID != uuid.Nil {
+		conn, cErr = s.repo.GetConnectionByID(ctx, caller.WorkspaceID, *in.ConnectionID)
+		if cErr == nil && conn.Provider != prov {
+			return ExternalHierarchy{}, errs.Validation(op, "connection_id does not match provider", errs.FieldViolation{
+				Field:       "connection_id",
+				Description: "connection belongs to a different tracker provider",
+			})
+		}
+	} else {
+		conn, cErr = s.repo.GetConnectionByProvider(ctx, caller.WorkspaceID, prov)
+	}
+	if cErr != nil {
+		return ExternalHierarchy{}, cErr
 	}
 	if strings.TrimSpace(conn.APIToken) == "" {
 		return ExternalHierarchy{}, errs.New(errs.ErrPreconditionFailed, op, "no Personal API Token is configured on this tracker connection")
@@ -840,9 +1006,26 @@ func (s *ServiceImpl) UpsertProjectBinding(ctx context.Context, in UpsertProject
 	var out ProjectBinding
 	if err := s.txMgr.WithTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
 		scopedRepo := s.repo.WithScope(scope)
-		conn, err := scopedRepo.GetConnectionByProvider(txCtx, caller.WorkspaceID, prov)
-		if err != nil {
-			return err
+		var (
+			conn Connection
+			err  error
+		)
+		if in.ConnectionID != nil && *in.ConnectionID != uuid.Nil {
+			conn, err = scopedRepo.GetConnectionByID(txCtx, caller.WorkspaceID, *in.ConnectionID)
+			if err != nil {
+				return err
+			}
+			if conn.Provider != prov {
+				return errs.Validation(op, "connection_id does not match provider", errs.FieldViolation{
+					Field:       "connection_id",
+					Description: "selected connection belongs to a different tracker provider",
+				})
+			}
+		} else {
+			conn, err = scopedRepo.GetConnectionByProvider(txCtx, caller.WorkspaceID, prov)
+			if err != nil {
+				return err
+			}
 		}
 		now := time.Now().UTC()
 
@@ -876,6 +1059,9 @@ func (s *ServiceImpl) UpsertProjectBinding(ctx context.Context, in UpsertProject
 				return mErr
 			}
 			next := existing.Clone()
+			if in.ConnectionID != nil && *in.ConnectionID != uuid.Nil {
+				next.ConnectionID = conn.ID
+			}
 			next.ExternalTeamID = strings.TrimSpace(in.ExternalTeamID)
 			next.ExternalSpaceID = strings.TrimSpace(in.ExternalSpaceID)
 			next.ExternalSpaceName = strings.TrimSpace(in.ExternalSpaceName)
@@ -889,7 +1075,8 @@ func (s *ServiceImpl) UpsertProjectBinding(ctx context.Context, in UpsertProject
 			next.StatusMapping = in.StatusMapping.Clone()
 			next.Enabled = in.Enabled
 			next.UpdatedAt = now
-			if next.ExternalListID != existing.ExternalListID ||
+			if next.ConnectionID != existing.ConnectionID ||
+				next.ExternalListID != existing.ExternalListID ||
 				(existing.OnlyAssignedToMe && !in.OnlyAssignedToMe) ||
 				(!existing.IncludeClosed && in.IncludeClosed) {
 				next.LastCursorMS = 0
@@ -1065,6 +1252,14 @@ func (s *ServiceImpl) TriggerSync(ctx context.Context, in TriggerSyncInput) (Tri
 				},
 			)
 		}
+		if in.ConnectionID != nil && *in.ConnectionID != uuid.Nil && b.ConnectionID != *in.ConnectionID {
+			return TriggerSyncResult{}, errs.Validation(op, "binding_id does not belong to connection_id",
+				errs.FieldViolation{
+					Field:       "connection_id",
+					Description: "binding_id belongs to a different tracker connection",
+				},
+			)
+		}
 		if !b.Enabled {
 			return TriggerSyncResult{}, errs.New(errs.ErrPreconditionFailed, op, "target tracker project binding is disabled")
 		}
@@ -1083,6 +1278,9 @@ func (s *ServiceImpl) TriggerSync(ctx context.Context, in TriggerSyncInput) (Tri
 				continue
 			}
 			if filterProvider != "" && b.Provider != filterProvider {
+				continue
+			}
+			if in.ConnectionID != nil && *in.ConnectionID != uuid.Nil && b.ConnectionID != *in.ConnectionID {
 				continue
 			}
 			targets = append(targets, b)
@@ -1115,6 +1313,7 @@ func (s *ServiceImpl) TriggerSync(ctx context.Context, in TriggerSyncInput) (Tri
 		agg.Drifted += runSum.Drifted
 		agg.Skipped += runSum.Skipped
 		agg.Errors += runSum.Errors
+		agg.QuestionRepliesSynced += runSum.QuestionRepliesSynced
 		for _, item := range runSum.Items {
 			if len(agg.Items) < maxSummaryItems {
 				agg.Items = append(agg.Items, item)
@@ -1872,6 +2071,11 @@ func (s *ServiceImpl) syncBinding(
 				Reason:      fmt.Sprintf("updated ClickUp status %q -> %q", localTask.ExternalStatus, targetStatus),
 			})
 		}
+	}
+
+	// 3. QUESTION REPLY SYNC PHASE (Read-only discussion pull for submitted external threads)
+	if !dryRun && s.questionSvc != nil {
+		summary.QuestionRepliesSynced = s.syncBindingQuestionReplies(ctx, caller.WorkspaceID, binding, conn, client, creds)
 	}
 
 	summary.CompletedAt = time.Now().UTC()

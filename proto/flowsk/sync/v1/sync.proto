@@ -589,6 +589,18 @@ message SyncQuestion {
   google.protobuf.Timestamp submitted_at = 23;
   // Optional external tracking note recorded when marked submitted.
   string submitted_note = 24;
+  // Optional external issue tracker provider identifier (for example, `clickup`).
+  string external_provider = 25;
+  // Optional provider-native task identifier where the question comment was posted.
+  string external_task_id = 26;
+  // Optional provider-native comment identifier for the external discussion thread.
+  string external_comment_id = 27;
+  // Optional validated HTTP/HTTPS deep link to the external task or comment thread.
+  string external_comment_url = 28;
+  // Canonicalized JSON array of synchronized external discussion reply records.
+  string external_replies_json = 29;
+  // Optional UTC timestamp when external discussion replies were last fetched.
+  google.protobuf.Timestamp external_last_synced_at = 30;
 }
 
 // SyncQuestionTask represents one row from the `question_tasks` join table.

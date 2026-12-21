@@ -64,6 +64,12 @@ type Client interface {
 
 	// AddComment appends a plain Markdown/text comment to an upstream task.
 	AddComment(ctx context.Context, creds Credentials, taskID, body string) error
+
+	// CreateTaskComment posts a top-level comment onto an upstream task and returns the created comment metadata (including its ID).
+	CreateTaskComment(ctx context.Context, creds Credentials, taskID, body string, notifyAll bool) (ExternalComment, error)
+
+	// ListCommentReplies fetches threaded replies for a top-level external comment ordered chronologically.
+	ListCommentReplies(ctx context.Context, creds Credentials, commentID string) ([]ExternalCommentReply, error)
 }
 
 // Registry maps canonical ProviderKind values to runtime Client adapter implementations.

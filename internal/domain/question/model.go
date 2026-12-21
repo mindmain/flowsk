@@ -12,6 +12,8 @@
 package question
 
 import (
+	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -87,6 +89,53 @@ type Option struct {
 
 	// Recommended marks this option as the preferred default choice.
 	Recommended bool `json:"recommended,omitempty"`
+}
+
+// ExternalReply captures a single synchronized reply posted beneath an external
+// tracker comment thread (for example, a ClickUp client reply).
+type ExternalReply struct {
+	// ID is the immutable upstream reply identifier used for idempotent deduplication.
+	ID string `json:"id"`
+
+	// AuthorID is the optional upstream user identifier of the reply author.
+	AuthorID string `json:"author_id,omitempty"`
+
+	// AuthorName is the display name of the reply author shown in the thread UI.
+	AuthorName string `json:"author_name,omitempty"`
+
+	// Body is the plain-text or Markdown reply message returned by the upstream tracker.
+	Body string `json:"body"`
+
+	// CreatedAt is the UTC timestamp when the upstream reply was authored.
+	CreatedAt time.Time `json:"created_at"`
+
+	// IsSelf marks replies authored by the currently connected tracker account.
+	IsSelf bool `json:"is_self,omitempty"`
+}
+
+// EncodeExternalRepliesJSON serializes replies as a deterministic JSON array string.
+func EncodeExternalRepliesJSON(replies []ExternalReply) string {
+	if len(replies) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(replies)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+// DecodeExternalRepliesJSON parses a persisted JSON array of ExternalReply records.
+func DecodeExternalRepliesJSON(raw string) []ExternalReply {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return nil
+	}
+	var out []ExternalReply
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil
+	}
+	return out
 }
 
 // SimilarQuestion summarizes an existing open or answered Question flagged by
@@ -177,6 +226,24 @@ type Question struct {
 	// SubmittedNote holds an optional external tracking reference (for example, a ClickUp comment or ticket ID).
 	SubmittedNote string
 
+	// ExternalProvider identifies the linked upstream issue tracker (for example, "clickup").
+	ExternalProvider string
+
+	// ExternalTaskID identifies the upstream task hosting the published question comment.
+	ExternalTaskID string
+
+	// ExternalCommentID identifies the top-level upstream comment thread root.
+	ExternalCommentID string
+
+	// ExternalCommentURL holds an optional validated HTTP(S) link to the upstream task/comment.
+	ExternalCommentURL string
+
+	// ExternalReplies holds chronologically ordered replies synchronized from the upstream comment thread.
+	ExternalReplies []ExternalReply
+
+	// ExternalLastSyncedAt records the UTC timestamp of the last reply synchronization attempt.
+	ExternalLastSyncedAt *time.Time
+
 	// CreatedAt is the UTC creation timestamp.
 	CreatedAt time.Time
 
@@ -218,6 +285,13 @@ func (q Question) Clone() Question {
 	if q.SubmittedAt != nil {
 		v := *q.SubmittedAt
 		out.SubmittedAt = &v
+	}
+	if len(q.ExternalReplies) > 0 {
+		out.ExternalReplies = append([]ExternalReply(nil), q.ExternalReplies...)
+	}
+	if q.ExternalLastSyncedAt != nil {
+		v := *q.ExternalLastSyncedAt
+		out.ExternalLastSyncedAt = &v
 	}
 	if q.DeletedAt != nil {
 		v := *q.DeletedAt
@@ -344,6 +418,49 @@ type SubmitQuestionInput struct {
 
 	// Note holds an optional external reference (for example, a ClickUp comment or task link).
 	Note string
+}
+
+// LinkExternalCommentInput attaches an external tracker comment thread to a Question
+// and transitions its lifecycle status to StatusSubmitted.
+type LinkExternalCommentInput struct {
+	// WorkspaceID is the mandatory tenant scope.
+	WorkspaceID uuid.UUID
+
+	// QuestionID identifies the Question linked to the external comment.
+	QuestionID uuid.UUID
+
+	// Provider is the normalized tracker provider slug (for example, "clickup").
+	Provider string
+
+	// ExternalTaskID is the upstream task identifier hosting the comment thread.
+	ExternalTaskID string
+
+	// ExternalCommentID is the upstream top-level comment identifier.
+	ExternalCommentID string
+
+	// ExternalCommentURL is an optional validated HTTP(S) deep link to the upstream task or comment.
+	ExternalCommentURL string
+
+	// Note holds an optional submitted_note override recorded alongside the link.
+	Note string
+
+	// SubmittedAt records when the comment was published externally.
+	SubmittedAt time.Time
+}
+
+// SyncExternalRepliesInput carries synchronized threaded replies for a linked Question.
+type SyncExternalRepliesInput struct {
+	// WorkspaceID is the mandatory tenant scope.
+	WorkspaceID uuid.UUID
+
+	// QuestionID identifies the Question whose external replies are being synchronized.
+	QuestionID uuid.UUID
+
+	// Replies lists upstream replies fetched for the linked comment thread.
+	Replies []ExternalReply
+
+	// SyncedAt records the UTC timestamp when replies were checked upstream.
+	SyncedAt time.Time
 }
 
 // ReopenQuestionInput carries parameters for returning a submitted, resolved, or dismissed Question to StatusOpen.

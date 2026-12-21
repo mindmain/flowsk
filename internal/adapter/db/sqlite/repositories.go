@@ -3513,6 +3513,13 @@ func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor, 
 			submittedAt = &parsed
 		}
 	}
+	var externalLastSyncedAt *time.Time
+	if row.ExternalLastSyncedAt != nil && *row.ExternalLastSyncedAt != "" {
+		parsed := db.ParseSQLiteTime(*row.ExternalLastSyncedAt)
+		if !parsed.IsZero() {
+			externalLastSyncedAt = &parsed
+		}
+	}
 	var deletedAt *time.Time
 	if row.DeletedAt != nil && *row.DeletedAt != "" {
 		parsed := db.ParseSQLiteTime(*row.DeletedAt)
@@ -3550,9 +3557,15 @@ func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor, 
 		AskedByActorID:    askedBy,
 		AnsweredByActorID: answeredBy,
 		AnsweredAt:        answeredAt,
-		SubmittedAt:       submittedAt,
-		SubmittedNote:     row.SubmittedNote,
-		CreatedAt:         db.ParseSQLiteTime(row.CreatedAt),
+		SubmittedAt:          submittedAt,
+		SubmittedNote:        row.SubmittedNote,
+		ExternalProvider:     row.ExternalProvider,
+		ExternalTaskID:       row.ExternalTaskID,
+		ExternalCommentID:    row.ExternalCommentID,
+		ExternalCommentURL:   row.ExternalCommentUrl,
+		ExternalReplies:      question.DecodeExternalRepliesJSON(row.ExternalRepliesJson),
+		ExternalLastSyncedAt: externalLastSyncedAt,
+		CreatedAt:            db.ParseSQLiteTime(row.CreatedAt),
 		UpdatedAt:         db.ParseSQLiteTime(row.UpdatedAt),
 		DeletedAt:         deletedAt,
 	}, nil
@@ -3766,6 +3779,11 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		s := db.FormatSQLiteTime(qst.SubmittedAt.UTC())
 		submittedAtPtr = &s
 	}
+	var extLastSyncedPtr *string
+	if qst.ExternalLastSyncedAt != nil && !qst.ExternalLastSyncedAt.IsZero() {
+		s := db.FormatSQLiteTime(qst.ExternalLastSyncedAt.UTC())
+		extLastSyncedPtr = &s
+	}
 
 	_, err = q.CreateQuestion(ctx, sqlcgen.CreateQuestionParams{
 		ID:                    qID.String(),
@@ -3789,6 +3807,12 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		AnsweredAt:            answeredAtPtr,
 		SubmittedAt:           submittedAtPtr,
 		SubmittedNote:         qst.SubmittedNote,
+		ExternalProvider:      qst.ExternalProvider,
+		ExternalTaskID:        qst.ExternalTaskID,
+		ExternalCommentID:     qst.ExternalCommentID,
+		ExternalCommentUrl:    qst.ExternalCommentURL,
+		ExternalRepliesJson:   question.EncodeExternalRepliesJSON(qst.ExternalReplies),
+		ExternalLastSyncedAt:  extLastSyncedPtr,
 	})
 	if err != nil {
 		return db.MapSQLDriverError(op, err)
@@ -4069,6 +4093,122 @@ func (r *QuestionRepository) Submit(
 	}
 	links := loadSQLiteQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
 	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID), links)
+}
+
+// LinkExternalComment attaches an external tracker comment thread to an active Question
+// and transitions its status to StatusSubmitted.
+func (r *QuestionRepository) LinkExternalComment(ctx context.Context, in question.LinkExternalCommentInput) (question.Question, error) {
+	const op = "sqlite.QuestionRepository.LinkExternalComment"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, release, err := resolveWriteQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+	defer release()
+
+	var tsPtr *string
+	if !in.SubmittedAt.IsZero() {
+		s := db.FormatSQLiteTime(in.SubmittedAt.UTC())
+		tsPtr = &s
+	}
+	row, err := q.LinkQuestionExternalComment(ctx, sqlcgen.LinkQuestionExternalCommentParams{
+		SubmittedAt:          tsPtr,
+		SubmittedNote:        in.Note,
+		ExternalProvider:     in.Provider,
+		ExternalTaskID:       in.ExternalTaskID,
+		ExternalCommentID:    in.ExternalCommentID,
+		ExternalCommentUrl:   in.ExternalCommentURL,
+		ExternalLastSyncedAt: tsPtr,
+		WorkspaceID:          in.WorkspaceID.String(),
+		ID:                   in.QuestionID.String(),
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	links := loadSQLiteQuestionTaskLinksByQuestion(ctx, q, in.WorkspaceID, in.QuestionID)
+	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, in.WorkspaceID), links)
+}
+
+// UpdateExternalReplies replaces the persisted external discussion replies and sync timestamp.
+func (r *QuestionRepository) UpdateExternalReplies(
+	ctx context.Context,
+	workspaceID, questionID uuid.UUID,
+	replies []question.ExternalReply,
+	syncedAt time.Time,
+) (question.Question, error) {
+	const op = "sqlite.QuestionRepository.UpdateExternalReplies"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, release, err := resolveWriteQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+	defer release()
+
+	var tsPtr *string
+	if !syncedAt.IsZero() {
+		s := db.FormatSQLiteTime(syncedAt.UTC())
+		tsPtr = &s
+	}
+	row, err := q.UpdateQuestionExternalReplies(ctx, sqlcgen.UpdateQuestionExternalRepliesParams{
+		ExternalRepliesJson:  question.EncodeExternalRepliesJSON(replies),
+		ExternalLastSyncedAt: tsPtr,
+		WorkspaceID:          workspaceID.String(),
+		ID:                   questionID.String(),
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	links := loadSQLiteQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID), links)
+}
+
+// ListWithExternalComment returns submitted active Questions linked to external comment threads.
+func (r *QuestionRepository) ListWithExternalComment(
+	ctx context.Context,
+	workspaceID uuid.UUID,
+	projectID *uuid.UUID,
+	provider string,
+) ([]question.Question, error) {
+	const op = "sqlite.QuestionRepository.ListWithExternalComment"
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolveReadQuerier(r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return nil, err
+	}
+
+	var projPtr, provPtr *string
+	if projectID != nil && *projectID != uuid.Nil {
+		s := projectID.String()
+		projPtr = &s
+	}
+	if p := strings.ToLower(strings.TrimSpace(provider)); p != "" {
+		provPtr = &p
+	}
+	rows, err := q.ListQuestionsWithExternalComment(ctx, sqlcgen.ListQuestionsWithExternalCommentParams{
+		WorkspaceID:      workspaceID.String(),
+		ProjectID:        projPtr,
+		ExternalProvider: provPtr,
+	})
+	if err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	actorMap := buildSQLiteActorLookup(ctx, q, workspaceID)
+	linksByQ := loadSQLiteQuestionTaskLinksMap(ctx, q, workspaceID)
+	out := make([]question.Question, 0, len(rows))
+	for _, row := range rows {
+		item, mapErr := mapSQLiteQuestion(row, actorMap, linksByQ[row.ID])
+		if mapErr != nil {
+			return nil, fmt.Errorf("%s: %w", op, mapErr)
+		}
+		out = append(out, item)
+	}
+	return out, nil
 }
 
 // Reopen transitions an active Question back to StatusOpen, clears resolution

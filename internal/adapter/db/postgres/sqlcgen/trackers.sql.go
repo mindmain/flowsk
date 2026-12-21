@@ -274,6 +274,8 @@ FROM tracker_connections
 WHERE workspace_id = $1
   AND provider = $2
   AND deleted_at IS NULL
+ORDER BY created_at ASC
+LIMIT 1
 `
 
 type GetTrackerConnectionByProviderParams struct {
@@ -281,7 +283,7 @@ type GetTrackerConnectionByProviderParams struct {
 	Provider    string    `json:"provider"`
 }
 
-// GetTrackerConnectionByProvider fetches an active external tracker connection for a workspace and provider slug.
+// GetTrackerConnectionByProvider fetches the earliest active external tracker connection for a workspace and provider slug.
 func (q *Queries) GetTrackerConnectionByProvider(ctx context.Context, arg GetTrackerConnectionByProviderParams) (TrackerConnection, error) {
 	row := q.db.QueryRow(ctx, getTrackerConnectionByProvider, arg.WorkspaceID, arg.Provider)
 	var i TrackerConnection
@@ -528,7 +530,7 @@ SELECT id, workspace_id, provider, display_name, api_token, api_base_url, defaul
 FROM tracker_connections
 WHERE workspace_id = $1
   AND deleted_at IS NULL
-ORDER BY provider ASC
+ORDER BY provider ASC, created_at ASC
 `
 
 // ListTrackerConnectionsByWorkspace lists all active external tracker connections in a workspace.
@@ -853,27 +855,29 @@ func (q *Queries) UpdateTrackerConnectionTestResult(ctx context.Context, arg Upd
 const updateTrackerProjectBinding = `-- name: UpdateTrackerProjectBinding :one
 UPDATE tracker_project_bindings
 SET
-    external_team_id = $1,
-    external_space_id = $2,
-    external_space_name = $3,
-    external_folder_id = $4,
-    external_folder_name = $5,
-    external_list_id = $6,
-    external_list_name = $7,
-    sync_direction = $8,
-    only_assigned_to_me = $9,
-    include_closed = $10,
-    status_map_json = $11,
-    last_cursor_ms = $12,
-    enabled = $13,
+    connection_id = $1,
+    external_team_id = $2,
+    external_space_id = $3,
+    external_space_name = $4,
+    external_folder_id = $5,
+    external_folder_name = $6,
+    external_list_id = $7,
+    external_list_name = $8,
+    sync_direction = $9,
+    only_assigned_to_me = $10,
+    include_closed = $11,
+    status_map_json = $12,
+    last_cursor_ms = $13,
+    enabled = $14,
     updated_at = NOW()
-WHERE workspace_id = $14
-  AND id = $15
+WHERE workspace_id = $15
+  AND id = $16
   AND deleted_at IS NULL
 RETURNING id, workspace_id, project_id, connection_id, provider, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, status_map_json, last_cursor_ms, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
 `
 
 type UpdateTrackerProjectBindingParams struct {
+	ConnectionID       uuid.UUID `json:"connection_id"`
 	ExternalTeamID     string    `json:"external_team_id"`
 	ExternalSpaceID    string    `json:"external_space_id"`
 	ExternalSpaceName  string    `json:"external_space_name"`
@@ -894,6 +898,7 @@ type UpdateTrackerProjectBindingParams struct {
 // UpdateTrackerProjectBinding updates hierarchy, direction, filter flags, status mappings, cursor, and enabled state.
 func (q *Queries) UpdateTrackerProjectBinding(ctx context.Context, arg UpdateTrackerProjectBindingParams) (TrackerProjectBinding, error) {
 	row := q.db.QueryRow(ctx, updateTrackerProjectBinding,
+		arg.ConnectionID,
 		arg.ExternalTeamID,
 		arg.ExternalSpaceID,
 		arg.ExternalSpaceName,

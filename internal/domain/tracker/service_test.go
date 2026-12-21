@@ -27,6 +27,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
@@ -1753,5 +1754,194 @@ func TestTrackerService_LiveConcurrentSingleFlightAndWithTryLockOnly(t *testing.
 		DryRun:      true,
 	}); err != nil || !res.Summary.DryRun {
 		t.Fatalf("expected WithTryLockOnly to succeed once lock released, got %+v (err=%v)", res, err)
+	}
+}
+
+func TestMultiConnectionAndNeutralQuestionComments(t *testing.T) {
+	t.Parallel()
+	h := newTrackerTestHarness(t)
+
+	// Add a second project and a second ClickUp mock server with a distinct token.
+	proj2, err := h.projSvc.CreateProject(h.ctx, project.CreateProjectInput{
+		WorkspaceID: h.wsID,
+		KeyPrefix:   "CL2",
+		Slug:        "client-two",
+		Name:        "Client Two",
+	})
+	if err != nil {
+		t.Fatalf("CreateProject proj2: %v", err)
+	}
+
+	srv2 := clickuptest.NewServer()
+	t.Cleanup(srv2.Close)
+	token2 := "pk_222222_SECONDCLIENT99"
+	srv2.SetToken(token2)
+
+	qSvc := question.NewService(h.adapter.QuestionRepository(), h.adapter.TxManager())
+	trkSvc := h.trackerSvc.(*tracker.ServiceImpl).WithQuestionService(qSvc)
+
+	// Create two distinct ClickUp connections in the SAME workspace.
+	conn1, err := trkSvc.UpsertConnection(h.ctx, tracker.UpsertConnectionInput{
+		WorkspaceID: h.wsID,
+		CreateNew:   true,
+		Provider:    tracker.ProviderClickUp,
+		DisplayName: "Client One ClickUp",
+		APIToken:    clickuptest.DefaultToken,
+		APIBaseURL:  h.cuServer.BaseURL(),
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertConnection conn1: %v", err)
+	}
+	conn2, err := trkSvc.UpsertConnection(h.ctx, tracker.UpsertConnectionInput{
+		WorkspaceID: h.wsID,
+		CreateNew:   true,
+		Provider:    tracker.ProviderClickUp,
+		DisplayName: "Client Two ClickUp",
+		APIToken:    token2,
+		APIBaseURL:  srv2.BaseURL(),
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertConnection conn2: %v", err)
+	}
+	if conn1.ID == conn2.ID {
+		t.Fatalf("expected two distinct connection IDs, both were %s", conn1.ID)
+	}
+	conns, err := trkSvc.ListConnections(h.ctx, h.wsID)
+	if err != nil || len(conns) != 2 {
+		t.Fatalf("expected 2 connections in workspace, got %+v (err=%v)", conns, err)
+	}
+
+	// Bind proj1 -> conn1 and proj2 -> conn2.
+	b1, err := trkSvc.UpsertProjectBinding(h.ctx, tracker.UpsertProjectBindingInput{
+		WorkspaceID:    h.wsID,
+		ConnectionID:   &conn1.ID,
+		ProjectID:      h.projID,
+		Provider:       tracker.ProviderClickUp,
+		ExternalListID: "list-core",
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertProjectBinding b1: %v", err)
+	}
+	b2, err := trkSvc.UpsertProjectBinding(h.ctx, tracker.UpsertProjectBindingInput{
+		WorkspaceID:    h.wsID,
+		ConnectionID:   &conn2.ID,
+		ProjectID:      proj2.ID,
+		Provider:       tracker.ProviderClickUp,
+		ExternalListID: "list-core",
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertProjectBinding b2: %v", err)
+	}
+	if b1.ConnectionID != conn1.ID || b2.ConnectionID != conn2.ID {
+		t.Fatalf("bindings wired wrong connections: b1=%s b2=%s", b1.ConnectionID, b2.ConnectionID)
+	}
+
+	// Create a ClickUp-linked task on proj2 and sync tasks via conn2.
+	if _, err := trkSvc.TriggerSync(h.ctx, tracker.TriggerSyncInput{
+		WorkspaceID: h.wsID,
+		ProjectID:   &proj2.ID,
+	}); err != nil {
+		t.Fatalf("TriggerSync proj2 initial: %v", err)
+	}
+	linkedTask, err := h.taskSvc.GetTaskByExternalID(h.ctx, h.wsID, proj2.ID, "CU-869abc1")
+	if err != nil {
+		t.Fatalf("GetTaskByExternalID proj2: %v", err)
+	}
+
+	// Create a structured question linked to the ClickUp task on proj2.
+	q, err := qSvc.CreateQuestion(h.ctx, question.CreateQuestionInput{
+		WorkspaceID: h.wsID,
+		ProjectID:   proj2.ID,
+		TaskID:      &linkedTask.ID,
+		Title:       "Which export format do you prefer?",
+		Context:     "Needed for monthly accounting export.",
+		AnswerMode:  question.AnswerModeSingleSelect,
+		Options: []question.Option{
+			{ID: "csv", Label: "CSV", Description: "Lightweight spreadsheet import", Recommended: true},
+			{ID: "pdf", Label: "PDF/A", Description: "Archival printable document"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateQuestion: %v", err)
+	}
+
+	// Publish to ClickUp: must route to conn2 (srv2) and emit ZERO Flowsk branding, markers, or internal key!
+	pub, err := trkSvc.PublishQuestionComment(h.ctx, tracker.PublishQuestionCommentInput{
+		WorkspaceID: h.wsID,
+		QuestionID:  q.ID,
+		NotifyAll:   false,
+	})
+	if err != nil {
+		t.Fatalf("PublishQuestionComment: %v", err)
+	}
+	if len(h.cuServer.CommentCalls()) != 0 {
+		t.Fatalf("expected conn1 mock server to receive 0 comments, got %d", len(h.cuServer.CommentCalls()))
+	}
+	calls2 := srv2.CommentCalls()
+	if len(calls2) != 1 {
+		t.Fatalf("expected conn2 mock server to receive 1 comment, got %d", len(calls2))
+	}
+	lowerBody := strings.ToLower(calls2[0].Text)
+	for _, forbidden := range []string{"flowsk", "claude:", "flowsk:", strings.ToLower(q.Identifier)} {
+		if strings.Contains(lowerBody, forbidden) {
+			t.Fatalf("published comment leaked forbidden branding/marker %q in body:\n%s", forbidden, calls2[0].Text)
+		}
+	}
+	if pub.Question.Status != question.StatusSubmitted || pub.ExternalCommentID == "" || pub.ExternalTaskID != "869abc1" {
+		t.Fatalf("unexpected PublishQuestionComment result: %+v", pub)
+	}
+
+	// Duplicate publish must fail with ErrConflict.
+	if _, err := trkSvc.PublishQuestionComment(h.ctx, tracker.PublishQuestionCommentInput{
+		WorkspaceID: h.wsID,
+		QuestionID:  q.ID,
+	}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate publish, got %v", err)
+	}
+
+	// Add 1 self reply (user 101) and 1 client reply (user 202) on srv2, then trigger sync!
+	t1 := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
+	srv2.AddCommentReply(pub.ExternalCommentID, clickuptest.MockCommentReply{
+		ID:       "r-self",
+		UserID:   "101",
+		Username: "mock-member",
+		Text:     "Following up on this!",
+		Date:     t1,
+	})
+	srv2.AddCommentReply(pub.ExternalCommentID, clickuptest.MockCommentReply{
+		ID:       "r-client",
+		UserID:   "202",
+		Username: "Client CFO",
+		Text:     "Let's go with CSV.",
+		Date:     t1.Add(2 * time.Minute),
+	})
+
+	syncRes, err := trkSvc.TriggerSync(h.ctx, tracker.TriggerSyncInput{
+		WorkspaceID: h.wsID,
+		ProjectID:   &proj2.ID,
+	})
+	if err != nil {
+		t.Fatalf("TriggerSync proj2 reply pull: %v", err)
+	}
+	if syncRes.Summary.QuestionRepliesSynced != 2 {
+		t.Fatalf("expected QuestionRepliesSynced=2, got %+v", syncRes.Summary)
+	}
+
+	reloaded, err := qSvc.GetQuestion(h.ctx, h.wsID, q.ID)
+	if err != nil {
+		t.Fatalf("GetQuestion after reply sync: %v", err)
+	}
+	if len(reloaded.ExternalReplies) != 2 {
+		t.Fatalf("expected 2 synced replies, got %+v", reloaded.ExternalReplies)
+	}
+	if !reloaded.ExternalReplies[0].IsSelf || reloaded.ExternalReplies[1].IsSelf {
+		t.Fatalf("unexpected IsSelf flags: %+v", reloaded.ExternalReplies)
+	}
+	if reloaded.ExternalReplies[1].Body != "Let's go with CSV." {
+		t.Fatalf("unexpected client reply body: %+v", reloaded.ExternalReplies[1])
 	}
 }

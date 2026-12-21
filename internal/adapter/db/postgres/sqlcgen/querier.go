@@ -119,7 +119,7 @@ type Querier interface {
 	GetTaskByIdentifier(ctx context.Context, arg GetTaskByIdentifierParams) (Task, error)
 	// GetTrackerConnectionByID fetches an active external tracker connection by workspace and connection UUID.
 	GetTrackerConnectionByID(ctx context.Context, arg GetTrackerConnectionByIDParams) (TrackerConnection, error)
-	// GetTrackerConnectionByProvider fetches an active external tracker connection for a workspace and provider slug.
+	// GetTrackerConnectionByProvider fetches the earliest active external tracker connection for a workspace and provider slug.
 	GetTrackerConnectionByProvider(ctx context.Context, arg GetTrackerConnectionByProviderParams) (TrackerConnection, error)
 	// GetTrackerProjectBindingByID fetches an active project binding by workspace and binding UUID.
 	GetTrackerProjectBindingByID(ctx context.Context, arg GetTrackerProjectBindingByIDParams) (TrackerProjectBinding, error)
@@ -146,6 +146,8 @@ type Querier interface {
 	InsertInstanceMetadataIfAbsent(ctx context.Context, arg InsertInstanceMetadataIfAbsentParams) error
 	// InsertQuestionTask links an active question and active task inside the same workspace idempotently.
 	InsertQuestionTask(ctx context.Context, arg InsertQuestionTaskParams) error
+	// LinkQuestionExternalComment attaches an external tracker comment ID to a question and marks it submitted.
+	LinkQuestionExternalComment(ctx context.Context, arg LinkQuestionExternalCommentParams) (Question, error)
 	// ListActorsByWorkspace lists active actors in a workspace with optional kind filtering ('human' or 'agent').
 	ListActorsByWorkspace(ctx context.Context, arg ListActorsByWorkspaceParams) ([]Actor, error)
 	// ListAgentClaimableTasks discovers actionable, unblocked tasks eligible to be claimed by an autonomous agent.
@@ -183,6 +185,8 @@ type Querier interface {
 	// ListQuestions returns active questions across active workspace projects with optional filters
 	// for project, objective, task, status, and case-insensitive substring search.
 	ListQuestions(ctx context.Context, arg ListQuestionsParams) ([]Question, error)
+	// ListQuestionsWithExternalComment returns submitted active questions linked to external comment threads.
+	ListQuestionsWithExternalComment(ctx context.Context, arg ListQuestionsWithExternalCommentParams) ([]Question, error)
 	// ListTaskComments returns active comments on a task ordered chronologically, with optional kind filtering.
 	ListTaskComments(ctx context.Context, arg ListTaskCommentsParams) ([]TaskComment, error)
 	// ListTaskLabels returns all active labels currently attached to a task within a workspace.
@@ -268,6 +272,8 @@ type Querier interface {
 	UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error)
 	// UpdateQuestion performs an atomic update on mutable metadata and nullable objective/task links of an active question.
 	UpdateQuestion(ctx context.Context, arg UpdateQuestionParams) (Question, error)
+	// UpdateQuestionExternalReplies persists synchronized external comment thread replies and timestamp.
+	UpdateQuestionExternalReplies(ctx context.Context, arg UpdateQuestionExternalRepliesParams) (Question, error)
 	// UpdateTask performs an atomic update on mutable metadata fields (including nullable foreign keys) of an active task.
 	UpdateTask(ctx context.Context, arg UpdateTaskParams) (Task, error)
 	// UpdateTaskExternalSyncMetadata updates ONLY the 7 external tracker sync metadata columns on an active task without mutating updated_at.

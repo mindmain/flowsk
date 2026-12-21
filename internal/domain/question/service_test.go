@@ -320,6 +320,72 @@ func (r *memQuestionRepo) Submit(_ context.Context, workspaceID, questionID uuid
 	return out, err
 }
 
+func (r *memQuestionRepo) LinkExternalComment(_ context.Context, in question.LinkExternalCommentInput) (question.Question, error) {
+	const op = "mem.QuestionRepo.LinkExternalComment"
+	var out question.Question
+	err := r.writeState(op, func(s *memScope) error {
+		cur, ok := s.questions[in.QuestionID]
+		if !ok || cur.WorkspaceID != in.WorkspaceID || cur.DeletedAt != nil {
+			return errs.New(errs.ErrNotFound, op, "question not found")
+		}
+		ts := in.SubmittedAt.UTC()
+		cur.Status = question.StatusSubmitted
+		cur.SubmittedAt = &ts
+		if in.Note != "" {
+			cur.SubmittedNote = in.Note
+		}
+		cur.ExternalProvider = in.Provider
+		cur.ExternalTaskID = in.ExternalTaskID
+		cur.ExternalCommentID = in.ExternalCommentID
+		cur.ExternalCommentURL = in.ExternalCommentURL
+		cur.ExternalLastSyncedAt = &ts
+		cur.UpdatedAt = ts
+		s.questions[in.QuestionID] = cur
+		out = cur.Clone()
+		return nil
+	})
+	return out, err
+}
+
+func (r *memQuestionRepo) UpdateExternalReplies(_ context.Context, workspaceID, questionID uuid.UUID, replies []question.ExternalReply, syncedAt time.Time) (question.Question, error) {
+	const op = "mem.QuestionRepo.UpdateExternalReplies"
+	var out question.Question
+	err := r.writeState(op, func(s *memScope) error {
+		cur, ok := s.questions[questionID]
+		if !ok || cur.WorkspaceID != workspaceID || cur.DeletedAt != nil {
+			return errs.New(errs.ErrNotFound, op, "question not found")
+		}
+		ts := syncedAt.UTC()
+		cur.ExternalReplies = append([]question.ExternalReply(nil), replies...)
+		cur.ExternalLastSyncedAt = &ts
+		cur.UpdatedAt = ts
+		s.questions[questionID] = cur
+		out = cur.Clone()
+		return nil
+	})
+	return out, err
+}
+
+func (r *memQuestionRepo) ListWithExternalComment(_ context.Context, workspaceID uuid.UUID, projectID *uuid.UUID, provider string) ([]question.Question, error) {
+	var out []question.Question
+	err := r.readState(func(m map[uuid.UUID]question.Question) error {
+		for _, q := range m {
+			if q.WorkspaceID != workspaceID || q.DeletedAt != nil || q.Status != question.StatusSubmitted || q.ExternalCommentID == "" {
+				continue
+			}
+			if projectID != nil && *projectID != uuid.Nil && q.ProjectID != *projectID {
+				continue
+			}
+			if provider != "" && q.ExternalProvider != provider {
+				continue
+			}
+			out = append(out, q.Clone())
+		}
+		return nil
+	})
+	return out, err
+}
+
 func (r *memQuestionRepo) Reopen(_ context.Context, workspaceID, questionID uuid.UUID, ctxBody *string) (question.Question, error) {
 	const op = "mem.QuestionRepo.Reopen"
 	var out question.Question
@@ -891,5 +957,125 @@ func TestQuestionSubmittedStatusLifecycleAndDedup(t *testing.T) {
 		Note:        strings.Repeat("x", 1001),
 	}); !errors.Is(err, errs.ErrValidation) {
 		t.Fatalf("expected ErrValidation for oversized note, got %v", err)
+	}
+}
+
+func TestLinkExternalCommentAndSyncExternalReplies(t *testing.T) {
+	env := newMemQuestionEnv()
+	wsID := uuid.New()
+	projID := uuid.New()
+	actorID := uuid.New()
+	env.prefixes[projID] = "CU"
+	svc := question.NewService(newMemQuestionRepo(env), env)
+	ctx := authctx.WithIdentity(context.Background(), authctx.Identity{
+		WorkspaceID: wsID,
+		ActorID:     actorID,
+		Kind:        authctx.ActorKindHuman,
+		Handle:      "owner",
+	})
+
+	q, err := svc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Title:       "Which export format should invoices use?",
+	})
+	if err != nil {
+		t.Fatalf("CreateQuestion: %v", err)
+	}
+	auditBefore := len(env.audits)
+
+	// Linking transitions open -> submitted and stores external comment details.
+	linkedAt := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	linked, err := svc.LinkExternalComment(ctx, question.LinkExternalCommentInput{
+		WorkspaceID:        wsID,
+		QuestionID:         q.ID,
+		Provider:           "ClickUp",
+		ExternalTaskID:     "869abc1",
+		ExternalCommentID:  "cu-comment-1",
+		ExternalCommentURL: "https://app.clickup.com/t/869abc1",
+		SubmittedAt:        linkedAt,
+	})
+	if err != nil {
+		t.Fatalf("LinkExternalComment: %v", err)
+	}
+	if linked.Status != question.StatusSubmitted || linked.ExternalProvider != "clickup" || linked.ExternalCommentID != "cu-comment-1" {
+		t.Fatalf("unexpected linked question: %+v", linked)
+	}
+
+	// Duplicate link must fail with ErrConflict.
+	if _, err := svc.LinkExternalComment(ctx, question.LinkExternalCommentInput{
+		WorkspaceID:       wsID,
+		QuestionID:        q.ID,
+		Provider:          "clickup",
+		ExternalTaskID:    "869abc1",
+		ExternalCommentID: "cu-comment-2",
+	}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate link, got %v", err)
+	}
+
+	// ListQuestionsWithExternalComment returns only linked submitted questions.
+	listed, err := svc.ListQuestionsWithExternalComment(ctx, wsID, &projID, "clickup")
+	if err != nil || len(listed) != 1 || listed[0].ID != q.ID {
+		t.Fatalf("ListQuestionsWithExternalComment = %+v (err=%v)", listed, err)
+	}
+
+	// First reply sync records 2 sorted replies and writes 1 audit entry.
+	r1Time := time.Date(2026, 12, 21, 15, 10, 0, 0, time.UTC)
+	r2Time := time.Date(2026, 12, 21, 15, 5, 0, 0, time.UTC)
+	auditsAfterLink := len(env.audits)
+	synced, newCnt, err := svc.SyncExternalReplies(ctx, question.SyncExternalRepliesInput{
+		WorkspaceID: wsID,
+		QuestionID:  q.ID,
+		Replies: []question.ExternalReply{
+			{ID: "r1", AuthorID: "202", AuthorName: "Client", Body: "PDF/A please", CreatedAt: r1Time},
+			{ID: "r2", AuthorID: "101", AuthorName: "Team", Body: "Got it, checking!", CreatedAt: r2Time, IsSelf: true},
+			{ID: "r1", AuthorID: "202", AuthorName: "Client", Body: "PDF/A please", CreatedAt: r1Time},
+		},
+		SyncedAt: r1Time.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("SyncExternalReplies first: %v", err)
+	}
+	if newCnt != 2 || len(synced.ExternalReplies) != 2 || synced.ExternalReplies[0].ID != "r2" || synced.ExternalReplies[1].ID != "r1" {
+		t.Fatalf("unexpected first sync result newCnt=%d replies=%+v", newCnt, synced.ExternalReplies)
+	}
+	if len(env.audits) != auditsAfterLink+1 {
+		t.Fatalf("expected 1 new audit entry on reply change, before=%d after=%d", auditsAfterLink, len(env.audits))
+	}
+
+	// Re-syncing identical replies reports newCnt=0 and skips audit entry.
+	auditsAfterFirstSync := len(env.audits)
+	_, newCnt2, err := svc.SyncExternalReplies(ctx, question.SyncExternalRepliesInput{
+		WorkspaceID: wsID,
+		QuestionID:  q.ID,
+		Replies:     synced.ExternalReplies,
+		SyncedAt:    r1Time.Add(2 * time.Minute),
+	})
+	if err != nil || newCnt2 != 0 {
+		t.Fatalf("expected idempotent second sync (newCnt=0), got newCnt=%d err=%v", newCnt2, err)
+	}
+	if len(env.audits) != auditsAfterFirstSync {
+		t.Fatalf("expected no audit entry when replies unchanged, before=%d after=%d", auditsAfterFirstSync, len(env.audits))
+	}
+	if auditsAfterLink <= auditBefore {
+		t.Fatalf("expected LinkExternalComment to emit an audit entry")
+	}
+
+	// Linking an answered or dismissed question must fail precondition.
+	if _, err := svc.AnswerQuestion(ctx, question.AnswerQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  q.ID,
+		Answer:      "PDF/A",
+	}); err != nil {
+		t.Fatalf("AnswerQuestion: %v", err)
+	}
+	if _, err := svc.LinkExternalComment(ctx, question.LinkExternalCommentInput{
+		WorkspaceID:       wsID,
+		QuestionID:        q.ID,
+		Provider:          "clickup",
+		ExternalTaskID:    "869abc1",
+		ExternalCommentID: "cu-comment-3",
+	}); !errors.Is(err, errs.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed linking answered question, got %v", err)
 	}
 }

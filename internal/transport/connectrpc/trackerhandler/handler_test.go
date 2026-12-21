@@ -321,6 +321,11 @@ func (s *spyTrackerService) GetConnection(context.Context, uuid.UUID, tracker.Pr
 	return tracker.ConnectionSummary{}, nil
 }
 
+func (s *spyTrackerService) GetConnectionByID(context.Context, uuid.UUID, uuid.UUID) (tracker.ConnectionSummary, error) {
+	s.calls.Add(1)
+	return tracker.ConnectionSummary{}, nil
+}
+
 func (s *spyTrackerService) ListConnections(context.Context, uuid.UUID) ([]tracker.ConnectionSummary, error) {
 	s.calls.Add(1)
 	return nil, nil
@@ -332,6 +337,11 @@ func (s *spyTrackerService) UpsertConnection(context.Context, tracker.UpsertConn
 }
 
 func (s *spyTrackerService) DeleteConnection(context.Context, uuid.UUID, tracker.ProviderKind) (bool, error) {
+	s.calls.Add(1)
+	return false, nil
+}
+
+func (s *spyTrackerService) DeleteConnectionByID(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
 	s.calls.Add(1)
 	return false, nil
 }
@@ -364,6 +374,16 @@ func (s *spyTrackerService) DeleteProjectBinding(context.Context, uuid.UUID, uui
 func (s *spyTrackerService) TriggerSync(context.Context, tracker.TriggerSyncInput) (tracker.TriggerSyncResult, error) {
 	s.calls.Add(1)
 	return tracker.TriggerSyncResult{}, nil
+}
+
+func (s *spyTrackerService) PublishQuestionComment(context.Context, tracker.PublishQuestionCommentInput) (tracker.PublishQuestionCommentResult, error) {
+	s.calls.Add(1)
+	return tracker.PublishQuestionCommentResult{}, nil
+}
+
+func (s *spyTrackerService) SyncQuestionReplies(context.Context, tracker.SyncQuestionRepliesInput) (tracker.SyncQuestionRepliesResult, error) {
+	s.calls.Add(1)
+	return tracker.SyncQuestionRepliesResult{}, nil
 }
 
 func TestTrackerHandler_WorkspaceOwnershipAndEdgeGuards(t *testing.T) {
@@ -507,6 +527,25 @@ func TestTrackerHandler_WorkspaceOwnershipAndEdgeGuards(t *testing.T) {
 				return cErr
 			},
 		},
+		{
+			name: "PublishQuestionComment",
+			call: func() error {
+				_, cErr := client.PublishQuestionComment(ctx, connect.NewRequest(&flowsk_tracker_pb.PublishQuestionCommentRequest{
+					WorkspaceId: foreignWS.String(),
+					QuestionId:  bindingID.String(),
+				}))
+				return cErr
+			},
+		},
+		{
+			name: "SyncQuestionReplies",
+			call: func() error {
+				_, cErr := client.SyncQuestionReplies(ctx, connect.NewRequest(&flowsk_tracker_pb.SyncQuestionRepliesRequest{
+					WorkspaceId: foreignWS.String(),
+				}))
+				return cErr
+			},
+		},
 	}
 
 	for _, tc := range crossTenantCases {
@@ -515,7 +554,7 @@ func TestTrackerHandler_WorkspaceOwnershipAndEdgeGuards(t *testing.T) {
 		}
 	}
 	if spy.calls.Load() != 0 {
-		t.Fatalf("expected transport ownership guard to reject all 10 RPCs before calling tracker.Service, got %d calls", spy.calls.Load())
+		t.Fatalf("expected transport ownership guard to reject all 12 RPCs before calling tracker.Service, got %d calls", spy.calls.Load())
 	}
 
 	// Uninitialized handler, nil request, and canceled context edge checks.

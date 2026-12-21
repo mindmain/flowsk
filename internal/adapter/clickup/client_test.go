@@ -769,3 +769,60 @@ func TestClickUpTestServer_DeepCloneRawBodyAndNegativePageGuard(t *testing.T) {
 		t.Fatalf("expected 400 Bad Request for negative page, got %d (%s)", badResp.StatusCode, string(bodyBytes))
 	}
 }
+
+func TestClickUpClient_CreateTaskCommentAndListReplies(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	srv := clickuptest.NewServer()
+	defer srv.Close()
+
+	client := clickup.NewClient(clickup.Config{})
+	creds := tracker.Credentials{
+		APIToken: clickuptest.DefaultToken,
+		BaseURL:  srv.BaseURL(),
+	}
+
+	created, err := client.CreateTaskComment(ctx, creds, "869abc1", "Can we confirm VAT rounding?", true)
+	if err != nil {
+		t.Fatalf("CreateTaskComment: %v", err)
+	}
+	if created.ID == "" {
+		t.Fatalf("expected deterministic comment ID, got %+v", created)
+	}
+	calls := srv.CommentCalls()
+	if len(calls) != 1 || calls[0].TaskID != "869abc1" || calls[0].CommentID != created.ID || !calls[0].NotifyAll {
+		t.Fatalf("unexpected comment calls: %+v", calls)
+	}
+
+	t1 := time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 21, 14, 5, 0, 0, time.UTC)
+	srv.AddCommentReply(created.ID, clickuptest.MockCommentReply{
+		ID:       "reply-2",
+		UserID:   "202",
+		Username: "Client Bob",
+		Text:     "Second reply",
+		Date:     t2,
+	})
+	srv.AddCommentReply(created.ID, clickuptest.MockCommentReply{
+		ID:       "reply-1",
+		UserID:   "101",
+		Username: "Owner Alice",
+		Text:     "First reply",
+		Date:     t1,
+	})
+
+	replies, err := client.ListCommentReplies(ctx, creds, created.ID)
+	if err != nil {
+		t.Fatalf("ListCommentReplies: %v", err)
+	}
+	if len(replies) != 2 {
+		t.Fatalf("expected 2 replies, got %+v", replies)
+	}
+	if replies[0].ID != "reply-1" || replies[0].Body != "First reply" || replies[0].AuthorID != "101" {
+		t.Fatalf("unexpected first reply: %+v", replies[0])
+	}
+	if replies[1].ID != "reply-2" || replies[1].Body != "Second reply" || replies[1].AuthorName != "Client Bob" {
+		t.Fatalf("unexpected second reply: %+v", replies[1])
+	}
+}

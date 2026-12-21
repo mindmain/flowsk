@@ -792,7 +792,7 @@ func exportSQLiteSnapshotFiltered(
 	}
 
 	// 12. questions
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, submitted_at, submitted_note, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
@@ -800,15 +800,19 @@ func exportSQLiteSnapshotFiltered(
 		var (
 			idStr, wsStr, projStr, ident, title, ctxBody, status, answer, createdStr, updatedStr string
 			answerMode, optionsJSON, selectedOptionIDsJSON, submittedNote                        string
+			extProvider, extTaskID, extCommentID, extCommentURL, extRepliesJSON                  string
 			seq, prio, allowCustomInt                                                            int64
-			objPtr, taskPtr, askedByPtr, answeredByPtr, answeredAtPtr, submittedAtPtr, delPtr    *string
+			objPtr, taskPtr, askedByPtr, answeredByPtr, answeredAtPtr, submittedAtPtr            *string
+			extLastSyncedPtr, delPtr                                                             *string
 		)
 		if sErr := rows.Scan(
 			&idStr, &wsStr, &projStr, &objPtr, &taskPtr, &seq, &ident,
 			&title, &ctxBody, &status, &prio, &answer,
 			&answerMode, &optionsJSON, &allowCustomInt, &selectedOptionIDsJSON,
 			&askedByPtr, &answeredByPtr,
-			&answeredAtPtr, &submittedAtPtr, &submittedNote, &createdStr, &updatedStr, &delPtr,
+			&answeredAtPtr, &submittedAtPtr, &submittedNote,
+			&extProvider, &extTaskID, &extCommentID, &extCommentURL, &extRepliesJSON, &extLastSyncedPtr,
+			&createdStr, &updatedStr, &delPtr,
 		); sErr != nil {
 			_ = rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan question: %w", op, sErr)
@@ -838,6 +842,12 @@ func exportSQLiteSnapshotFiltered(
 			AnsweredAt:            parseNullableSQLiteTime(answeredAtPtr),
 			SubmittedAt:           parseNullableSQLiteTime(submittedAtPtr),
 			SubmittedNote:         submittedNote,
+			ExternalProvider:      extProvider,
+			ExternalTaskID:        extTaskID,
+			ExternalCommentID:     extCommentID,
+			ExternalCommentURL:    extCommentURL,
+			ExternalRepliesJSON:   extRepliesJSON,
+			ExternalLastSyncedAt:  parseNullableSQLiteTime(extLastSyncedPtr),
 			CreatedAt:             db.ParseSQLiteTime(createdStr),
 			UpdatedAt:             db.ParseSQLiteTime(updatedStr),
 			DeletedAt:             parseNullableSQLiteTime(delPtr),
@@ -1447,6 +1457,10 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 		if selJSON == "" {
 			selJSON = "[]"
 		}
+		extRepliesJSON := strings.TrimSpace(r.ExternalRepliesJSON)
+		if extRepliesJSON == "" {
+			extRepliesJSON = "[]"
+		}
 		allowCustomInt := int64(1)
 		if mode != "text" && !r.AllowCustomAnswer {
 			allowCustomInt = 0
@@ -1457,8 +1471,11 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 				title, context, status, priority_rank, answer,
 				answer_mode, options_json, allow_custom_answer, selected_option_ids_json,
 				asked_by_actor_id, answered_by_actor_id,
-				answered_at, submitted_at, submitted_note, created_at, updated_at, deleted_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				answered_at, submitted_at, submitted_note,
+				external_provider, external_task_id, external_comment_id,
+				external_comment_url, external_replies_json, external_last_synced_at,
+				created_at, updated_at, deleted_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			r.ID.String(), r.WorkspaceID.String(), r.ProjectID.String(),
 			formatUUIDPtr(r.ObjectiveID), formatUUIDPtr(r.TaskID), r.SequenceNumber, r.Identifier,
@@ -1467,6 +1484,8 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 			formatUUIDPtr(r.AskedByActorID), formatUUIDPtr(r.AnsweredByActorID),
 			formatSQLiteTimePtr(r.AnsweredAt),
 			formatSQLiteTimePtr(r.SubmittedAt), r.SubmittedNote,
+			r.ExternalProvider, r.ExternalTaskID, r.ExternalCommentID,
+			r.ExternalCommentURL, extRepliesJSON, formatSQLiteTimePtr(r.ExternalLastSyncedAt),
 			formatSQLiteTimeReq(r.CreatedAt), formatSQLiteTimeReq(r.UpdatedAt), formatSQLiteTimePtr(r.DeletedAt),
 		); err != nil {
 			return db.MapSQLDriverError(op, err)

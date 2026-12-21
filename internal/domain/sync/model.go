@@ -576,6 +576,18 @@ type QuestionRow struct {
 	SubmittedAt *time.Time
 	// SubmittedNote holds the optional external tracking reference note.
 	SubmittedNote string
+	// ExternalProvider identifies the linked external tracker provider (for example, "clickup").
+	ExternalProvider string
+	// ExternalTaskID identifies the upstream task hosting the published question comment.
+	ExternalTaskID string
+	// ExternalCommentID identifies the top-level upstream comment thread root.
+	ExternalCommentID string
+	// ExternalCommentURL holds the optional upstream task/comment link.
+	ExternalCommentURL string
+	// ExternalRepliesJSON holds the canonicalized JSON array of synchronized external replies.
+	ExternalRepliesJSON string
+	// ExternalLastSyncedAt holds the optional UTC timestamp of the last reply sync.
+	ExternalLastSyncedAt *time.Time
 	// CreatedAt is the UTC creation timestamp.
 	CreatedAt time.Time
 	// UpdatedAt is the UTC modification timestamp.
@@ -745,6 +757,8 @@ func (s InstanceSnapshot) Clone() InstanceSnapshot {
 		r.AskedByActorID = cloneUUIDPtr(r.AskedByActorID)
 		r.AnsweredByActorID = cloneUUIDPtr(r.AnsweredByActorID)
 		r.AnsweredAt = cloneTimePtr(r.AnsweredAt)
+		r.SubmittedAt = cloneTimePtr(r.SubmittedAt)
+		r.ExternalLastSyncedAt = cloneTimePtr(r.ExternalLastSyncedAt)
 		r.DeletedAt = cloneTimePtr(r.DeletedAt)
 		return r
 	})
@@ -959,7 +973,10 @@ func NormalizeSnapshot(snap InstanceSnapshot) InstanceSnapshot {
 	})
 
 	for i := range out.Questions {
+		out.Questions[i].ExternalRepliesJSON = canonicalizeSyncJSONArray(out.Questions[i].ExternalRepliesJSON)
 		out.Questions[i].AnsweredAt = CanonicalizeTimePtr(out.Questions[i].AnsweredAt)
+		out.Questions[i].SubmittedAt = CanonicalizeTimePtr(out.Questions[i].SubmittedAt)
+		out.Questions[i].ExternalLastSyncedAt = CanonicalizeTimePtr(out.Questions[i].ExternalLastSyncedAt)
 		out.Questions[i].CreatedAt = CanonicalizeTime(out.Questions[i].CreatedAt)
 		out.Questions[i].UpdatedAt = CanonicalizeTime(out.Questions[i].UpdatedAt)
 		out.Questions[i].DeletedAt = CanonicalizeTimePtr(out.Questions[i].DeletedAt)
@@ -1219,9 +1236,15 @@ type canonicalQuestion struct {
 	AskedByActorID        *string `json:"asked_by_actor_id"`
 	AnsweredByActorID *string `json:"answered_by_actor_id"`
 	AnsweredAt        *string `json:"answered_at"`
-	SubmittedAt       *string `json:"submitted_at"`
-	SubmittedNote     string  `json:"submitted_note"`
-	CreatedAt         string  `json:"created_at"`
+	SubmittedAt          *string `json:"submitted_at"`
+	SubmittedNote        string  `json:"submitted_note"`
+	ExternalProvider     string  `json:"external_provider"`
+	ExternalTaskID       string  `json:"external_task_id"`
+	ExternalCommentID    string  `json:"external_comment_id"`
+	ExternalCommentURL   string  `json:"external_comment_url"`
+	ExternalRepliesJSON  string  `json:"external_replies_json"`
+	ExternalLastSyncedAt *string `json:"external_last_synced_at"`
+	CreatedAt            string  `json:"created_at"`
 	UpdatedAt         string  `json:"updated_at"`
 	DeletedAt         *string `json:"deleted_at"`
 }
@@ -1510,6 +1533,12 @@ func toCanonicalQuestion(r QuestionRow) canonicalQuestion {
 		AnsweredAt:            FormatCanonicalTimePtr(r.AnsweredAt),
 		SubmittedAt:           FormatCanonicalTimePtr(r.SubmittedAt),
 		SubmittedNote:         r.SubmittedNote,
+		ExternalProvider:      r.ExternalProvider,
+		ExternalTaskID:        r.ExternalTaskID,
+		ExternalCommentID:     r.ExternalCommentID,
+		ExternalCommentURL:    r.ExternalCommentURL,
+		ExternalRepliesJSON:   canonicalizeSyncJSONArray(r.ExternalRepliesJSON),
+		ExternalLastSyncedAt:  FormatCanonicalTimePtr(r.ExternalLastSyncedAt),
 		CreatedAt:             FormatCanonicalTime(r.CreatedAt),
 		UpdatedAt:             FormatCanonicalTime(r.UpdatedAt),
 		DeletedAt:             FormatCanonicalTimePtr(r.DeletedAt),

@@ -72,6 +72,12 @@ const (
 	// TrackerServiceTriggerSyncProcedure is the fully-qualified name of the TrackerService's
 	// TriggerSync RPC.
 	TrackerServiceTriggerSyncProcedure = "/flowsk.tracker.v1.TrackerService/TriggerSync"
+	// TrackerServicePublishQuestionCommentProcedure is the fully-qualified name of the TrackerService's
+	// PublishQuestionComment RPC.
+	TrackerServicePublishQuestionCommentProcedure = "/flowsk.tracker.v1.TrackerService/PublishQuestionComment"
+	// TrackerServiceSyncQuestionRepliesProcedure is the fully-qualified name of the TrackerService's
+	// SyncQuestionReplies RPC.
+	TrackerServiceSyncQuestionRepliesProcedure = "/flowsk.tracker.v1.TrackerService/SyncQuestionReplies"
 )
 
 // TrackerServiceClient is a client for the flowsk.tracker.v1.TrackerService service.
@@ -116,6 +122,16 @@ type TrackerServiceClient interface {
 	// Authorization: requires authenticated actor_id belonging to workspace_id.
 	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, UNAVAILABLE.
 	TriggerSync(context.Context, *connect.Request[v1.TriggerSyncRequest]) (*connect.Response[v1.TriggerSyncResponse], error)
+	// PublishQuestionComment manually posts a neutral clarification comment (no Flowsk branding/markers)
+	// onto the linked external tracker task and links the resulting comment ID to the question.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION, UNAVAILABLE.
+	PublishQuestionComment(context.Context, *connect.Request[v1.PublishQuestionCommentRequest]) (*connect.Response[v1.PublishQuestionCommentResponse], error)
+	// SyncQuestionReplies fetches threaded replies for submitted externally-linked questions and stores
+	// them as read-only discussion context without mutating upstream tracker comments.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, UNAVAILABLE.
+	SyncQuestionReplies(context.Context, *connect.Request[v1.SyncQuestionRepliesRequest]) (*connect.Response[v1.SyncQuestionRepliesResponse], error)
 }
 
 // NewTrackerServiceClient constructs a client for the flowsk.tracker.v1.TrackerService service. By
@@ -189,21 +205,35 @@ func NewTrackerServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(trackerServiceMethods.ByName("TriggerSync")),
 			connect.WithClientOptions(opts...),
 		),
+		publishQuestionComment: connect.NewClient[v1.PublishQuestionCommentRequest, v1.PublishQuestionCommentResponse](
+			httpClient,
+			baseURL+TrackerServicePublishQuestionCommentProcedure,
+			connect.WithSchema(trackerServiceMethods.ByName("PublishQuestionComment")),
+			connect.WithClientOptions(opts...),
+		),
+		syncQuestionReplies: connect.NewClient[v1.SyncQuestionRepliesRequest, v1.SyncQuestionRepliesResponse](
+			httpClient,
+			baseURL+TrackerServiceSyncQuestionRepliesProcedure,
+			connect.WithSchema(trackerServiceMethods.ByName("SyncQuestionReplies")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // trackerServiceClient implements TrackerServiceClient.
 type trackerServiceClient struct {
-	getConnection        *connect.Client[v1.GetConnectionRequest, v1.GetConnectionResponse]
-	listConnections      *connect.Client[v1.ListConnectionsRequest, v1.ListConnectionsResponse]
-	upsertConnection     *connect.Client[v1.UpsertConnectionRequest, v1.UpsertConnectionResponse]
-	deleteConnection     *connect.Client[v1.DeleteConnectionRequest, v1.DeleteConnectionResponse]
-	testConnection       *connect.Client[v1.TestConnectionRequest, v1.TestConnectionResponse]
-	discoverHierarchy    *connect.Client[v1.DiscoverHierarchyRequest, v1.DiscoverHierarchyResponse]
-	listProjectBindings  *connect.Client[v1.ListProjectBindingsRequest, v1.ListProjectBindingsResponse]
-	upsertProjectBinding *connect.Client[v1.UpsertProjectBindingRequest, v1.UpsertProjectBindingResponse]
-	deleteProjectBinding *connect.Client[v1.DeleteProjectBindingRequest, v1.DeleteProjectBindingResponse]
-	triggerSync          *connect.Client[v1.TriggerSyncRequest, v1.TriggerSyncResponse]
+	getConnection          *connect.Client[v1.GetConnectionRequest, v1.GetConnectionResponse]
+	listConnections        *connect.Client[v1.ListConnectionsRequest, v1.ListConnectionsResponse]
+	upsertConnection       *connect.Client[v1.UpsertConnectionRequest, v1.UpsertConnectionResponse]
+	deleteConnection       *connect.Client[v1.DeleteConnectionRequest, v1.DeleteConnectionResponse]
+	testConnection         *connect.Client[v1.TestConnectionRequest, v1.TestConnectionResponse]
+	discoverHierarchy      *connect.Client[v1.DiscoverHierarchyRequest, v1.DiscoverHierarchyResponse]
+	listProjectBindings    *connect.Client[v1.ListProjectBindingsRequest, v1.ListProjectBindingsResponse]
+	upsertProjectBinding   *connect.Client[v1.UpsertProjectBindingRequest, v1.UpsertProjectBindingResponse]
+	deleteProjectBinding   *connect.Client[v1.DeleteProjectBindingRequest, v1.DeleteProjectBindingResponse]
+	triggerSync            *connect.Client[v1.TriggerSyncRequest, v1.TriggerSyncResponse]
+	publishQuestionComment *connect.Client[v1.PublishQuestionCommentRequest, v1.PublishQuestionCommentResponse]
+	syncQuestionReplies    *connect.Client[v1.SyncQuestionRepliesRequest, v1.SyncQuestionRepliesResponse]
 }
 
 // GetConnection calls flowsk.tracker.v1.TrackerService.GetConnection.
@@ -256,6 +286,16 @@ func (c *trackerServiceClient) TriggerSync(ctx context.Context, req *connect.Req
 	return c.triggerSync.CallUnary(ctx, req)
 }
 
+// PublishQuestionComment calls flowsk.tracker.v1.TrackerService.PublishQuestionComment.
+func (c *trackerServiceClient) PublishQuestionComment(ctx context.Context, req *connect.Request[v1.PublishQuestionCommentRequest]) (*connect.Response[v1.PublishQuestionCommentResponse], error) {
+	return c.publishQuestionComment.CallUnary(ctx, req)
+}
+
+// SyncQuestionReplies calls flowsk.tracker.v1.TrackerService.SyncQuestionReplies.
+func (c *trackerServiceClient) SyncQuestionReplies(ctx context.Context, req *connect.Request[v1.SyncQuestionRepliesRequest]) (*connect.Response[v1.SyncQuestionRepliesResponse], error) {
+	return c.syncQuestionReplies.CallUnary(ctx, req)
+}
+
 // TrackerServiceHandler is an implementation of the flowsk.tracker.v1.TrackerService service.
 type TrackerServiceHandler interface {
 	// GetConnection retrieves the redacted external tracker connection for a workspace and provider.
@@ -298,6 +338,16 @@ type TrackerServiceHandler interface {
 	// Authorization: requires authenticated actor_id belonging to workspace_id.
 	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, UNAVAILABLE.
 	TriggerSync(context.Context, *connect.Request[v1.TriggerSyncRequest]) (*connect.Response[v1.TriggerSyncResponse], error)
+	// PublishQuestionComment manually posts a neutral clarification comment (no Flowsk branding/markers)
+	// onto the linked external tracker task and links the resulting comment ID to the question.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION, UNAVAILABLE.
+	PublishQuestionComment(context.Context, *connect.Request[v1.PublishQuestionCommentRequest]) (*connect.Response[v1.PublishQuestionCommentResponse], error)
+	// SyncQuestionReplies fetches threaded replies for submitted externally-linked questions and stores
+	// them as read-only discussion context without mutating upstream tracker comments.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, UNAVAILABLE.
+	SyncQuestionReplies(context.Context, *connect.Request[v1.SyncQuestionRepliesRequest]) (*connect.Response[v1.SyncQuestionRepliesResponse], error)
 }
 
 // NewTrackerServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -367,6 +417,18 @@ func NewTrackerServiceHandler(svc TrackerServiceHandler, opts ...connect.Handler
 		connect.WithSchema(trackerServiceMethods.ByName("TriggerSync")),
 		connect.WithHandlerOptions(opts...),
 	)
+	trackerServicePublishQuestionCommentHandler := connect.NewUnaryHandler(
+		TrackerServicePublishQuestionCommentProcedure,
+		svc.PublishQuestionComment,
+		connect.WithSchema(trackerServiceMethods.ByName("PublishQuestionComment")),
+		connect.WithHandlerOptions(opts...),
+	)
+	trackerServiceSyncQuestionRepliesHandler := connect.NewUnaryHandler(
+		TrackerServiceSyncQuestionRepliesProcedure,
+		svc.SyncQuestionReplies,
+		connect.WithSchema(trackerServiceMethods.ByName("SyncQuestionReplies")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/flowsk.tracker.v1.TrackerService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case TrackerServiceGetConnectionProcedure:
@@ -389,6 +451,10 @@ func NewTrackerServiceHandler(svc TrackerServiceHandler, opts ...connect.Handler
 			trackerServiceDeleteProjectBindingHandler.ServeHTTP(w, r)
 		case TrackerServiceTriggerSyncProcedure:
 			trackerServiceTriggerSyncHandler.ServeHTTP(w, r)
+		case TrackerServicePublishQuestionCommentProcedure:
+			trackerServicePublishQuestionCommentHandler.ServeHTTP(w, r)
+		case TrackerServiceSyncQuestionRepliesProcedure:
+			trackerServiceSyncQuestionRepliesHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -436,4 +502,12 @@ func (UnimplementedTrackerServiceHandler) DeleteProjectBinding(context.Context, 
 
 func (UnimplementedTrackerServiceHandler) TriggerSync(context.Context, *connect.Request[v1.TriggerSyncRequest]) (*connect.Response[v1.TriggerSyncResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("flowsk.tracker.v1.TrackerService.TriggerSync is not implemented"))
+}
+
+func (UnimplementedTrackerServiceHandler) PublishQuestionComment(context.Context, *connect.Request[v1.PublishQuestionCommentRequest]) (*connect.Response[v1.PublishQuestionCommentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("flowsk.tracker.v1.TrackerService.PublishQuestionComment is not implemented"))
+}
+
+func (UnimplementedTrackerServiceHandler) SyncQuestionReplies(context.Context, *connect.Request[v1.SyncQuestionRepliesRequest]) (*connect.Response[v1.SyncQuestionRepliesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("flowsk.tracker.v1.TrackerService.SyncQuestionReplies is not implemented"))
 }

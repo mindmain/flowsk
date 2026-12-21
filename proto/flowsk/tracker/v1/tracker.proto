@@ -11,6 +11,7 @@ syntax = "proto3";
 package flowsk.tracker.v1;
 
 import "buf/validate/validate.proto";
+import "flowsk/question/v1/question.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1;flowsk_tracker_pb";
@@ -155,6 +156,8 @@ message TrackerSyncRunSummary {
   google.protobuf.Timestamp completed_at = 13;
   // Per-item synchronization outcomes recorded during this run.
   repeated TrackerSyncItemOutcome items = 14;
+  // Number of newly fetched external discussion replies attached to submitted questions.
+  int32 question_replies_synced = 15;
 }
 
 // TrackerProjectBinding links one Flowsk logical project to a specific upstream list
@@ -289,15 +292,17 @@ message TrackerHierarchy {
   repeated TrackerExternalTeam teams = 2;
 }
 
-// GetConnectionRequest fetches a workspace's redacted external tracker connection by provider.
+// GetConnectionRequest fetches a workspace's redacted external tracker connection by ID or provider.
 message GetConnectionRequest {
   // Owning workspace UUID.
   string workspace_id = 1 [(buf.validate.field).string.uuid = true];
-  // External tracker provider to look up.
+  // External tracker provider to look up when connection_id is omitted.
   TrackerProvider provider = 2 [(buf.validate.field).enum = {
     defined_only: true
     not_in: [0]
   }];
+  // Optional specific tracker connection UUID when multiple accounts exist for the provider.
+  optional string connection_id = 3 [(buf.validate.field).string.uuid = true];
 }
 
 // GetConnectionResponse wraps the redacted tracker connection view.
@@ -348,6 +353,10 @@ message UpsertConnectionRequest {
     message: "poll_interval_seconds must be 0 or between 60 and 86400"
     expression: "this == 0 || (this >= 60 && this <= 86400)"
   }];
+  // Optional existing connection UUID to update when multiple connections exist for a provider.
+  optional string connection_id = 11 [(buf.validate.field).string.uuid = true];
+  // When true, always creates a new connection record instead of updating an existing provider default.
+  bool create_new = 12;
 }
 
 // UpsertConnectionResponse returns the saved, redacted connection view.
@@ -360,11 +369,13 @@ message UpsertConnectionResponse {
 message DeleteConnectionRequest {
   // Owning workspace UUID.
   string workspace_id = 1 [(buf.validate.field).string.uuid = true];
-  // Provider connection to remove.
+  // Provider connection to remove when connection_id is omitted.
   TrackerProvider provider = 2 [(buf.validate.field).enum = {
     defined_only: true
     not_in: [0]
   }];
+  // Optional specific tracker connection UUID to remove.
+  optional string connection_id = 3 [(buf.validate.field).string.uuid = true];
 }
 
 // DeleteConnectionResponse acknowledges connection removal.
@@ -386,6 +397,8 @@ message TestConnectionRequest {
   string api_token = 3 [(buf.validate.field).string.max_len = 1024];
   // Optional ad-hoc custom API base URL candidate; when empty, uses stored api_base_url or default.
   string api_base_url = 4 [(buf.validate.field).string.max_len = 512];
+  // Optional specific tracker connection UUID whose stored credentials should be tested.
+  optional string connection_id = 5 [(buf.validate.field).string.uuid = true];
 }
 
 // TestConnectionResponse returns upstream identity verification details without echoing credentials.
@@ -411,6 +424,8 @@ message DiscoverHierarchyRequest {
   }];
   // Optional upstream team/workspace ID filter to narrow discovery scope.
   string team_id = 3 [(buf.validate.field).string.max_len = 128];
+  // Optional specific tracker connection UUID to discover upstream containers from.
+  optional string connection_id = 4 [(buf.validate.field).string.uuid = true];
 }
 
 // DiscoverHierarchyResponse wraps the discovered upstream container tree for Settings UI pickers.
@@ -476,6 +491,8 @@ message UpsertProjectBindingRequest {
   TrackerStatusMapping status_mapping = 15;
   // Enables or pauses synchronization for this binding.
   bool enabled = 16;
+  // Optional specific tracker connection UUID to bind this project to (supports multi-account ClickUp).
+  optional string connection_id = 17 [(buf.validate.field).string.uuid = true];
 }
 
 // UpsertProjectBindingResponse wraps the saved project binding configuration.
@@ -510,6 +527,58 @@ message TriggerSyncRequest {
   optional string binding_id = 4 [(buf.validate.field).string.uuid = true];
   // When true, computes sync outcomes without modifying Flowsk tasks, cursors, or upstream ClickUp tasks.
   bool dry_run = 5;
+  // Optional specific tracker connection UUID scoping synchronization to bindings on that connection.
+  optional string connection_id = 6 [(buf.validate.field).string.uuid = true];
+}
+
+// PublishQuestionCommentRequest posts a neutral clarification question comment on a linked external tracker task.
+message PublishQuestionCommentRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target Flowsk question UUID to publish externally.
+  string question_id = 2 [(buf.validate.field).string.uuid = true];
+  // Optional explicit tracker connection UUID (defaults to the project's bound ClickUp connection).
+  optional string connection_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional override for the upstream task ID (defaults to the primary linked task's external_id).
+  optional string external_task_id = 4 [(buf.validate.field).string.max_len = 128];
+  // Optional edited Markdown comment body; when omitted, a neutral comment is composed from the question.
+  optional string comment_body = 5 [(buf.validate.field).string.max_len = 16000];
+  // When true, requests upstream participant notifications for the posted comment.
+  bool notify_all = 6;
+}
+
+// PublishQuestionCommentResponse returns the submitted question linked to the created external comment.
+message PublishQuestionCommentResponse {
+  // Updated question transitioned to SUBMITTED and linked to the external comment thread.
+  flowsk.question.v1.Question question = 1;
+  // Provider-native comment ID created on the external task.
+  string external_comment_id = 2;
+  // Provider-native task ID where the comment was posted.
+  string external_task_id = 3;
+  // Optional validated HTTP/HTTPS deep link to the external task or comment thread.
+  string external_comment_url = 4;
+}
+
+// SyncQuestionRepliesRequest polls external discussion replies for submitted questions linked to tracker comments.
+message SyncQuestionRepliesRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Optional Flowsk project UUID filter limiting reply sync to one project.
+  optional string project_id = 2 [(buf.validate.field).string.uuid = true];
+  // Optional single Flowsk question UUID to refresh immediately.
+  optional string question_id = 3 [(buf.validate.field).string.uuid = true];
+}
+
+// SyncQuestionRepliesResponse reports reply synchronization counts and updated questions.
+message SyncQuestionRepliesResponse {
+  // Number of submitted externally-linked questions checked upstream.
+  int32 checked_count = 1;
+  // Number of questions whose stored reply list changed.
+  int32 updated_count = 2;
+  // Total number of newly observed external replies added across checked questions.
+  int32 new_replies_count = 3;
+  // Updated question entities that received or refreshed external replies.
+  repeated flowsk.question.v1.Question questions = 4;
 }
 
 // TriggerSyncResponse wraps aggregate and per-binding synchronization summaries.
@@ -572,4 +641,16 @@ service TrackerService {
   // Authorization: requires authenticated actor_id belonging to workspace_id.
   // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, UNAVAILABLE.
   rpc TriggerSync(TriggerSyncRequest) returns (TriggerSyncResponse);
+
+  // PublishQuestionComment manually posts a neutral clarification comment (no Flowsk branding/markers)
+  // onto the linked external tracker task and links the resulting comment ID to the question.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION, UNAVAILABLE.
+  rpc PublishQuestionComment(PublishQuestionCommentRequest) returns (PublishQuestionCommentResponse);
+
+  // SyncQuestionReplies fetches threaded replies for submitted externally-linked questions and stores
+  // them as read-only discussion context without mutating upstream tracker comments.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, UNAVAILABLE.
+  rpc SyncQuestionReplies(SyncQuestionRepliesRequest) returns (SyncQuestionRepliesResponse);
 }

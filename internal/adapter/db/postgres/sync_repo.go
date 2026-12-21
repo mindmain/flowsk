@@ -587,7 +587,7 @@ func exportPostgresSnapshotFiltered(
 	}
 
 	// 12. questions
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, submitted_at, submitted_note, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
@@ -599,7 +599,10 @@ func exportPostgresSnapshotFiltered(
 			&r.PriorityRank, &r.Answer,
 			&r.AnswerMode, &r.OptionsJSON, &r.AllowCustomAnswer, &r.SelectedOptionIDsJSON,
 			&r.AskedByActorID, &r.AnsweredByActorID,
-			&r.AnsweredAt, &r.SubmittedAt, &r.SubmittedNote, &r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
+			&r.AnsweredAt, &r.SubmittedAt, &r.SubmittedNote,
+			&r.ExternalProvider, &r.ExternalTaskID, &r.ExternalCommentID,
+			&r.ExternalCommentURL, &r.ExternalRepliesJSON, &r.ExternalLastSyncedAt,
+			&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
 		); sErr != nil {
 			rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan question: %w", op, sErr)
@@ -1195,6 +1198,10 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 		if selJSON == "" {
 			selJSON = "[]"
 		}
+		extRepliesJSON := strings.TrimSpace(r.ExternalRepliesJSON)
+		if extRepliesJSON == "" {
+			extRepliesJSON = "[]"
+		}
 		allowCustom := true
 		if mode != "text" {
 			allowCustom = r.AllowCustomAnswer
@@ -1205,8 +1212,11 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 				title, context, status, priority_rank, answer,
 				answer_mode, options_json, allow_custom_answer, selected_option_ids_json,
 				asked_by_actor_id, answered_by_actor_id,
-				answered_at, submitted_at, submitted_note, created_at, updated_at, deleted_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+				answered_at, submitted_at, submitted_note,
+				external_provider, external_task_id, external_comment_id,
+				external_comment_url, external_replies_json, external_last_synced_at,
+				created_at, updated_at, deleted_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
 		`,
 			r.ID, r.WorkspaceID, r.ProjectID,
 			r.ObjectiveID, r.TaskID, r.SequenceNumber, r.Identifier,
@@ -1215,6 +1225,8 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 			r.AskedByActorID, r.AnsweredByActorID,
 			domainsync.CanonicalizeTimePtr(r.AnsweredAt),
 			domainsync.CanonicalizeTimePtr(r.SubmittedAt), r.SubmittedNote,
+			r.ExternalProvider, r.ExternalTaskID, r.ExternalCommentID,
+			r.ExternalCommentURL, extRepliesJSON, domainsync.CanonicalizeTimePtr(r.ExternalLastSyncedAt),
 			pgTimestampReq(r.CreatedAt), pgTimestampReq(r.UpdatedAt), domainsync.CanonicalizeTimePtr(r.DeletedAt),
 		); err != nil {
 			return db.MapSQLDriverError(op, err)

@@ -18,6 +18,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
 	flowsk_tracker_pb "github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1"
 	"github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1/flowsk_tracker_pbconnect"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
@@ -99,12 +100,24 @@ func (h *Handler) GetConnection(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
+	connID, cErr := connectrpc.ParseOptionalUUID(op, "connection_id", req.Msg.ConnectionId)
+	if cErr != nil {
+		return nil, connectrpc.MapDomainError(cErr)
+	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, wsID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
-	summary, err := h.svc.GetConnection(ctx, wsID, protoToProvider(req.Msg.GetProvider()))
-	if err != nil {
-		return nil, connectrpc.MapDomainError(err)
+	var (
+		summary tracker.ConnectionSummary
+		getErr  error
+	)
+	if connID != nil && *connID != uuid.Nil {
+		summary, getErr = h.svc.GetConnectionByID(ctx, wsID, *connID)
+	} else {
+		summary, getErr = h.svc.GetConnection(ctx, wsID, protoToProvider(req.Msg.GetProvider()))
+	}
+	if getErr != nil {
+		return nil, connectrpc.MapDomainError(getErr)
 	}
 	return connect.NewResponse(&flowsk_tracker_pb.GetConnectionResponse{
 		Connection: summary.ToProto(),
@@ -166,11 +179,17 @@ func (h *Handler) UpsertConnection(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
+	connID, cErr := connectrpc.ParseOptionalUUID(op, "connection_id", req.Msg.ConnectionId)
+	if cErr != nil {
+		return nil, connectrpc.MapDomainError(cErr)
+	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, wsID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
 	saved, err := h.svc.UpsertConnection(ctx, tracker.UpsertConnectionInput{
 		WorkspaceID:         wsID,
+		ConnectionID:        connID,
+		CreateNew:           req.Msg.GetCreateNew(),
 		Provider:            protoToProvider(req.Msg.GetProvider()),
 		DisplayName:         req.Msg.GetDisplayName(),
 		APIToken:            req.Msg.GetApiToken(),
@@ -208,12 +227,24 @@ func (h *Handler) DeleteConnection(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
+	connID, cErr := connectrpc.ParseOptionalUUID(op, "connection_id", req.Msg.ConnectionId)
+	if cErr != nil {
+		return nil, connectrpc.MapDomainError(cErr)
+	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, wsID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
-	deleted, err := h.svc.DeleteConnection(ctx, wsID, protoToProvider(req.Msg.GetProvider()))
-	if err != nil {
-		return nil, connectrpc.MapDomainError(err)
+	var (
+		deleted bool
+		delErr  error
+	)
+	if connID != nil && *connID != uuid.Nil {
+		deleted, delErr = h.svc.DeleteConnectionByID(ctx, wsID, *connID)
+	} else {
+		deleted, delErr = h.svc.DeleteConnection(ctx, wsID, protoToProvider(req.Msg.GetProvider()))
+	}
+	if delErr != nil {
+		return nil, connectrpc.MapDomainError(delErr)
 	}
 	return connect.NewResponse(&flowsk_tracker_pb.DeleteConnectionResponse{
 		Deleted: deleted,
@@ -239,12 +270,17 @@ func (h *Handler) TestConnection(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
+	connID, cErr := connectrpc.ParseOptionalUUID(op, "connection_id", req.Msg.ConnectionId)
+	if cErr != nil {
+		return nil, connectrpc.MapDomainError(cErr)
+	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, wsID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
 	res, err := h.svc.TestConnection(ctx, tracker.TestConnectionInput{
-		WorkspaceID: wsID,
-		Provider:    protoToProvider(req.Msg.GetProvider()),
+		WorkspaceID:  wsID,
+		ConnectionID: connID,
+		Provider:     protoToProvider(req.Msg.GetProvider()),
 		APIToken:    req.Msg.GetApiToken(),
 		APIBaseURL:  req.Msg.GetApiBaseUrl(),
 	})
@@ -283,12 +319,17 @@ func (h *Handler) DiscoverHierarchy(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
+	connID, cErr := connectrpc.ParseOptionalUUID(op, "connection_id", req.Msg.ConnectionId)
+	if cErr != nil {
+		return nil, connectrpc.MapDomainError(cErr)
+	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, wsID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
 	hierarchy, err := h.svc.DiscoverHierarchy(ctx, tracker.DiscoverHierarchyInput{
-		WorkspaceID: wsID,
-		Provider:    protoToProvider(req.Msg.GetProvider()),
+		WorkspaceID:  wsID,
+		ConnectionID: connID,
+		Provider:     protoToProvider(req.Msg.GetProvider()),
 		TeamID:      req.Msg.GetTeamId(),
 	})
 	if err != nil {
@@ -366,12 +407,17 @@ func (h *Handler) UpsertProjectBinding(
 	if bErr != nil {
 		return nil, connectrpc.MapDomainError(bErr)
 	}
+	connID, cErr := connectrpc.ParseOptionalUUID(op, "connection_id", req.Msg.ConnectionId)
+	if cErr != nil {
+		return nil, connectrpc.MapDomainError(cErr)
+	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, wsID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
 	saved, err := h.svc.UpsertProjectBinding(ctx, tracker.UpsertProjectBindingInput{
 		WorkspaceID:        wsID,
 		BindingID:          bindingID,
+		ConnectionID:       connID,
 		ProjectID:          projID,
 		Provider:           protoToProvider(req.Msg.GetProvider()),
 		ExternalTeamID:     req.Msg.GetExternalTeamId(),
@@ -457,21 +503,26 @@ func (h *Handler) TriggerSync(
 	if bErr != nil {
 		return nil, connectrpc.MapDomainError(bErr)
 	}
+	connID, cErr := connectrpc.ParseOptionalUUID(op, "connection_id", req.Msg.ConnectionId)
+	if cErr != nil {
+		return nil, connectrpc.MapDomainError(cErr)
+	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, wsID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
 
 	res, err := h.svc.TriggerSync(ctx, tracker.TriggerSyncInput{
-		WorkspaceID: wsID,
-		Provider:    protoToProvider(req.Msg.GetProvider()),
-		ProjectID:   projID,
-		BindingID:   bindingID,
-		DryRun:      req.Msg.GetDryRun(),
+		WorkspaceID:  wsID,
+		Provider:     protoToProvider(req.Msg.GetProvider()),
+		ProjectID:    projID,
+		BindingID:    bindingID,
+		ConnectionID: connID,
+		DryRun:       req.Msg.GetDryRun(),
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
-	if !res.Summary.DryRun && (res.Summary.Created > 0 || res.Summary.Updated > 0 || res.Summary.Pushed > 0 || res.Summary.Drifted > 0) {
+	if !res.Summary.DryRun && (res.Summary.Created > 0 || res.Summary.Updated > 0 || res.Summary.Pushed > 0 || res.Summary.Drifted > 0 || res.Summary.QuestionRepliesSynced > 0) {
 		for _, hook := range h.onSyncedHooks {
 			if hook != nil {
 				hook(wsID, res.Summary)
@@ -488,6 +539,122 @@ func (h *Handler) TriggerSync(
 	return connect.NewResponse(&flowsk_tracker_pb.TriggerSyncResponse{
 		Summary:  sum.ToProto(),
 		Bindings: perBinding,
+	}), nil
+}
+
+// PublishQuestionComment posts a neutral comment to the linked ClickUp task and links it to the Question.
+func (h *Handler) PublishQuestionComment(
+	ctx context.Context,
+	req *connect.Request[flowsk_tracker_pb.PublishQuestionCommentRequest],
+) (*connect.Response[flowsk_tracker_pb.PublishQuestionCommentResponse], error) {
+	const op = "trackerhandler.PublishQuestionComment"
+	if err := ctx.Err(); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if err := h.ensureReady(op); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if req == nil || req.Msg == nil {
+		return nil, connectrpc.MapDomainError(errs.Validation(op, "request message is required"))
+	}
+	wsID, err := connectrpc.ParseRequiredUUID(op, "workspace_id", req.Msg.GetWorkspaceId())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	qID, err := connectrpc.ParseRequiredUUID(op, "question_id", req.Msg.GetQuestionId())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	connID, cErr := connectrpc.ParseOptionalUUID(op, "connection_id", req.Msg.ConnectionId)
+	if cErr != nil {
+		return nil, connectrpc.MapDomainError(cErr)
+	}
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, wsID); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	res, err := h.svc.PublishQuestionComment(ctx, tracker.PublishQuestionCommentInput{
+		WorkspaceID:    wsID,
+		QuestionID:     qID,
+		ConnectionID:   connID,
+		ExternalTaskID: req.Msg.GetExternalTaskId(),
+		CommentBody:    req.Msg.GetCommentBody(),
+		NotifyAll:      req.Msg.GetNotifyAll(),
+	})
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	for _, hook := range h.onSyncedHooks {
+		if hook != nil {
+			hook(wsID, tracker.SyncRunSummary{ProjectID: res.Question.ProjectID})
+		}
+	}
+	return connect.NewResponse(&flowsk_tracker_pb.PublishQuestionCommentResponse{
+		Question:           res.Question.ToProto(),
+		ExternalCommentId:  res.ExternalCommentID,
+		ExternalTaskId:     res.ExternalTaskID,
+		ExternalCommentUrl: res.ExternalCommentURL,
+	}), nil
+}
+
+// SyncQuestionReplies pulls threaded replies for submitted externally-linked questions.
+func (h *Handler) SyncQuestionReplies(
+	ctx context.Context,
+	req *connect.Request[flowsk_tracker_pb.SyncQuestionRepliesRequest],
+) (*connect.Response[flowsk_tracker_pb.SyncQuestionRepliesResponse], error) {
+	const op = "trackerhandler.SyncQuestionReplies"
+	if err := ctx.Err(); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if err := h.ensureReady(op); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if req == nil || req.Msg == nil {
+		return nil, connectrpc.MapDomainError(errs.Validation(op, "request message is required"))
+	}
+	wsID, err := connectrpc.ParseRequiredUUID(op, "workspace_id", req.Msg.GetWorkspaceId())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	projID, pErr := connectrpc.ParseOptionalUUID(op, "project_id", req.Msg.ProjectId)
+	if pErr != nil {
+		return nil, connectrpc.MapDomainError(pErr)
+	}
+	qID, qErr := connectrpc.ParseOptionalUUID(op, "question_id", req.Msg.QuestionId)
+	if qErr != nil {
+		return nil, connectrpc.MapDomainError(qErr)
+	}
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, wsID); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	res, err := h.svc.SyncQuestionReplies(ctx, tracker.SyncQuestionRepliesInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		QuestionID:  qID,
+	})
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if res.UpdatedCount > 0 || res.NewRepliesCount > 0 {
+		sum := tracker.SyncRunSummary{QuestionRepliesSynced: res.NewRepliesCount}
+		if projID != nil {
+			sum.ProjectID = *projID
+		}
+		for _, hook := range h.onSyncedHooks {
+			if hook != nil {
+				hook(wsID, sum)
+			}
+		}
+	}
+	outQs := make([]*flowsk_question_pb.Question, 0, len(res.Questions))
+	for i := range res.Questions {
+		q := res.Questions[i]
+		outQs = append(outQs, q.ToProto())
+	}
+	return connect.NewResponse(&flowsk_tracker_pb.SyncQuestionRepliesResponse{
+		CheckedCount:    res.CheckedCount,
+		UpdatedCount:    res.UpdatedCount,
+		NewRepliesCount: res.NewRepliesCount,
+		Questions:       outQs,
 	}), nil
 }
 

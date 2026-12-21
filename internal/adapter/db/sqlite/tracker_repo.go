@@ -479,6 +479,7 @@ func (r *TrackerRepository) UpdateBinding(ctx context.Context, binding tracker.P
 	defer release()
 
 	_, err = q.UpdateTrackerProjectBinding(ctx, sqlcgen.UpdateTrackerProjectBindingParams{
+		ConnectionID:       binding.ConnectionID.String(),
 		ExternalTeamID:     binding.ExternalTeamID,
 		ExternalSpaceID:    binding.ExternalSpaceID,
 		ExternalSpaceName:  binding.ExternalSpaceName,

@@ -224,7 +224,10 @@ func TestSQLiteQuestionSubmittedMigrationAndLifecycle(t *testing.T) {
 	if _, err := adapter.Migrations().Up(ctx); err != nil {
 		t.Fatalf("Migrations().Up: %v", err)
 	}
-	// Step back across 20261221100000 so we can verify migrating existing rows + child tables.
+	// Step back across 20261221160000 and 20261221100000 so we can verify migrating existing rows + child tables.
+	if ver, err := adapter.Migrations().Down(ctx); err != nil {
+		t.Fatalf("initial Down(20261221160000): %v (ver=%d)", err, ver)
+	}
 	if ver, err := adapter.Migrations().Down(ctx); err != nil {
 		t.Fatalf("initial Down(20261221100000): %v (ver=%d)", err, ver)
 	}
@@ -363,6 +366,9 @@ func TestSQLiteQuestionSubmittedMigrationAndLifecycle(t *testing.T) {
 		t.Fatalf("re-SubmitQuestion: %v", err)
 	}
 	if _, err := adapter.Migrations().Down(ctx); err != nil {
+		t.Fatalf("round-trip Down(20261221160000): %v", err)
+	}
+	if _, err := adapter.Migrations().Down(ctx); err != nil {
 		t.Fatalf("round-trip Down(20261221100000): %v", err)
 	}
 	checkFKs("after Down")
@@ -381,4 +387,122 @@ func TestSQLiteQuestionSubmittedMigrationAndLifecycle(t *testing.T) {
 		t.Fatalf("round-trip Up(20261221100000): %v", err)
 	}
 	checkFKs("after round-trip Up")
+}
+
+func TestSQLiteClickUpMultiConnectionAndQuestionThreadsMigration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "clickup_threads.db")
+	adapter, err := sqlite.NewAdapter(sqlite.Config{
+		FilePath:               dbPath,
+		EnableWAL:              true,
+		ForeignKeys:            true,
+		BusyTimeout:            10 * time.Second,
+		Synchronous:            sqlite.SynchronousNormal,
+		WALAutoCheckpointPages: 1000,
+		MaxReadOpenConns:       4,
+	})
+	if err != nil {
+		t.Fatalf("NewAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+	if _, err := adapter.Migrations().Up(ctx); err != nil {
+		t.Fatalf("Migrations().Up: %v", err)
+	}
+
+	wsID := uuid.New()
+	projID := uuid.New()
+	actorID := uuid.New()
+	ctx = authctx.WithIdentity(ctx, authctx.Identity{
+		WorkspaceID: wsID,
+		ActorID:     actorID,
+		Kind:        authctx.ActorKindHuman,
+		Handle:      "owner",
+	})
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		if err := adapter.WorkspaceRepository().WithScope(scope).Create(txCtx, workspace.Workspace{
+			ID: wsID, Slug: "ws-cu", Name: "WS CU",
+		}); err != nil {
+			return err
+		}
+		return adapter.ProjectRepository().WithScope(scope).Create(txCtx, project.Project{
+			ID: projID, WorkspaceID: wsID, KeyPrefix: "CU", Slug: "cu", Name: "CU Proj", Status: project.StatusActive,
+		})
+	}); err != nil {
+		t.Fatalf("seed workspace/project: %v", err)
+	}
+
+	writeDB := adapter.SQLCBridge().WriteDBTX()
+	nowStr := db.FormatSQLiteTime(time.Now().UTC())
+	conn1 := uuid.NewString()
+	conn2 := uuid.NewString()
+	// Two active ClickUp connections in the SAME workspace must succeed after 20261221160000.
+	for i, cid := range []string{conn1, conn2} {
+		name := "Client A"
+		if i == 1 {
+			name = "Client B"
+		}
+		if _, err := writeDB.ExecContext(ctx, `
+			INSERT INTO tracker_connections (
+				id, workspace_id, provider, display_name, api_token, api_base_url,
+				enabled, poll_interval_seconds, created_at, updated_at
+			) VALUES (?, ?, 'clickup', ?, ?, 'https://api.clickup.com/api/v2', 1, 0, ?, ?)
+		`, cid, wsID.String(), name, "pk_test_"+cid[:8], nowStr, nowStr); err != nil {
+			t.Fatalf("insert tracker connection %d: %v", i, err)
+		}
+	}
+
+	qSvc := question.NewService(adapter.QuestionRepository(), adapter.TxManager())
+	created, err := qSvc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Title:       "Which SLA tier applies to EU?",
+	})
+	if err != nil {
+		t.Fatalf("CreateQuestion: %v", err)
+	}
+	linkedAt := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	linked, err := qSvc.LinkExternalComment(ctx, question.LinkExternalCommentInput{
+		WorkspaceID:        wsID,
+		QuestionID:         created.ID,
+		Provider:           "clickup",
+		ExternalTaskID:     "869eu1",
+		ExternalCommentID:  "cu-comment-10",
+		ExternalCommentURL: "https://app.clickup.com/t/869eu1",
+		SubmittedAt:        linkedAt,
+	})
+	if err != nil {
+		t.Fatalf("LinkExternalComment: %v", err)
+	}
+	if linked.Status != question.StatusSubmitted || linked.ExternalCommentID != "cu-comment-10" || linked.ExternalProvider != "clickup" {
+		t.Fatalf("unexpected linked question: %+v", linked)
+	}
+
+	replyTime := linkedAt.Add(15 * time.Minute)
+	synced, newCnt, err := qSvc.SyncExternalReplies(ctx, question.SyncExternalRepliesInput{
+		WorkspaceID: wsID,
+		QuestionID:  created.ID,
+		Replies: []question.ExternalReply{
+			{ID: "rep-1", AuthorID: "202", AuthorName: "EU Lead", Body: "Gold tier (99.9%)", CreatedAt: replyTime},
+		},
+		SyncedAt: replyTime.Add(time.Minute),
+	})
+	if err != nil || newCnt != 1 || len(synced.ExternalReplies) != 1 || synced.ExternalReplies[0].Body != "Gold tier (99.9%)" {
+		t.Fatalf("SyncExternalReplies unexpected: newCnt=%d err=%v q=%+v", newCnt, err, synced)
+	}
+
+	listed, err := qSvc.ListQuestionsWithExternalComment(ctx, wsID, &projID, "clickup")
+	if err != nil || len(listed) != 1 || listed[0].ID != created.ID || len(listed[0].ExternalReplies) != 1 {
+		t.Fatalf("ListQuestionsWithExternalComment unexpected: %+v (err=%v)", listed, err)
+	}
+
+	// Soft-delete conn2 so unique index restoration in Down succeeds cleanly, then verify Down -> Up.
+	if _, err := writeDB.ExecContext(ctx, `UPDATE tracker_connections SET deleted_at = ? WHERE id = ?`, nowStr, conn2); err != nil {
+		t.Fatalf("soft-delete conn2: %v", err)
+	}
+	if _, err := adapter.Migrations().Down(ctx); err != nil {
+		t.Fatalf("Down(20261221160000): %v", err)
+	}
+	if _, err := adapter.Migrations().Up(ctx); err != nil {
+		t.Fatalf("re-Up(20261221160000): %v", err)
+	}
 }

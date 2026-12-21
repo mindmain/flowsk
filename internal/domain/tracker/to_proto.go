@@ -119,9 +119,10 @@ func (s *SyncRunSummary) ToProto() *flowsk_tracker_pb.TrackerSyncRunSummary {
 		Updated:     s.Updated,
 		Pushed:      s.Pushed,
 		Drifted:     s.Drifted,
-		Skipped:     s.Skipped,
-		Errors:      s.Errors,
-		StartedAt:   timeToProto(s.StartedAt),
+		Skipped:               s.Skipped,
+		Errors:                s.Errors,
+		QuestionRepliesSynced: s.QuestionRepliesSynced,
+		StartedAt:             timeToProto(s.StartedAt),
 		CompletedAt: timeToProto(s.CompletedAt),
 		Items:       items,
 	}

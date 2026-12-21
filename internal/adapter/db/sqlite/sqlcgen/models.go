@@ -132,6 +132,12 @@ type Question struct {
 	SelectedOptionIdsJson string  `json:"selected_option_ids_json"`
 	SubmittedAt           *string `json:"submitted_at"`
 	SubmittedNote         string  `json:"submitted_note"`
+	ExternalProvider      string  `json:"external_provider"`
+	ExternalTaskID        string  `json:"external_task_id"`
+	ExternalCommentID     string  `json:"external_comment_id"`
+	ExternalCommentUrl    string  `json:"external_comment_url"`
+	ExternalRepliesJson   string  `json:"external_replies_json"`
+	ExternalLastSyncedAt  *string `json:"external_last_synced_at"`
 }
 
 type QuestionSearchFt struct {

@@ -32,7 +32,13 @@ INSERT INTO questions (
     answered_by_actor_id,
     answered_at,
     submitted_at,
-    submitted_note
+    submitted_note,
+    external_provider,
+    external_task_id,
+    external_comment_id,
+    external_comment_url,
+    external_replies_json,
+    external_last_synced_at
 ) VALUES (
     sqlc.arg('id'),
     sqlc.arg('workspace_id'),
@@ -54,7 +60,13 @@ INSERT INTO questions (
     sqlc.narg('answered_by_actor_id'),
     sqlc.narg('answered_at'),
     sqlc.narg('submitted_at'),
-    sqlc.arg('submitted_note')
+    sqlc.arg('submitted_note'),
+    sqlc.arg('external_provider'),
+    sqlc.arg('external_task_id'),
+    sqlc.arg('external_comment_id'),
+    sqlc.arg('external_comment_url'),
+    sqlc.arg('external_replies_json'),
+    sqlc.narg('external_last_synced_at')
 )
 RETURNING *;
 
@@ -178,6 +190,52 @@ WHERE workspace_id = sqlc.arg('workspace_id')
   AND id = sqlc.arg('id')
   AND deleted_at IS NULL
 RETURNING *;
+
+-- LinkQuestionExternalComment attaches an external tracker comment ID to a question and marks it submitted.
+-- name: LinkQuestionExternalComment :one
+UPDATE questions
+SET
+    status = 'submitted',
+    submitted_at = COALESCE(submitted_at, sqlc.narg('submitted_at'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    submitted_note = CASE WHEN sqlc.arg('submitted_note') != '' THEN sqlc.arg('submitted_note') ELSE submitted_note END,
+    external_provider = sqlc.arg('external_provider'),
+    external_task_id = sqlc.arg('external_task_id'),
+    external_comment_id = sqlc.arg('external_comment_id'),
+    external_comment_url = sqlc.arg('external_comment_url'),
+    external_last_synced_at = COALESCE(sqlc.narg('external_last_synced_at'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND id = sqlc.arg('id')
+  AND deleted_at IS NULL
+RETURNING *;
+
+-- UpdateQuestionExternalReplies persists synchronized external comment thread replies and timestamp.
+-- name: UpdateQuestionExternalReplies :one
+UPDATE questions
+SET
+    external_replies_json = sqlc.arg('external_replies_json'),
+    external_last_synced_at = COALESCE(sqlc.narg('external_last_synced_at'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND id = sqlc.arg('id')
+  AND deleted_at IS NULL
+RETURNING *;
+
+-- ListQuestionsWithExternalComment returns submitted active questions linked to external comment threads.
+-- name: ListQuestionsWithExternalComment :many
+SELECT q.*
+FROM questions q
+JOIN projects p
+    ON p.id = q.project_id
+   AND p.workspace_id = q.workspace_id
+   AND p.deleted_at IS NULL
+WHERE q.workspace_id = sqlc.arg('workspace_id')
+  AND q.deleted_at IS NULL
+  AND q.status = 'submitted'
+  AND q.external_comment_id != ''
+  AND (q.project_id = sqlc.narg('project_id') OR sqlc.narg('project_id') IS NULL)
+  AND (q.external_provider = sqlc.narg('external_provider') OR sqlc.narg('external_provider') IS NULL)
+ORDER BY q.sequence_number ASC, q.id ASC;
 
 -- ReopenQuestion transitions an active question back to 'open', clears answer and submission metadata, and optionally updates context.
 -- name: ReopenQuestion :one

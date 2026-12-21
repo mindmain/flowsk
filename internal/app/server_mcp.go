@@ -312,11 +312,19 @@ func trackerSyncNotificationHook(broker *connectrpc.EventBroker) trackerhandler.
 		if wsID == uuid.Nil || sum.DryRun {
 			return
 		}
-		if sum.Created+sum.Updated+sum.Pushed+sum.Drifted == 0 {
+		taskChanged := sum.Created+sum.Updated+sum.Pushed+sum.Drifted > 0
+		questionChanged := sum.QuestionRepliesSynced > 0 || (sum.BindingID == uuid.Nil && sum.ProjectID != uuid.Nil)
+		if !taskChanged && !questionChanged {
 			return
 		}
+		resType := "task"
 		resID := ""
-		if sum.BindingID != uuid.Nil {
+		if !taskChanged && questionChanged {
+			resType = "question"
+			if sum.ProjectID != uuid.Nil {
+				resID = sum.ProjectID.String()
+			}
+		} else if sum.BindingID != uuid.Nil {
 			resID = sum.BindingID.String()
 		}
 		broker.Publish(wsID, connectrpc.StreamEvent{
@@ -326,7 +334,7 @@ func trackerSyncNotificationHook(broker *connectrpc.EventBroker) trackerhandler.
 			ActorHandle:  "tracker-sync",
 			ActorKind:    string(authctx.ActorKindAgent),
 			Action:       "Sync",
-			ResourceType: "task",
+			ResourceType: resType,
 			ResourceID:   resID,
 			OccurredAt:   time.Now().UTC().Format(time.RFC3339Nano),
 		})

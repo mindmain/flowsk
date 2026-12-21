@@ -21,6 +21,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -331,7 +332,19 @@ func (c *Client) UpdateTaskStatus(ctx context.Context, creds tracker.Credentials
 
 // AddComment posts a comment onto an upstream ClickUp task via `POST /task/{task_id}/comment`.
 func (c *Client) AddComment(ctx context.Context, creds tracker.Credentials, taskID, body string) error {
-	const op = "clickup.Client.AddComment"
+	_, err := c.CreateTaskComment(ctx, creds, taskID, body, false)
+	return err
+}
+
+// CreateTaskComment posts a top-level comment onto a ClickUp task via `POST /task/{task_id}/comment`
+// and returns the created comment ID and timestamp metadata for thread tracking.
+func (c *Client) CreateTaskComment(
+	ctx context.Context,
+	creds tracker.Credentials,
+	taskID, body string,
+	notifyAll bool,
+) (tracker.ExternalComment, error) {
+	const op = "clickup.Client.CreateTaskComment"
 	trimmedID := strings.TrimSpace(taskID)
 	trimmedBody := strings.TrimSpace(body)
 	var violations []errs.FieldViolation
@@ -348,14 +361,95 @@ func (c *Client) AddComment(ctx context.Context, creds tracker.Credentials, task
 		})
 	}
 	if len(violations) > 0 {
-		return errs.Validation(op, "invalid ClickUp comment parameters", violations...)
+		return tracker.ExternalComment{}, errs.Validation(op, "invalid ClickUp comment parameters", violations...)
 	}
 	payload := struct {
 		CommentText string `json:"comment_text"`
+		NotifyAll   bool   `json:"notify_all"`
 	}{
 		CommentText: trimmedBody,
+		NotifyAll:   notifyAll,
 	}
-	return c.doJSON(ctx, op, creds, http.MethodPost, "/task/"+url.PathEscape(trimmedID)+"/comment", payload, nil)
+	var resp struct {
+		ID   cuFlexID `json:"id"`
+		Date cuMillis `json:"date"`
+	}
+	if err := c.doJSON(ctx, op, creds, http.MethodPost, "/task/"+url.PathEscape(trimmedID)+"/comment", payload, &resp); err != nil {
+		return tracker.ExternalComment{}, err
+	}
+	createdAt := resp.Date.Time
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	return tracker.ExternalComment{
+		ID:        resp.ID.String(),
+		TaskID:    trimmedID,
+		Body:      trimmedBody,
+		CreatedAt: createdAt.UTC(),
+	}, nil
+}
+
+// ListCommentReplies fetches threaded replies for a ClickUp comment via `GET /comment/{comment_id}/reply`
+// and returns them ordered chronologically ascending.
+func (c *Client) ListCommentReplies(
+	ctx context.Context,
+	creds tracker.Credentials,
+	commentID string,
+) ([]tracker.ExternalCommentReply, error) {
+	const op = "clickup.Client.ListCommentReplies"
+	trimmedID := strings.TrimSpace(commentID)
+	if trimmedID == "" {
+		return nil, errs.Validation(op, "comment_id is required", errs.FieldViolation{
+			Field:       "comment_id",
+			Description: "comment_id must not be empty",
+		})
+	}
+	var resp struct {
+		Comments []struct {
+			ID          cuFlexID `json:"id"`
+			CommentText string   `json:"comment_text"`
+			Comment     []struct {
+				Text string `json:"text"`
+			} `json:"comment"`
+			User cuUser   `json:"user"`
+			Date cuMillis `json:"date"`
+		} `json:"comments"`
+	}
+	if err := c.doJSON(ctx, op, creds, http.MethodGet, "/comment/"+url.PathEscape(trimmedID)+"/reply", nil, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]tracker.ExternalCommentReply, 0, len(resp.Comments))
+	for _, rc := range resp.Comments {
+		body := strings.TrimSpace(rc.CommentText)
+		if body == "" && len(rc.Comment) > 0 {
+			var sb strings.Builder
+			for _, seg := range rc.Comment {
+				sb.WriteString(seg.Text)
+			}
+			body = strings.TrimSpace(sb.String())
+		}
+		authorName := strings.TrimSpace(rc.User.Username)
+		if authorName == "" {
+			authorName = strings.TrimSpace(rc.User.Email)
+		}
+		if authorName == "" {
+			authorName = rc.User.ID.String()
+		}
+		out = append(out, tracker.ExternalCommentReply{
+			ID:         rc.ID.String(),
+			AuthorID:   rc.User.ID.String(),
+			AuthorName: authorName,
+			Body:       body,
+			CreatedAt:  rc.Date.Time.UTC(),
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 
 func (c *Client) resolveBaseURL(op string, raw string) (string, error) {

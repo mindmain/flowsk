@@ -82,31 +82,49 @@ func (q *Question) ToProto() *flowsk_question_pb.Question {
 		allowCustom = true
 	}
 
+	extReplies := make([]*flowsk_question_pb.QuestionExternalReply, 0, len(q.ExternalReplies))
+	for _, rep := range q.ExternalReplies {
+		extReplies = append(extReplies, &flowsk_question_pb.QuestionExternalReply{
+			Id:         rep.ID,
+			AuthorId:   rep.AuthorID,
+			AuthorName: rep.AuthorName,
+			Body:       rep.Body,
+			CreatedAt:  timeToProto(rep.CreatedAt),
+			IsSelf:     rep.IsSelf,
+		})
+	}
+
 	return &flowsk_question_pb.Question{
-		Id:                uuidToString(q.ID),
-		WorkspaceId:       uuidToString(q.WorkspaceID),
-		ProjectId:         uuidToString(q.ProjectID),
-		ObjectiveId:       uuidPtrToStringPtr(q.ObjectiveID),
-		TaskId:            uuidPtrToStringPtr(q.TaskID),
-		TaskIds:           taskIDs,
-		Identifier:        q.Identifier,
-		SequenceNumber:    q.SequenceNumber,
-		Title:             q.Title,
-		Context:           q.Context,
-		Status:            q.Status.ToProto(),
-		PriorityRank:      q.PriorityRank,
-		AnswerMode:        mode.ToProto(),
-		Options:           opts,
-		AllowCustomAnswer: allowCustom,
-		SelectedOptionIds: selected,
-		Answer:            q.Answer,
-		AskedByActorId:    uuidToString(q.AskedByActorID),
-		AnsweredByActorId: uuidPtrToStringPtr(q.AnsweredByActorID),
-		AnsweredAt:        timePtrToProto(q.AnsweredAt),
-		SubmittedAt:       timePtrToProto(q.SubmittedAt),
-		SubmittedNote:     q.SubmittedNote,
-		CreatedAt:         timeToProto(q.CreatedAt),
-		UpdatedAt:         timeToProto(q.UpdatedAt),
+		Id:                   uuidToString(q.ID),
+		WorkspaceId:          uuidToString(q.WorkspaceID),
+		ProjectId:            uuidToString(q.ProjectID),
+		ObjectiveId:          uuidPtrToStringPtr(q.ObjectiveID),
+		TaskId:               uuidPtrToStringPtr(q.TaskID),
+		TaskIds:              taskIDs,
+		Identifier:           q.Identifier,
+		SequenceNumber:       q.SequenceNumber,
+		Title:                q.Title,
+		Context:              q.Context,
+		Status:               q.Status.ToProto(),
+		PriorityRank:         q.PriorityRank,
+		AnswerMode:           mode.ToProto(),
+		Options:              opts,
+		AllowCustomAnswer:    allowCustom,
+		SelectedOptionIds:    selected,
+		Answer:               q.Answer,
+		AskedByActorId:       uuidToString(q.AskedByActorID),
+		AnsweredByActorId:    uuidPtrToStringPtr(q.AnsweredByActorID),
+		AnsweredAt:           timePtrToProto(q.AnsweredAt),
+		SubmittedAt:          timePtrToProto(q.SubmittedAt),
+		SubmittedNote:        q.SubmittedNote,
+		ExternalProvider:     q.ExternalProvider,
+		ExternalTaskId:       q.ExternalTaskID,
+		ExternalCommentId:    q.ExternalCommentID,
+		ExternalCommentUrl:   q.ExternalCommentURL,
+		ExternalReplies:      extReplies,
+		ExternalLastSyncedAt: timePtrToProto(q.ExternalLastSyncedAt),
+		CreatedAt:            timeToProto(q.CreatedAt),
+		UpdatedAt:            timeToProto(q.UpdatedAt),
 	}
 }
 

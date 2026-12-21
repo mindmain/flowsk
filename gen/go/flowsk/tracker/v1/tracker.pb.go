@@ -17,6 +17,7 @@ package flowsk_tracker_pb
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
+	v1 "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -542,9 +543,11 @@ type TrackerSyncRunSummary struct {
 	// UTC timestamp when the synchronization pass completed.
 	CompletedAt *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=completed_at,json=completedAt,proto3" json:"completed_at,omitempty"`
 	// Per-item synchronization outcomes recorded during this run.
-	Items         []*TrackerSyncItemOutcome `protobuf:"bytes,14,rep,name=items,proto3" json:"items,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Items []*TrackerSyncItemOutcome `protobuf:"bytes,14,rep,name=items,proto3" json:"items,omitempty"`
+	// Number of newly fetched external discussion replies attached to submitted questions.
+	QuestionRepliesSynced int32 `protobuf:"varint,15,opt,name=question_replies_synced,json=questionRepliesSynced,proto3" json:"question_replies_synced,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *TrackerSyncRunSummary) Reset() {
@@ -673,6 +676,13 @@ func (x *TrackerSyncRunSummary) GetItems() []*TrackerSyncItemOutcome {
 		return x.Items
 	}
 	return nil
+}
+
+func (x *TrackerSyncRunSummary) GetQuestionRepliesSynced() int32 {
+	if x != nil {
+		return x.QuestionRepliesSynced
+	}
+	return 0
 }
 
 // TrackerProjectBinding links one Flowsk logical project to a specific upstream list
@@ -1404,13 +1414,15 @@ func (x *TrackerHierarchy) GetTeams() []*TrackerExternalTeam {
 	return nil
 }
 
-// GetConnectionRequest fetches a workspace's redacted external tracker connection by provider.
+// GetConnectionRequest fetches a workspace's redacted external tracker connection by ID or provider.
 type GetConnectionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Owning workspace UUID.
 	WorkspaceId string `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
-	// External tracker provider to look up.
-	Provider      TrackerProvider `protobuf:"varint,2,opt,name=provider,proto3,enum=flowsk.tracker.v1.TrackerProvider" json:"provider,omitempty"`
+	// External tracker provider to look up when connection_id is omitted.
+	Provider TrackerProvider `protobuf:"varint,2,opt,name=provider,proto3,enum=flowsk.tracker.v1.TrackerProvider" json:"provider,omitempty"`
+	// Optional specific tracker connection UUID when multiple accounts exist for the provider.
+	ConnectionId  *string `protobuf:"bytes,3,opt,name=connection_id,json=connectionId,proto3,oneof" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1457,6 +1469,13 @@ func (x *GetConnectionRequest) GetProvider() TrackerProvider {
 		return x.Provider
 	}
 	return TrackerProvider_TRACKER_PROVIDER_UNSPECIFIED
+}
+
+func (x *GetConnectionRequest) GetConnectionId() string {
+	if x != nil && x.ConnectionId != nil {
+		return *x.ConnectionId
+	}
+	return ""
 }
 
 // GetConnectionResponse wraps the redacted tracker connection view.
@@ -1621,8 +1640,12 @@ type UpsertConnectionRequest struct {
 	Enabled bool `protobuf:"varint,9,opt,name=enabled,proto3" json:"enabled,omitempty"`
 	// Background poll interval in seconds (0 disables auto-polling; non-zero must be between 60 and 86400).
 	PollIntervalSeconds int32 `protobuf:"varint,10,opt,name=poll_interval_seconds,json=pollIntervalSeconds,proto3" json:"poll_interval_seconds,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Optional existing connection UUID to update when multiple connections exist for a provider.
+	ConnectionId *string `protobuf:"bytes,11,opt,name=connection_id,json=connectionId,proto3,oneof" json:"connection_id,omitempty"`
+	// When true, always creates a new connection record instead of updating an existing provider default.
+	CreateNew     bool `protobuf:"varint,12,opt,name=create_new,json=createNew,proto3" json:"create_new,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UpsertConnectionRequest) Reset() {
@@ -1725,6 +1748,20 @@ func (x *UpsertConnectionRequest) GetPollIntervalSeconds() int32 {
 	return 0
 }
 
+func (x *UpsertConnectionRequest) GetConnectionId() string {
+	if x != nil && x.ConnectionId != nil {
+		return *x.ConnectionId
+	}
+	return ""
+}
+
+func (x *UpsertConnectionRequest) GetCreateNew() bool {
+	if x != nil {
+		return x.CreateNew
+	}
+	return false
+}
+
 // UpsertConnectionResponse returns the saved, redacted connection view.
 type UpsertConnectionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1776,8 +1813,10 @@ type DeleteConnectionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Owning workspace UUID.
 	WorkspaceId string `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
-	// Provider connection to remove.
-	Provider      TrackerProvider `protobuf:"varint,2,opt,name=provider,proto3,enum=flowsk.tracker.v1.TrackerProvider" json:"provider,omitempty"`
+	// Provider connection to remove when connection_id is omitted.
+	Provider TrackerProvider `protobuf:"varint,2,opt,name=provider,proto3,enum=flowsk.tracker.v1.TrackerProvider" json:"provider,omitempty"`
+	// Optional specific tracker connection UUID to remove.
+	ConnectionId  *string `protobuf:"bytes,3,opt,name=connection_id,json=connectionId,proto3,oneof" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1824,6 +1863,13 @@ func (x *DeleteConnectionRequest) GetProvider() TrackerProvider {
 		return x.Provider
 	}
 	return TrackerProvider_TRACKER_PROVIDER_UNSPECIFIED
+}
+
+func (x *DeleteConnectionRequest) GetConnectionId() string {
+	if x != nil && x.ConnectionId != nil {
+		return *x.ConnectionId
+	}
+	return ""
 }
 
 // DeleteConnectionResponse acknowledges connection removal.
@@ -1882,7 +1928,9 @@ type TestConnectionRequest struct {
 	// Optional ad-hoc Personal API Token candidate; when empty, tests the stored connection token.
 	ApiToken string `protobuf:"bytes,3,opt,name=api_token,json=apiToken,proto3" json:"api_token,omitempty"`
 	// Optional ad-hoc custom API base URL candidate; when empty, uses stored api_base_url or default.
-	ApiBaseUrl    string `protobuf:"bytes,4,opt,name=api_base_url,json=apiBaseUrl,proto3" json:"api_base_url,omitempty"`
+	ApiBaseUrl string `protobuf:"bytes,4,opt,name=api_base_url,json=apiBaseUrl,proto3" json:"api_base_url,omitempty"`
+	// Optional specific tracker connection UUID whose stored credentials should be tested.
+	ConnectionId  *string `protobuf:"bytes,5,opt,name=connection_id,json=connectionId,proto3,oneof" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1941,6 +1989,13 @@ func (x *TestConnectionRequest) GetApiToken() string {
 func (x *TestConnectionRequest) GetApiBaseUrl() string {
 	if x != nil {
 		return x.ApiBaseUrl
+	}
+	return ""
+}
+
+func (x *TestConnectionRequest) GetConnectionId() string {
+	if x != nil && x.ConnectionId != nil {
+		return *x.ConnectionId
 	}
 	return ""
 }
@@ -2026,7 +2081,9 @@ type DiscoverHierarchyRequest struct {
 	// External tracker provider to query.
 	Provider TrackerProvider `protobuf:"varint,2,opt,name=provider,proto3,enum=flowsk.tracker.v1.TrackerProvider" json:"provider,omitempty"`
 	// Optional upstream team/workspace ID filter to narrow discovery scope.
-	TeamId        string `protobuf:"bytes,3,opt,name=team_id,json=teamId,proto3" json:"team_id,omitempty"`
+	TeamId string `protobuf:"bytes,3,opt,name=team_id,json=teamId,proto3" json:"team_id,omitempty"`
+	// Optional specific tracker connection UUID to discover upstream containers from.
+	ConnectionId  *string `protobuf:"bytes,4,opt,name=connection_id,json=connectionId,proto3,oneof" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2078,6 +2135,13 @@ func (x *DiscoverHierarchyRequest) GetProvider() TrackerProvider {
 func (x *DiscoverHierarchyRequest) GetTeamId() string {
 	if x != nil {
 		return x.TeamId
+	}
+	return ""
+}
+
+func (x *DiscoverHierarchyRequest) GetConnectionId() string {
+	if x != nil && x.ConnectionId != nil {
+		return *x.ConnectionId
 	}
 	return ""
 }
@@ -2263,7 +2327,9 @@ type UpsertProjectBindingRequest struct {
 	// Explicit bidirectional status mappings between upstream names and Flowsk canonical statuses.
 	StatusMapping *TrackerStatusMapping `protobuf:"bytes,15,opt,name=status_mapping,json=statusMapping,proto3" json:"status_mapping,omitempty"`
 	// Enables or pauses synchronization for this binding.
-	Enabled       bool `protobuf:"varint,16,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	Enabled bool `protobuf:"varint,16,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	// Optional specific tracker connection UUID to bind this project to (supports multi-account ClickUp).
+	ConnectionId  *string `protobuf:"bytes,17,opt,name=connection_id,json=connectionId,proto3,oneof" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2408,6 +2474,13 @@ func (x *UpsertProjectBindingRequest) GetEnabled() bool {
 		return x.Enabled
 	}
 	return false
+}
+
+func (x *UpsertProjectBindingRequest) GetConnectionId() string {
+	if x != nil && x.ConnectionId != nil {
+		return *x.ConnectionId
+	}
+	return ""
 }
 
 // UpsertProjectBindingResponse wraps the saved project binding configuration.
@@ -2569,7 +2642,9 @@ type TriggerSyncRequest struct {
 	// Optional specific project binding UUID to synchronize.
 	BindingId *string `protobuf:"bytes,4,opt,name=binding_id,json=bindingId,proto3,oneof" json:"binding_id,omitempty"`
 	// When true, computes sync outcomes without modifying Flowsk tasks, cursors, or upstream ClickUp tasks.
-	DryRun        bool `protobuf:"varint,5,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
+	DryRun bool `protobuf:"varint,5,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
+	// Optional specific tracker connection UUID scoping synchronization to bindings on that connection.
+	ConnectionId  *string `protobuf:"bytes,6,opt,name=connection_id,json=connectionId,proto3,oneof" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2639,6 +2714,314 @@ func (x *TriggerSyncRequest) GetDryRun() bool {
 	return false
 }
 
+func (x *TriggerSyncRequest) GetConnectionId() string {
+	if x != nil && x.ConnectionId != nil {
+		return *x.ConnectionId
+	}
+	return ""
+}
+
+// PublishQuestionCommentRequest posts a neutral clarification question comment on a linked external tracker task.
+type PublishQuestionCommentRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Owning workspace UUID.
+	WorkspaceId string `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
+	// Target Flowsk question UUID to publish externally.
+	QuestionId string `protobuf:"bytes,2,opt,name=question_id,json=questionId,proto3" json:"question_id,omitempty"`
+	// Optional explicit tracker connection UUID (defaults to the project's bound ClickUp connection).
+	ConnectionId *string `protobuf:"bytes,3,opt,name=connection_id,json=connectionId,proto3,oneof" json:"connection_id,omitempty"`
+	// Optional override for the upstream task ID (defaults to the primary linked task's external_id).
+	ExternalTaskId *string `protobuf:"bytes,4,opt,name=external_task_id,json=externalTaskId,proto3,oneof" json:"external_task_id,omitempty"`
+	// Optional edited Markdown comment body; when omitted, a neutral comment is composed from the question.
+	CommentBody *string `protobuf:"bytes,5,opt,name=comment_body,json=commentBody,proto3,oneof" json:"comment_body,omitempty"`
+	// When true, requests upstream participant notifications for the posted comment.
+	NotifyAll     bool `protobuf:"varint,6,opt,name=notify_all,json=notifyAll,proto3" json:"notify_all,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PublishQuestionCommentRequest) Reset() {
+	*x = PublishQuestionCommentRequest{}
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PublishQuestionCommentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PublishQuestionCommentRequest) ProtoMessage() {}
+
+func (x *PublishQuestionCommentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PublishQuestionCommentRequest.ProtoReflect.Descriptor instead.
+func (*PublishQuestionCommentRequest) Descriptor() ([]byte, []int) {
+	return file_flowsk_tracker_v1_tracker_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *PublishQuestionCommentRequest) GetWorkspaceId() string {
+	if x != nil {
+		return x.WorkspaceId
+	}
+	return ""
+}
+
+func (x *PublishQuestionCommentRequest) GetQuestionId() string {
+	if x != nil {
+		return x.QuestionId
+	}
+	return ""
+}
+
+func (x *PublishQuestionCommentRequest) GetConnectionId() string {
+	if x != nil && x.ConnectionId != nil {
+		return *x.ConnectionId
+	}
+	return ""
+}
+
+func (x *PublishQuestionCommentRequest) GetExternalTaskId() string {
+	if x != nil && x.ExternalTaskId != nil {
+		return *x.ExternalTaskId
+	}
+	return ""
+}
+
+func (x *PublishQuestionCommentRequest) GetCommentBody() string {
+	if x != nil && x.CommentBody != nil {
+		return *x.CommentBody
+	}
+	return ""
+}
+
+func (x *PublishQuestionCommentRequest) GetNotifyAll() bool {
+	if x != nil {
+		return x.NotifyAll
+	}
+	return false
+}
+
+// PublishQuestionCommentResponse returns the submitted question linked to the created external comment.
+type PublishQuestionCommentResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Updated question transitioned to SUBMITTED and linked to the external comment thread.
+	Question *v1.Question `protobuf:"bytes,1,opt,name=question,proto3" json:"question,omitempty"`
+	// Provider-native comment ID created on the external task.
+	ExternalCommentId string `protobuf:"bytes,2,opt,name=external_comment_id,json=externalCommentId,proto3" json:"external_comment_id,omitempty"`
+	// Provider-native task ID where the comment was posted.
+	ExternalTaskId string `protobuf:"bytes,3,opt,name=external_task_id,json=externalTaskId,proto3" json:"external_task_id,omitempty"`
+	// Optional validated HTTP/HTTPS deep link to the external task or comment thread.
+	ExternalCommentUrl string `protobuf:"bytes,4,opt,name=external_comment_url,json=externalCommentUrl,proto3" json:"external_comment_url,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *PublishQuestionCommentResponse) Reset() {
+	*x = PublishQuestionCommentResponse{}
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PublishQuestionCommentResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PublishQuestionCommentResponse) ProtoMessage() {}
+
+func (x *PublishQuestionCommentResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PublishQuestionCommentResponse.ProtoReflect.Descriptor instead.
+func (*PublishQuestionCommentResponse) Descriptor() ([]byte, []int) {
+	return file_flowsk_tracker_v1_tracker_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *PublishQuestionCommentResponse) GetQuestion() *v1.Question {
+	if x != nil {
+		return x.Question
+	}
+	return nil
+}
+
+func (x *PublishQuestionCommentResponse) GetExternalCommentId() string {
+	if x != nil {
+		return x.ExternalCommentId
+	}
+	return ""
+}
+
+func (x *PublishQuestionCommentResponse) GetExternalTaskId() string {
+	if x != nil {
+		return x.ExternalTaskId
+	}
+	return ""
+}
+
+func (x *PublishQuestionCommentResponse) GetExternalCommentUrl() string {
+	if x != nil {
+		return x.ExternalCommentUrl
+	}
+	return ""
+}
+
+// SyncQuestionRepliesRequest polls external discussion replies for submitted questions linked to tracker comments.
+type SyncQuestionRepliesRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Owning workspace UUID.
+	WorkspaceId string `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
+	// Optional Flowsk project UUID filter limiting reply sync to one project.
+	ProjectId *string `protobuf:"bytes,2,opt,name=project_id,json=projectId,proto3,oneof" json:"project_id,omitempty"`
+	// Optional single Flowsk question UUID to refresh immediately.
+	QuestionId    *string `protobuf:"bytes,3,opt,name=question_id,json=questionId,proto3,oneof" json:"question_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SyncQuestionRepliesRequest) Reset() {
+	*x = SyncQuestionRepliesRequest{}
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncQuestionRepliesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncQuestionRepliesRequest) ProtoMessage() {}
+
+func (x *SyncQuestionRepliesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncQuestionRepliesRequest.ProtoReflect.Descriptor instead.
+func (*SyncQuestionRepliesRequest) Descriptor() ([]byte, []int) {
+	return file_flowsk_tracker_v1_tracker_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *SyncQuestionRepliesRequest) GetWorkspaceId() string {
+	if x != nil {
+		return x.WorkspaceId
+	}
+	return ""
+}
+
+func (x *SyncQuestionRepliesRequest) GetProjectId() string {
+	if x != nil && x.ProjectId != nil {
+		return *x.ProjectId
+	}
+	return ""
+}
+
+func (x *SyncQuestionRepliesRequest) GetQuestionId() string {
+	if x != nil && x.QuestionId != nil {
+		return *x.QuestionId
+	}
+	return ""
+}
+
+// SyncQuestionRepliesResponse reports reply synchronization counts and updated questions.
+type SyncQuestionRepliesResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Number of submitted externally-linked questions checked upstream.
+	CheckedCount int32 `protobuf:"varint,1,opt,name=checked_count,json=checkedCount,proto3" json:"checked_count,omitempty"`
+	// Number of questions whose stored reply list changed.
+	UpdatedCount int32 `protobuf:"varint,2,opt,name=updated_count,json=updatedCount,proto3" json:"updated_count,omitempty"`
+	// Total number of newly observed external replies added across checked questions.
+	NewRepliesCount int32 `protobuf:"varint,3,opt,name=new_replies_count,json=newRepliesCount,proto3" json:"new_replies_count,omitempty"`
+	// Updated question entities that received or refreshed external replies.
+	Questions     []*v1.Question `protobuf:"bytes,4,rep,name=questions,proto3" json:"questions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SyncQuestionRepliesResponse) Reset() {
+	*x = SyncQuestionRepliesResponse{}
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncQuestionRepliesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncQuestionRepliesResponse) ProtoMessage() {}
+
+func (x *SyncQuestionRepliesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncQuestionRepliesResponse.ProtoReflect.Descriptor instead.
+func (*SyncQuestionRepliesResponse) Descriptor() ([]byte, []int) {
+	return file_flowsk_tracker_v1_tracker_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *SyncQuestionRepliesResponse) GetCheckedCount() int32 {
+	if x != nil {
+		return x.CheckedCount
+	}
+	return 0
+}
+
+func (x *SyncQuestionRepliesResponse) GetUpdatedCount() int32 {
+	if x != nil {
+		return x.UpdatedCount
+	}
+	return 0
+}
+
+func (x *SyncQuestionRepliesResponse) GetNewRepliesCount() int32 {
+	if x != nil {
+		return x.NewRepliesCount
+	}
+	return 0
+}
+
+func (x *SyncQuestionRepliesResponse) GetQuestions() []*v1.Question {
+	if x != nil {
+		return x.Questions
+	}
+	return nil
+}
+
 // TriggerSyncResponse wraps aggregate and per-binding synchronization summaries.
 type TriggerSyncResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2652,7 +3035,7 @@ type TriggerSyncResponse struct {
 
 func (x *TriggerSyncResponse) Reset() {
 	*x = TriggerSyncResponse{}
-	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[31]
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2664,7 +3047,7 @@ func (x *TriggerSyncResponse) String() string {
 func (*TriggerSyncResponse) ProtoMessage() {}
 
 func (x *TriggerSyncResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[31]
+	mi := &file_flowsk_tracker_v1_tracker_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2677,7 +3060,7 @@ func (x *TriggerSyncResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TriggerSyncResponse.ProtoReflect.Descriptor instead.
 func (*TriggerSyncResponse) Descriptor() ([]byte, []int) {
-	return file_flowsk_tracker_v1_tracker_proto_rawDescGZIP(), []int{31}
+	return file_flowsk_tracker_v1_tracker_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *TriggerSyncResponse) GetSummary() *TrackerSyncRunSummary {
@@ -2698,7 +3081,7 @@ var File_flowsk_tracker_v1_tracker_proto protoreflect.FileDescriptor
 
 const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\n" +
-	"\x1fflowsk/tracker/v1/tracker.proto\x12\x11flowsk.tracker.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe9\x05\n" +
+	"\x1fflowsk/tracker/v1/tracker.proto\x12\x11flowsk.tracker.v1\x1a\x1bbuf/validate/validate.proto\x1a!flowsk/question/v1/question.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe9\x05\n" +
 	"\x11TrackerConnection\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12J\n" +
@@ -2737,7 +3120,7 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\fexternal_url\x18\x03 \x01(\tR\vexternalUrl\x12\x14\n" +
 	"\x05title\x18\x04 \x01(\tR\x05title\x12\x16\n" +
 	"\x06action\x18\x05 \x01(\tR\x06action\x12\x16\n" +
-	"\x06reason\x18\x06 \x01(\tR\x06reason\"\xa5\x04\n" +
+	"\x06reason\x18\x06 \x01(\tR\x06reason\"\xdd\x04\n" +
 	"\x15TrackerSyncRunSummary\x12\x1d\n" +
 	"\n" +
 	"binding_id\x18\x01 \x01(\tR\tbindingId\x12\x1d\n" +
@@ -2756,7 +3139,8 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\n" +
 	"started_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tstartedAt\x12=\n" +
 	"\fcompleted_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\vcompletedAt\x12?\n" +
-	"\x05items\x18\x0e \x03(\v2).flowsk.tracker.v1.TrackerSyncItemOutcomeR\x05items\"\x90\n" +
+	"\x05items\x18\x0e \x03(\v2).flowsk.tracker.v1.TrackerSyncItemOutcomeR\x05items\x126\n" +
+	"\x17question_replies_synced\x18\x0f \x01(\x05R\x15questionRepliesSynced\"\x90\n" +
 	"\n" +
 	"\x15TrackerProjectBinding\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
@@ -2819,11 +3203,13 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\x06spaces\x18\x04 \x03(\v2'.flowsk.tracker.v1.TrackerExternalSpaceR\x06spaces\"\x8c\x01\n" +
 	"\x10TrackerHierarchy\x12:\n" +
 	"\x04user\x18\x01 \x01(\v2&.flowsk.tracker.v1.TrackerExternalUserR\x04user\x12<\n" +
-	"\x05teams\x18\x02 \x03(\v2&.flowsk.tracker.v1.TrackerExternalTeamR\x05teams\"\x8f\x01\n" +
+	"\x05teams\x18\x02 \x03(\v2&.flowsk.tracker.v1.TrackerExternalTeamR\x05teams\"\xd5\x01\n" +
 	"\x14GetConnectionRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12J\n" +
 	"\bprovider\x18\x02 \x01(\x0e2\".flowsk.tracker.v1.TrackerProviderB\n" +
-	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\bprovider\"]\n" +
+	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\bprovider\x122\n" +
+	"\rconnection_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\fconnectionId\x88\x01\x01B\x10\n" +
+	"\x0e_connection_id\"]\n" +
 	"\x15GetConnectionResponse\x12D\n" +
 	"\n" +
 	"connection\x18\x01 \x01(\v2$.flowsk.tracker.v1.TrackerConnectionR\n" +
@@ -2831,7 +3217,7 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\x16ListConnectionsRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\"a\n" +
 	"\x17ListConnectionsResponse\x12F\n" +
-	"\vconnections\x18\x01 \x03(\v2$.flowsk.tracker.v1.TrackerConnectionR\vconnections\"\xfe\x04\n" +
+	"\vconnections\x18\x01 \x03(\v2$.flowsk.tracker.v1.TrackerConnectionR\vconnections\"\xe3\x05\n" +
 	"\x17UpsertConnectionRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12J\n" +
 	"\bprovider\x18\x02 \x01(\x0e2\".flowsk.tracker.v1.TrackerProviderB\n" +
@@ -2846,36 +3232,46 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\aenabled\x18\t \x01(\bR\aenabled\x12\xbf\x01\n" +
 	"\x15poll_interval_seconds\x18\n" +
 	" \x01(\x05B\x8a\x01\xbaH\x86\x01\xba\x01\x82\x01\n" +
-	"\x1bpoll_interval_seconds_valid\x127poll_interval_seconds must be 0 or between 60 and 86400\x1a*this == 0 || (this >= 60 && this <= 86400)R\x13pollIntervalSeconds\"`\n" +
+	"\x1bpoll_interval_seconds_valid\x127poll_interval_seconds must be 0 or between 60 and 86400\x1a*this == 0 || (this >= 60 && this <= 86400)R\x13pollIntervalSeconds\x122\n" +
+	"\rconnection_id\x18\v \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\fconnectionId\x88\x01\x01\x12\x1d\n" +
+	"\n" +
+	"create_new\x18\f \x01(\bR\tcreateNewB\x10\n" +
+	"\x0e_connection_id\"`\n" +
 	"\x18UpsertConnectionResponse\x12D\n" +
 	"\n" +
 	"connection\x18\x01 \x01(\v2$.flowsk.tracker.v1.TrackerConnectionR\n" +
-	"connection\"\x92\x01\n" +
+	"connection\"\xd8\x01\n" +
 	"\x17DeleteConnectionRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12J\n" +
 	"\bprovider\x18\x02 \x01(\x0e2\".flowsk.tracker.v1.TrackerProviderB\n" +
-	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\bprovider\"4\n" +
+	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\bprovider\x122\n" +
+	"\rconnection_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\fconnectionId\x88\x01\x01B\x10\n" +
+	"\x0e_connection_id\"4\n" +
 	"\x18DeleteConnectionResponse\x12\x18\n" +
-	"\adeleted\x18\x01 \x01(\bR\adeleted\"\xe3\x01\n" +
+	"\adeleted\x18\x01 \x01(\bR\adeleted\"\xa9\x02\n" +
 	"\x15TestConnectionRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12J\n" +
 	"\bprovider\x18\x02 \x01(\x0e2\".flowsk.tracker.v1.TrackerProviderB\n" +
 	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\bprovider\x12%\n" +
 	"\tapi_token\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\x80\bR\bapiToken\x12*\n" +
 	"\fapi_base_url\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x04R\n" +
-	"apiBaseUrl\"\xe8\x01\n" +
+	"apiBaseUrl\x122\n" +
+	"\rconnection_id\x18\x05 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\fconnectionId\x88\x01\x01B\x10\n" +
+	"\x0e_connection_id\"\xe8\x01\n" +
 	"\x16TestConnectionResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12:\n" +
 	"\x04user\x18\x02 \x01(\v2&.flowsk.tracker.v1.TrackerExternalUserR\x04user\x12<\n" +
 	"\x05teams\x18\x03 \x03(\v2&.flowsk.tracker.v1.TrackerExternalTeamR\x05teams\x12D\n" +
 	"\n" +
 	"connection\x18\x04 \x01(\v2$.flowsk.tracker.v1.TrackerConnectionR\n" +
-	"connection\"\xb6\x01\n" +
+	"connection\"\xfc\x01\n" +
 	"\x18DiscoverHierarchyRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12J\n" +
 	"\bprovider\x18\x02 \x01(\x0e2\".flowsk.tracker.v1.TrackerProviderB\n" +
 	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\bprovider\x12!\n" +
-	"\ateam_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x06teamId\"^\n" +
+	"\ateam_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x06teamId\x122\n" +
+	"\rconnection_id\x18\x04 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\fconnectionId\x88\x01\x01B\x10\n" +
+	"\x0e_connection_id\"^\n" +
 	"\x19DiscoverHierarchyResponse\x12A\n" +
 	"\thierarchy\x18\x01 \x01(\v2#.flowsk.tracker.v1.TrackerHierarchyR\thierarchy\"\x86\x01\n" +
 	"\x1aListProjectBindingsRequest\x12+\n" +
@@ -2884,7 +3280,7 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"project_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\tprojectId\x88\x01\x01B\r\n" +
 	"\v_project_id\"c\n" +
 	"\x1bListProjectBindingsResponse\x12D\n" +
-	"\bbindings\x18\x01 \x03(\v2(.flowsk.tracker.v1.TrackerProjectBindingR\bbindings\"\x9e\a\n" +
+	"\bbindings\x18\x01 \x03(\v2(.flowsk.tracker.v1.TrackerProjectBindingR\bbindings\"\xe4\a\n" +
 	"\x1bUpsertProjectBindingRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12,\n" +
 	"\n" +
@@ -2907,8 +3303,10 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\x13only_assigned_to_me\x18\r \x01(\bR\x10onlyAssignedToMe\x12%\n" +
 	"\x0einclude_closed\x18\x0e \x01(\bR\rincludeClosed\x12N\n" +
 	"\x0estatus_mapping\x18\x0f \x01(\v2'.flowsk.tracker.v1.TrackerStatusMappingR\rstatusMapping\x12\x18\n" +
-	"\aenabled\x18\x10 \x01(\bR\aenabledB\r\n" +
-	"\v_binding_id\"b\n" +
+	"\aenabled\x18\x10 \x01(\bR\aenabled\x122\n" +
+	"\rconnection_id\x18\x11 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x01R\fconnectionId\x88\x01\x01B\r\n" +
+	"\v_binding_idB\x10\n" +
+	"\x0e_connection_id\"b\n" +
 	"\x1cUpsertProjectBindingResponse\x12B\n" +
 	"\abinding\x18\x01 \x01(\v2(.flowsk.tracker.v1.TrackerProjectBindingR\abinding\"s\n" +
 	"\x1bDeleteProjectBindingRequest\x12+\n" +
@@ -2916,7 +3314,7 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\n" +
 	"binding_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tbindingId\"8\n" +
 	"\x1cDeleteProjectBindingResponse\x12\x18\n" +
-	"\adeleted\x18\x01 \x01(\bR\adeleted\"\x9e\x02\n" +
+	"\adeleted\x18\x01 \x01(\bR\adeleted\"\xe4\x02\n" +
 	"\x12TriggerSyncRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12H\n" +
 	"\bprovider\x18\x02 \x01(\x0e2\".flowsk.tracker.v1.TrackerProviderB\b\xbaH\x05\x82\x01\x02\x10\x01R\bprovider\x12,\n" +
@@ -2924,9 +3322,41 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"project_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\tprojectId\x88\x01\x01\x12,\n" +
 	"\n" +
 	"binding_id\x18\x04 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x01R\tbindingId\x88\x01\x01\x12\x17\n" +
-	"\adry_run\x18\x05 \x01(\bR\x06dryRunB\r\n" +
+	"\adry_run\x18\x05 \x01(\bR\x06dryRun\x122\n" +
+	"\rconnection_id\x18\x06 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x02R\fconnectionId\x88\x01\x01B\r\n" +
 	"\v_project_idB\r\n" +
-	"\v_binding_id\"\x9f\x01\n" +
+	"\v_binding_idB\x10\n" +
+	"\x0e_connection_id\"\xed\x02\n" +
+	"\x1dPublishQuestionCommentRequest\x12+\n" +
+	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12)\n" +
+	"\vquestion_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\n" +
+	"questionId\x122\n" +
+	"\rconnection_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\fconnectionId\x88\x01\x01\x127\n" +
+	"\x10external_task_id\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01H\x01R\x0eexternalTaskId\x88\x01\x01\x120\n" +
+	"\fcomment_body\x18\x05 \x01(\tB\b\xbaH\x05r\x03\x18\x80}H\x02R\vcommentBody\x88\x01\x01\x12\x1d\n" +
+	"\n" +
+	"notify_all\x18\x06 \x01(\bR\tnotifyAllB\x10\n" +
+	"\x0e_connection_idB\x13\n" +
+	"\x11_external_task_idB\x0f\n" +
+	"\r_comment_body\"\xe6\x01\n" +
+	"\x1ePublishQuestionCommentResponse\x128\n" +
+	"\bquestion\x18\x01 \x01(\v2\x1c.flowsk.question.v1.QuestionR\bquestion\x12.\n" +
+	"\x13external_comment_id\x18\x02 \x01(\tR\x11externalCommentId\x12(\n" +
+	"\x10external_task_id\x18\x03 \x01(\tR\x0eexternalTaskId\x120\n" +
+	"\x14external_comment_url\x18\x04 \x01(\tR\x12externalCommentUrl\"\xc6\x01\n" +
+	"\x1aSyncQuestionRepliesRequest\x12+\n" +
+	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12,\n" +
+	"\n" +
+	"project_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\tprojectId\x88\x01\x01\x12.\n" +
+	"\vquestion_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x01R\n" +
+	"questionId\x88\x01\x01B\r\n" +
+	"\v_project_idB\x0e\n" +
+	"\f_question_id\"\xcf\x01\n" +
+	"\x1bSyncQuestionRepliesResponse\x12#\n" +
+	"\rchecked_count\x18\x01 \x01(\x05R\fcheckedCount\x12#\n" +
+	"\rupdated_count\x18\x02 \x01(\x05R\fupdatedCount\x12*\n" +
+	"\x11new_replies_count\x18\x03 \x01(\x05R\x0fnewRepliesCount\x12:\n" +
+	"\tquestions\x18\x04 \x03(\v2\x1c.flowsk.question.v1.QuestionR\tquestions\"\x9f\x01\n" +
 	"\x13TriggerSyncResponse\x12B\n" +
 	"\asummary\x18\x01 \x01(\v2(.flowsk.tracker.v1.TrackerSyncRunSummaryR\asummary\x12D\n" +
 	"\bbindings\x18\x02 \x03(\v2(.flowsk.tracker.v1.TrackerSyncRunSummaryR\bbindings*Q\n" +
@@ -2941,7 +3371,8 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\x1fTRACKER_SYNC_STATUS_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18TRACKER_SYNC_STATUS_IDLE\x10\x01\x12\x1a\n" +
 	"\x16TRACKER_SYNC_STATUS_OK\x10\x02\x12\x1d\n" +
-	"\x19TRACKER_SYNC_STATUS_ERROR\x10\x032\xd5\b\n" +
+	"\x19TRACKER_SYNC_STATUS_ERROR\x10\x032\xca\n" +
+	"\n" +
 	"\x0eTrackerService\x12b\n" +
 	"\rGetConnection\x12'.flowsk.tracker.v1.GetConnectionRequest\x1a(.flowsk.tracker.v1.GetConnectionResponse\x12h\n" +
 	"\x0fListConnections\x12).flowsk.tracker.v1.ListConnectionsRequest\x1a*.flowsk.tracker.v1.ListConnectionsResponse\x12k\n" +
@@ -2952,7 +3383,9 @@ const file_flowsk_tracker_v1_tracker_proto_rawDesc = "" +
 	"\x13ListProjectBindings\x12-.flowsk.tracker.v1.ListProjectBindingsRequest\x1a..flowsk.tracker.v1.ListProjectBindingsResponse\x12w\n" +
 	"\x14UpsertProjectBinding\x12..flowsk.tracker.v1.UpsertProjectBindingRequest\x1a/.flowsk.tracker.v1.UpsertProjectBindingResponse\x12w\n" +
 	"\x14DeleteProjectBinding\x12..flowsk.tracker.v1.DeleteProjectBindingRequest\x1a/.flowsk.tracker.v1.DeleteProjectBindingResponse\x12\\\n" +
-	"\vTriggerSync\x12%.flowsk.tracker.v1.TriggerSyncRequest\x1a&.flowsk.tracker.v1.TriggerSyncResponseB\xd2\x01\n" +
+	"\vTriggerSync\x12%.flowsk.tracker.v1.TriggerSyncRequest\x1a&.flowsk.tracker.v1.TriggerSyncResponse\x12}\n" +
+	"\x16PublishQuestionComment\x120.flowsk.tracker.v1.PublishQuestionCommentRequest\x1a1.flowsk.tracker.v1.PublishQuestionCommentResponse\x12t\n" +
+	"\x13SyncQuestionReplies\x12-.flowsk.tracker.v1.SyncQuestionRepliesRequest\x1a..flowsk.tracker.v1.SyncQuestionRepliesResponseB\xd2\x01\n" +
 	"\x15com.flowsk.tracker.v1B\fTrackerProtoP\x01ZEgithub.com/mindmain/flowsk/gen/go/flowsk/tracker/v1;flowsk_tracker_pb\xa2\x02\x03FTX\xaa\x02\x11Flowsk.Tracker.V1\xca\x02\x11Flowsk\\Tracker\\V1\xe2\x02\x1dFlowsk\\Tracker\\V1\\GPBMetadata\xea\x02\x13Flowsk::Tracker::V1b\x06proto3"
 
 var (
@@ -2968,66 +3401,71 @@ func file_flowsk_tracker_v1_tracker_proto_rawDescGZIP() []byte {
 }
 
 var file_flowsk_tracker_v1_tracker_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_flowsk_tracker_v1_tracker_proto_msgTypes = make([]protoimpl.MessageInfo, 34)
+var file_flowsk_tracker_v1_tracker_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
 var file_flowsk_tracker_v1_tracker_proto_goTypes = []any{
-	(TrackerProvider)(0),                 // 0: flowsk.tracker.v1.TrackerProvider
-	(TrackerSyncDirection)(0),            // 1: flowsk.tracker.v1.TrackerSyncDirection
-	(TrackerSyncStatus)(0),               // 2: flowsk.tracker.v1.TrackerSyncStatus
-	(*TrackerConnection)(nil),            // 3: flowsk.tracker.v1.TrackerConnection
-	(*TrackerStatusMapping)(nil),         // 4: flowsk.tracker.v1.TrackerStatusMapping
-	(*TrackerSyncItemOutcome)(nil),       // 5: flowsk.tracker.v1.TrackerSyncItemOutcome
-	(*TrackerSyncRunSummary)(nil),        // 6: flowsk.tracker.v1.TrackerSyncRunSummary
-	(*TrackerProjectBinding)(nil),        // 7: flowsk.tracker.v1.TrackerProjectBinding
-	(*TrackerExternalUser)(nil),          // 8: flowsk.tracker.v1.TrackerExternalUser
-	(*TrackerExternalStatusOption)(nil),  // 9: flowsk.tracker.v1.TrackerExternalStatusOption
-	(*TrackerExternalList)(nil),          // 10: flowsk.tracker.v1.TrackerExternalList
-	(*TrackerExternalFolder)(nil),        // 11: flowsk.tracker.v1.TrackerExternalFolder
-	(*TrackerExternalSpace)(nil),         // 12: flowsk.tracker.v1.TrackerExternalSpace
-	(*TrackerExternalTeam)(nil),          // 13: flowsk.tracker.v1.TrackerExternalTeam
-	(*TrackerHierarchy)(nil),             // 14: flowsk.tracker.v1.TrackerHierarchy
-	(*GetConnectionRequest)(nil),         // 15: flowsk.tracker.v1.GetConnectionRequest
-	(*GetConnectionResponse)(nil),        // 16: flowsk.tracker.v1.GetConnectionResponse
-	(*ListConnectionsRequest)(nil),       // 17: flowsk.tracker.v1.ListConnectionsRequest
-	(*ListConnectionsResponse)(nil),      // 18: flowsk.tracker.v1.ListConnectionsResponse
-	(*UpsertConnectionRequest)(nil),      // 19: flowsk.tracker.v1.UpsertConnectionRequest
-	(*UpsertConnectionResponse)(nil),     // 20: flowsk.tracker.v1.UpsertConnectionResponse
-	(*DeleteConnectionRequest)(nil),      // 21: flowsk.tracker.v1.DeleteConnectionRequest
-	(*DeleteConnectionResponse)(nil),     // 22: flowsk.tracker.v1.DeleteConnectionResponse
-	(*TestConnectionRequest)(nil),        // 23: flowsk.tracker.v1.TestConnectionRequest
-	(*TestConnectionResponse)(nil),       // 24: flowsk.tracker.v1.TestConnectionResponse
-	(*DiscoverHierarchyRequest)(nil),     // 25: flowsk.tracker.v1.DiscoverHierarchyRequest
-	(*DiscoverHierarchyResponse)(nil),    // 26: flowsk.tracker.v1.DiscoverHierarchyResponse
-	(*ListProjectBindingsRequest)(nil),   // 27: flowsk.tracker.v1.ListProjectBindingsRequest
-	(*ListProjectBindingsResponse)(nil),  // 28: flowsk.tracker.v1.ListProjectBindingsResponse
-	(*UpsertProjectBindingRequest)(nil),  // 29: flowsk.tracker.v1.UpsertProjectBindingRequest
-	(*UpsertProjectBindingResponse)(nil), // 30: flowsk.tracker.v1.UpsertProjectBindingResponse
-	(*DeleteProjectBindingRequest)(nil),  // 31: flowsk.tracker.v1.DeleteProjectBindingRequest
-	(*DeleteProjectBindingResponse)(nil), // 32: flowsk.tracker.v1.DeleteProjectBindingResponse
-	(*TriggerSyncRequest)(nil),           // 33: flowsk.tracker.v1.TriggerSyncRequest
-	(*TriggerSyncResponse)(nil),          // 34: flowsk.tracker.v1.TriggerSyncResponse
-	nil,                                  // 35: flowsk.tracker.v1.TrackerStatusMapping.PullMapEntry
-	nil,                                  // 36: flowsk.tracker.v1.TrackerStatusMapping.PushMapEntry
-	(*timestamppb.Timestamp)(nil),        // 37: google.protobuf.Timestamp
+	(TrackerProvider)(0),                   // 0: flowsk.tracker.v1.TrackerProvider
+	(TrackerSyncDirection)(0),              // 1: flowsk.tracker.v1.TrackerSyncDirection
+	(TrackerSyncStatus)(0),                 // 2: flowsk.tracker.v1.TrackerSyncStatus
+	(*TrackerConnection)(nil),              // 3: flowsk.tracker.v1.TrackerConnection
+	(*TrackerStatusMapping)(nil),           // 4: flowsk.tracker.v1.TrackerStatusMapping
+	(*TrackerSyncItemOutcome)(nil),         // 5: flowsk.tracker.v1.TrackerSyncItemOutcome
+	(*TrackerSyncRunSummary)(nil),          // 6: flowsk.tracker.v1.TrackerSyncRunSummary
+	(*TrackerProjectBinding)(nil),          // 7: flowsk.tracker.v1.TrackerProjectBinding
+	(*TrackerExternalUser)(nil),            // 8: flowsk.tracker.v1.TrackerExternalUser
+	(*TrackerExternalStatusOption)(nil),    // 9: flowsk.tracker.v1.TrackerExternalStatusOption
+	(*TrackerExternalList)(nil),            // 10: flowsk.tracker.v1.TrackerExternalList
+	(*TrackerExternalFolder)(nil),          // 11: flowsk.tracker.v1.TrackerExternalFolder
+	(*TrackerExternalSpace)(nil),           // 12: flowsk.tracker.v1.TrackerExternalSpace
+	(*TrackerExternalTeam)(nil),            // 13: flowsk.tracker.v1.TrackerExternalTeam
+	(*TrackerHierarchy)(nil),               // 14: flowsk.tracker.v1.TrackerHierarchy
+	(*GetConnectionRequest)(nil),           // 15: flowsk.tracker.v1.GetConnectionRequest
+	(*GetConnectionResponse)(nil),          // 16: flowsk.tracker.v1.GetConnectionResponse
+	(*ListConnectionsRequest)(nil),         // 17: flowsk.tracker.v1.ListConnectionsRequest
+	(*ListConnectionsResponse)(nil),        // 18: flowsk.tracker.v1.ListConnectionsResponse
+	(*UpsertConnectionRequest)(nil),        // 19: flowsk.tracker.v1.UpsertConnectionRequest
+	(*UpsertConnectionResponse)(nil),       // 20: flowsk.tracker.v1.UpsertConnectionResponse
+	(*DeleteConnectionRequest)(nil),        // 21: flowsk.tracker.v1.DeleteConnectionRequest
+	(*DeleteConnectionResponse)(nil),       // 22: flowsk.tracker.v1.DeleteConnectionResponse
+	(*TestConnectionRequest)(nil),          // 23: flowsk.tracker.v1.TestConnectionRequest
+	(*TestConnectionResponse)(nil),         // 24: flowsk.tracker.v1.TestConnectionResponse
+	(*DiscoverHierarchyRequest)(nil),       // 25: flowsk.tracker.v1.DiscoverHierarchyRequest
+	(*DiscoverHierarchyResponse)(nil),      // 26: flowsk.tracker.v1.DiscoverHierarchyResponse
+	(*ListProjectBindingsRequest)(nil),     // 27: flowsk.tracker.v1.ListProjectBindingsRequest
+	(*ListProjectBindingsResponse)(nil),    // 28: flowsk.tracker.v1.ListProjectBindingsResponse
+	(*UpsertProjectBindingRequest)(nil),    // 29: flowsk.tracker.v1.UpsertProjectBindingRequest
+	(*UpsertProjectBindingResponse)(nil),   // 30: flowsk.tracker.v1.UpsertProjectBindingResponse
+	(*DeleteProjectBindingRequest)(nil),    // 31: flowsk.tracker.v1.DeleteProjectBindingRequest
+	(*DeleteProjectBindingResponse)(nil),   // 32: flowsk.tracker.v1.DeleteProjectBindingResponse
+	(*TriggerSyncRequest)(nil),             // 33: flowsk.tracker.v1.TriggerSyncRequest
+	(*PublishQuestionCommentRequest)(nil),  // 34: flowsk.tracker.v1.PublishQuestionCommentRequest
+	(*PublishQuestionCommentResponse)(nil), // 35: flowsk.tracker.v1.PublishQuestionCommentResponse
+	(*SyncQuestionRepliesRequest)(nil),     // 36: flowsk.tracker.v1.SyncQuestionRepliesRequest
+	(*SyncQuestionRepliesResponse)(nil),    // 37: flowsk.tracker.v1.SyncQuestionRepliesResponse
+	(*TriggerSyncResponse)(nil),            // 38: flowsk.tracker.v1.TriggerSyncResponse
+	nil,                                    // 39: flowsk.tracker.v1.TrackerStatusMapping.PullMapEntry
+	nil,                                    // 40: flowsk.tracker.v1.TrackerStatusMapping.PushMapEntry
+	(*timestamppb.Timestamp)(nil),          // 41: google.protobuf.Timestamp
+	(*v1.Question)(nil),                    // 42: flowsk.question.v1.Question
 }
 var file_flowsk_tracker_v1_tracker_proto_depIdxs = []int32{
 	0,  // 0: flowsk.tracker.v1.TrackerConnection.provider:type_name -> flowsk.tracker.v1.TrackerProvider
-	37, // 1: flowsk.tracker.v1.TrackerConnection.last_tested_at:type_name -> google.protobuf.Timestamp
-	37, // 2: flowsk.tracker.v1.TrackerConnection.created_at:type_name -> google.protobuf.Timestamp
-	37, // 3: flowsk.tracker.v1.TrackerConnection.updated_at:type_name -> google.protobuf.Timestamp
-	35, // 4: flowsk.tracker.v1.TrackerStatusMapping.pull_map:type_name -> flowsk.tracker.v1.TrackerStatusMapping.PullMapEntry
-	36, // 5: flowsk.tracker.v1.TrackerStatusMapping.push_map:type_name -> flowsk.tracker.v1.TrackerStatusMapping.PushMapEntry
+	41, // 1: flowsk.tracker.v1.TrackerConnection.last_tested_at:type_name -> google.protobuf.Timestamp
+	41, // 2: flowsk.tracker.v1.TrackerConnection.created_at:type_name -> google.protobuf.Timestamp
+	41, // 3: flowsk.tracker.v1.TrackerConnection.updated_at:type_name -> google.protobuf.Timestamp
+	39, // 4: flowsk.tracker.v1.TrackerStatusMapping.pull_map:type_name -> flowsk.tracker.v1.TrackerStatusMapping.PullMapEntry
+	40, // 5: flowsk.tracker.v1.TrackerStatusMapping.push_map:type_name -> flowsk.tracker.v1.TrackerStatusMapping.PushMapEntry
 	0,  // 6: flowsk.tracker.v1.TrackerSyncRunSummary.provider:type_name -> flowsk.tracker.v1.TrackerProvider
-	37, // 7: flowsk.tracker.v1.TrackerSyncRunSummary.started_at:type_name -> google.protobuf.Timestamp
-	37, // 8: flowsk.tracker.v1.TrackerSyncRunSummary.completed_at:type_name -> google.protobuf.Timestamp
+	41, // 7: flowsk.tracker.v1.TrackerSyncRunSummary.started_at:type_name -> google.protobuf.Timestamp
+	41, // 8: flowsk.tracker.v1.TrackerSyncRunSummary.completed_at:type_name -> google.protobuf.Timestamp
 	5,  // 9: flowsk.tracker.v1.TrackerSyncRunSummary.items:type_name -> flowsk.tracker.v1.TrackerSyncItemOutcome
 	0,  // 10: flowsk.tracker.v1.TrackerProjectBinding.provider:type_name -> flowsk.tracker.v1.TrackerProvider
 	1,  // 11: flowsk.tracker.v1.TrackerProjectBinding.sync_direction:type_name -> flowsk.tracker.v1.TrackerSyncDirection
 	4,  // 12: flowsk.tracker.v1.TrackerProjectBinding.status_mapping:type_name -> flowsk.tracker.v1.TrackerStatusMapping
-	37, // 13: flowsk.tracker.v1.TrackerProjectBinding.last_synced_at:type_name -> google.protobuf.Timestamp
+	41, // 13: flowsk.tracker.v1.TrackerProjectBinding.last_synced_at:type_name -> google.protobuf.Timestamp
 	2,  // 14: flowsk.tracker.v1.TrackerProjectBinding.last_sync_status:type_name -> flowsk.tracker.v1.TrackerSyncStatus
 	6,  // 15: flowsk.tracker.v1.TrackerProjectBinding.last_sync_summary:type_name -> flowsk.tracker.v1.TrackerSyncRunSummary
-	37, // 16: flowsk.tracker.v1.TrackerProjectBinding.created_at:type_name -> google.protobuf.Timestamp
-	37, // 17: flowsk.tracker.v1.TrackerProjectBinding.updated_at:type_name -> google.protobuf.Timestamp
+	41, // 16: flowsk.tracker.v1.TrackerProjectBinding.created_at:type_name -> google.protobuf.Timestamp
+	41, // 17: flowsk.tracker.v1.TrackerProjectBinding.updated_at:type_name -> google.protobuf.Timestamp
 	9,  // 18: flowsk.tracker.v1.TrackerExternalList.statuses:type_name -> flowsk.tracker.v1.TrackerExternalStatusOption
 	10, // 19: flowsk.tracker.v1.TrackerExternalFolder.lists:type_name -> flowsk.tracker.v1.TrackerExternalList
 	11, // 20: flowsk.tracker.v1.TrackerExternalSpace.folders:type_name -> flowsk.tracker.v1.TrackerExternalFolder
@@ -3053,33 +3491,39 @@ var file_flowsk_tracker_v1_tracker_proto_depIdxs = []int32{
 	4,  // 40: flowsk.tracker.v1.UpsertProjectBindingRequest.status_mapping:type_name -> flowsk.tracker.v1.TrackerStatusMapping
 	7,  // 41: flowsk.tracker.v1.UpsertProjectBindingResponse.binding:type_name -> flowsk.tracker.v1.TrackerProjectBinding
 	0,  // 42: flowsk.tracker.v1.TriggerSyncRequest.provider:type_name -> flowsk.tracker.v1.TrackerProvider
-	6,  // 43: flowsk.tracker.v1.TriggerSyncResponse.summary:type_name -> flowsk.tracker.v1.TrackerSyncRunSummary
-	6,  // 44: flowsk.tracker.v1.TriggerSyncResponse.bindings:type_name -> flowsk.tracker.v1.TrackerSyncRunSummary
-	15, // 45: flowsk.tracker.v1.TrackerService.GetConnection:input_type -> flowsk.tracker.v1.GetConnectionRequest
-	17, // 46: flowsk.tracker.v1.TrackerService.ListConnections:input_type -> flowsk.tracker.v1.ListConnectionsRequest
-	19, // 47: flowsk.tracker.v1.TrackerService.UpsertConnection:input_type -> flowsk.tracker.v1.UpsertConnectionRequest
-	21, // 48: flowsk.tracker.v1.TrackerService.DeleteConnection:input_type -> flowsk.tracker.v1.DeleteConnectionRequest
-	23, // 49: flowsk.tracker.v1.TrackerService.TestConnection:input_type -> flowsk.tracker.v1.TestConnectionRequest
-	25, // 50: flowsk.tracker.v1.TrackerService.DiscoverHierarchy:input_type -> flowsk.tracker.v1.DiscoverHierarchyRequest
-	27, // 51: flowsk.tracker.v1.TrackerService.ListProjectBindings:input_type -> flowsk.tracker.v1.ListProjectBindingsRequest
-	29, // 52: flowsk.tracker.v1.TrackerService.UpsertProjectBinding:input_type -> flowsk.tracker.v1.UpsertProjectBindingRequest
-	31, // 53: flowsk.tracker.v1.TrackerService.DeleteProjectBinding:input_type -> flowsk.tracker.v1.DeleteProjectBindingRequest
-	33, // 54: flowsk.tracker.v1.TrackerService.TriggerSync:input_type -> flowsk.tracker.v1.TriggerSyncRequest
-	16, // 55: flowsk.tracker.v1.TrackerService.GetConnection:output_type -> flowsk.tracker.v1.GetConnectionResponse
-	18, // 56: flowsk.tracker.v1.TrackerService.ListConnections:output_type -> flowsk.tracker.v1.ListConnectionsResponse
-	20, // 57: flowsk.tracker.v1.TrackerService.UpsertConnection:output_type -> flowsk.tracker.v1.UpsertConnectionResponse
-	22, // 58: flowsk.tracker.v1.TrackerService.DeleteConnection:output_type -> flowsk.tracker.v1.DeleteConnectionResponse
-	24, // 59: flowsk.tracker.v1.TrackerService.TestConnection:output_type -> flowsk.tracker.v1.TestConnectionResponse
-	26, // 60: flowsk.tracker.v1.TrackerService.DiscoverHierarchy:output_type -> flowsk.tracker.v1.DiscoverHierarchyResponse
-	28, // 61: flowsk.tracker.v1.TrackerService.ListProjectBindings:output_type -> flowsk.tracker.v1.ListProjectBindingsResponse
-	30, // 62: flowsk.tracker.v1.TrackerService.UpsertProjectBinding:output_type -> flowsk.tracker.v1.UpsertProjectBindingResponse
-	32, // 63: flowsk.tracker.v1.TrackerService.DeleteProjectBinding:output_type -> flowsk.tracker.v1.DeleteProjectBindingResponse
-	34, // 64: flowsk.tracker.v1.TrackerService.TriggerSync:output_type -> flowsk.tracker.v1.TriggerSyncResponse
-	55, // [55:65] is the sub-list for method output_type
-	45, // [45:55] is the sub-list for method input_type
-	45, // [45:45] is the sub-list for extension type_name
-	45, // [45:45] is the sub-list for extension extendee
-	0,  // [0:45] is the sub-list for field type_name
+	42, // 43: flowsk.tracker.v1.PublishQuestionCommentResponse.question:type_name -> flowsk.question.v1.Question
+	42, // 44: flowsk.tracker.v1.SyncQuestionRepliesResponse.questions:type_name -> flowsk.question.v1.Question
+	6,  // 45: flowsk.tracker.v1.TriggerSyncResponse.summary:type_name -> flowsk.tracker.v1.TrackerSyncRunSummary
+	6,  // 46: flowsk.tracker.v1.TriggerSyncResponse.bindings:type_name -> flowsk.tracker.v1.TrackerSyncRunSummary
+	15, // 47: flowsk.tracker.v1.TrackerService.GetConnection:input_type -> flowsk.tracker.v1.GetConnectionRequest
+	17, // 48: flowsk.tracker.v1.TrackerService.ListConnections:input_type -> flowsk.tracker.v1.ListConnectionsRequest
+	19, // 49: flowsk.tracker.v1.TrackerService.UpsertConnection:input_type -> flowsk.tracker.v1.UpsertConnectionRequest
+	21, // 50: flowsk.tracker.v1.TrackerService.DeleteConnection:input_type -> flowsk.tracker.v1.DeleteConnectionRequest
+	23, // 51: flowsk.tracker.v1.TrackerService.TestConnection:input_type -> flowsk.tracker.v1.TestConnectionRequest
+	25, // 52: flowsk.tracker.v1.TrackerService.DiscoverHierarchy:input_type -> flowsk.tracker.v1.DiscoverHierarchyRequest
+	27, // 53: flowsk.tracker.v1.TrackerService.ListProjectBindings:input_type -> flowsk.tracker.v1.ListProjectBindingsRequest
+	29, // 54: flowsk.tracker.v1.TrackerService.UpsertProjectBinding:input_type -> flowsk.tracker.v1.UpsertProjectBindingRequest
+	31, // 55: flowsk.tracker.v1.TrackerService.DeleteProjectBinding:input_type -> flowsk.tracker.v1.DeleteProjectBindingRequest
+	33, // 56: flowsk.tracker.v1.TrackerService.TriggerSync:input_type -> flowsk.tracker.v1.TriggerSyncRequest
+	34, // 57: flowsk.tracker.v1.TrackerService.PublishQuestionComment:input_type -> flowsk.tracker.v1.PublishQuestionCommentRequest
+	36, // 58: flowsk.tracker.v1.TrackerService.SyncQuestionReplies:input_type -> flowsk.tracker.v1.SyncQuestionRepliesRequest
+	16, // 59: flowsk.tracker.v1.TrackerService.GetConnection:output_type -> flowsk.tracker.v1.GetConnectionResponse
+	18, // 60: flowsk.tracker.v1.TrackerService.ListConnections:output_type -> flowsk.tracker.v1.ListConnectionsResponse
+	20, // 61: flowsk.tracker.v1.TrackerService.UpsertConnection:output_type -> flowsk.tracker.v1.UpsertConnectionResponse
+	22, // 62: flowsk.tracker.v1.TrackerService.DeleteConnection:output_type -> flowsk.tracker.v1.DeleteConnectionResponse
+	24, // 63: flowsk.tracker.v1.TrackerService.TestConnection:output_type -> flowsk.tracker.v1.TestConnectionResponse
+	26, // 64: flowsk.tracker.v1.TrackerService.DiscoverHierarchy:output_type -> flowsk.tracker.v1.DiscoverHierarchyResponse
+	28, // 65: flowsk.tracker.v1.TrackerService.ListProjectBindings:output_type -> flowsk.tracker.v1.ListProjectBindingsResponse
+	30, // 66: flowsk.tracker.v1.TrackerService.UpsertProjectBinding:output_type -> flowsk.tracker.v1.UpsertProjectBindingResponse
+	32, // 67: flowsk.tracker.v1.TrackerService.DeleteProjectBinding:output_type -> flowsk.tracker.v1.DeleteProjectBindingResponse
+	38, // 68: flowsk.tracker.v1.TrackerService.TriggerSync:output_type -> flowsk.tracker.v1.TriggerSyncResponse
+	35, // 69: flowsk.tracker.v1.TrackerService.PublishQuestionComment:output_type -> flowsk.tracker.v1.PublishQuestionCommentResponse
+	37, // 70: flowsk.tracker.v1.TrackerService.SyncQuestionReplies:output_type -> flowsk.tracker.v1.SyncQuestionRepliesResponse
+	59, // [59:71] is the sub-list for method output_type
+	47, // [47:59] is the sub-list for method input_type
+	47, // [47:47] is the sub-list for extension type_name
+	47, // [47:47] is the sub-list for extension extendee
+	0,  // [0:47] is the sub-list for field type_name
 }
 
 func init() { file_flowsk_tracker_v1_tracker_proto_init() }
@@ -3087,16 +3531,23 @@ func file_flowsk_tracker_v1_tracker_proto_init() {
 	if File_flowsk_tracker_v1_tracker_proto != nil {
 		return
 	}
+	file_flowsk_tracker_v1_tracker_proto_msgTypes[12].OneofWrappers = []any{}
+	file_flowsk_tracker_v1_tracker_proto_msgTypes[16].OneofWrappers = []any{}
+	file_flowsk_tracker_v1_tracker_proto_msgTypes[18].OneofWrappers = []any{}
+	file_flowsk_tracker_v1_tracker_proto_msgTypes[20].OneofWrappers = []any{}
+	file_flowsk_tracker_v1_tracker_proto_msgTypes[22].OneofWrappers = []any{}
 	file_flowsk_tracker_v1_tracker_proto_msgTypes[24].OneofWrappers = []any{}
 	file_flowsk_tracker_v1_tracker_proto_msgTypes[26].OneofWrappers = []any{}
 	file_flowsk_tracker_v1_tracker_proto_msgTypes[30].OneofWrappers = []any{}
+	file_flowsk_tracker_v1_tracker_proto_msgTypes[31].OneofWrappers = []any{}
+	file_flowsk_tracker_v1_tracker_proto_msgTypes[33].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_flowsk_tracker_v1_tracker_proto_rawDesc), len(file_flowsk_tracker_v1_tracker_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   34,
+			NumMessages:   38,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

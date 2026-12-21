@@ -24,7 +24,7 @@ SET
 WHERE workspace_id = $5
   AND id = $6
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at
 `
 
 type AnswerQuestionParams struct {
@@ -72,6 +72,12 @@ func (q *Queries) AnswerQuestion(ctx context.Context, arg AnswerQuestionParams) 
 		&i.SelectedOptionIdsJson,
 		&i.SubmittedAt,
 		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
 	)
 	return i, err
 }
@@ -120,7 +126,13 @@ INSERT INTO questions (
     answered_by_actor_id,
     answered_at,
     submitted_at,
-    submitted_note
+    submitted_note,
+    external_provider,
+    external_task_id,
+    external_comment_id,
+    external_comment_url,
+    external_replies_json,
+    external_last_synced_at
 ) VALUES (
     $1,
     $2,
@@ -142,9 +154,15 @@ INSERT INTO questions (
     $18,
     $19,
     $20,
-    $21
+    $21,
+    $22,
+    $23,
+    $24,
+    $25,
+    $26,
+    $27
 )
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at
 `
 
 type CreateQuestionParams struct {
@@ -169,6 +187,12 @@ type CreateQuestionParams struct {
 	AnsweredAt            *time.Time `json:"answered_at"`
 	SubmittedAt           *time.Time `json:"submitted_at"`
 	SubmittedNote         string     `json:"submitted_note"`
+	ExternalProvider      string     `json:"external_provider"`
+	ExternalTaskID        string     `json:"external_task_id"`
+	ExternalCommentID     string     `json:"external_comment_id"`
+	ExternalCommentUrl    string     `json:"external_comment_url"`
+	ExternalRepliesJson   string     `json:"external_replies_json"`
+	ExternalLastSyncedAt  *time.Time `json:"external_last_synced_at"`
 }
 
 // CreateQuestion inserts a new question record within a project and returns the persisted row.
@@ -195,6 +219,12 @@ func (q *Queries) CreateQuestion(ctx context.Context, arg CreateQuestionParams) 
 		arg.AnsweredAt,
 		arg.SubmittedAt,
 		arg.SubmittedNote,
+		arg.ExternalProvider,
+		arg.ExternalTaskID,
+		arg.ExternalCommentID,
+		arg.ExternalCommentUrl,
+		arg.ExternalRepliesJson,
+		arg.ExternalLastSyncedAt,
 	)
 	var i Question
 	err := row.Scan(
@@ -222,6 +252,12 @@ func (q *Queries) CreateQuestion(ctx context.Context, arg CreateQuestionParams) 
 		&i.SelectedOptionIdsJson,
 		&i.SubmittedAt,
 		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
 	)
 	return i, err
 }
@@ -255,7 +291,7 @@ SET
 WHERE workspace_id = $4
   AND id = $5
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at
 `
 
 type DismissQuestionParams struct {
@@ -301,12 +337,18 @@ func (q *Queries) DismissQuestion(ctx context.Context, arg DismissQuestionParams
 		&i.SelectedOptionIdsJson,
 		&i.SubmittedAt,
 		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
 	)
 	return i, err
 }
 
 const getQuestionByID = `-- name: GetQuestionByID :one
-SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note, q.external_provider, q.external_task_id, q.external_comment_id, q.external_comment_url, q.external_replies_json, q.external_last_synced_at
 FROM questions q
 WHERE q.workspace_id = $1
   AND q.id = $2
@@ -354,12 +396,18 @@ func (q *Queries) GetQuestionByID(ctx context.Context, arg GetQuestionByIDParams
 		&i.SelectedOptionIdsJson,
 		&i.SubmittedAt,
 		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
 	)
 	return i, err
 }
 
 const getQuestionByIdentifier = `-- name: GetQuestionByIdentifier :one
-SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note, q.external_provider, q.external_task_id, q.external_comment_id, q.external_comment_url, q.external_replies_json, q.external_last_synced_at
 FROM questions q
 WHERE q.workspace_id = $1
   AND q.identifier = $2
@@ -407,6 +455,12 @@ func (q *Queries) GetQuestionByIdentifier(ctx context.Context, arg GetQuestionBy
 		&i.SelectedOptionIdsJson,
 		&i.SubmittedAt,
 		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
 	)
 	return i, err
 }
@@ -434,6 +488,85 @@ type InsertQuestionTaskParams struct {
 func (q *Queries) InsertQuestionTask(ctx context.Context, arg InsertQuestionTaskParams) error {
 	_, err := q.db.Exec(ctx, insertQuestionTask, arg.WorkspaceID, arg.QuestionID, arg.TaskID)
 	return err
+}
+
+const linkQuestionExternalComment = `-- name: LinkQuestionExternalComment :one
+UPDATE questions
+SET
+    status = 'submitted',
+    submitted_at = COALESCE(submitted_at, $1, NOW()),
+    submitted_note = CASE WHEN $2::text != '' THEN $2 ELSE submitted_note END,
+    external_provider = $3,
+    external_task_id = $4,
+    external_comment_id = $5,
+    external_comment_url = $6,
+    external_last_synced_at = COALESCE($7, NOW()),
+    updated_at = NOW()
+WHERE workspace_id = $8
+  AND id = $9
+  AND deleted_at IS NULL
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at
+`
+
+type LinkQuestionExternalCommentParams struct {
+	SubmittedAt          *time.Time `json:"submitted_at"`
+	SubmittedNote        string     `json:"submitted_note"`
+	ExternalProvider     string     `json:"external_provider"`
+	ExternalTaskID       string     `json:"external_task_id"`
+	ExternalCommentID    string     `json:"external_comment_id"`
+	ExternalCommentUrl   string     `json:"external_comment_url"`
+	ExternalLastSyncedAt *time.Time `json:"external_last_synced_at"`
+	WorkspaceID          uuid.UUID  `json:"workspace_id"`
+	ID                   uuid.UUID  `json:"id"`
+}
+
+// LinkQuestionExternalComment attaches an external tracker comment ID to a question and marks it submitted.
+func (q *Queries) LinkQuestionExternalComment(ctx context.Context, arg LinkQuestionExternalCommentParams) (Question, error) {
+	row := q.db.QueryRow(ctx, linkQuestionExternalComment,
+		arg.SubmittedAt,
+		arg.SubmittedNote,
+		arg.ExternalProvider,
+		arg.ExternalTaskID,
+		arg.ExternalCommentID,
+		arg.ExternalCommentUrl,
+		arg.ExternalLastSyncedAt,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	var i Question
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.ProjectID,
+		&i.ObjectiveID,
+		&i.TaskID,
+		&i.SequenceNumber,
+		&i.Identifier,
+		&i.Title,
+		&i.Context,
+		&i.Status,
+		&i.PriorityRank,
+		&i.Answer,
+		&i.AskedByActorID,
+		&i.AnsweredByActorID,
+		&i.AnsweredAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
+	)
+	return i, err
 }
 
 const listQuestionTaskLinksByQuestion = `-- name: ListQuestionTaskLinksByQuestion :many
@@ -517,7 +650,7 @@ func (q *Queries) ListQuestionTaskLinksByWorkspace(ctx context.Context, workspac
 }
 
 const listQuestions = `-- name: ListQuestions :many
-SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note, q.external_provider, q.external_task_id, q.external_comment_id, q.external_comment_url, q.external_replies_json, q.external_last_synced_at
 FROM questions q
 JOIN projects p
     ON p.id = q.project_id
@@ -612,6 +745,86 @@ func (q *Queries) ListQuestions(ctx context.Context, arg ListQuestionsParams) ([
 			&i.SelectedOptionIdsJson,
 			&i.SubmittedAt,
 			&i.SubmittedNote,
+			&i.ExternalProvider,
+			&i.ExternalTaskID,
+			&i.ExternalCommentID,
+			&i.ExternalCommentUrl,
+			&i.ExternalRepliesJson,
+			&i.ExternalLastSyncedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listQuestionsWithExternalComment = `-- name: ListQuestionsWithExternalComment :many
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note, q.external_provider, q.external_task_id, q.external_comment_id, q.external_comment_url, q.external_replies_json, q.external_last_synced_at
+FROM questions q
+JOIN projects p
+    ON p.id = q.project_id
+   AND p.workspace_id = q.workspace_id
+   AND p.deleted_at IS NULL
+WHERE q.workspace_id = $1
+  AND q.deleted_at IS NULL
+  AND q.status = 'submitted'
+  AND q.external_comment_id != ''
+  AND ($2::uuid IS NULL OR q.project_id = $2)
+  AND ($3::text IS NULL OR q.external_provider = $3)
+ORDER BY q.sequence_number ASC, q.id ASC
+`
+
+type ListQuestionsWithExternalCommentParams struct {
+	WorkspaceID      uuid.UUID  `json:"workspace_id"`
+	ProjectID        *uuid.UUID `json:"project_id"`
+	ExternalProvider *string    `json:"external_provider"`
+}
+
+// ListQuestionsWithExternalComment returns submitted active questions linked to external comment threads.
+func (q *Queries) ListQuestionsWithExternalComment(ctx context.Context, arg ListQuestionsWithExternalCommentParams) ([]Question, error) {
+	rows, err := q.db.Query(ctx, listQuestionsWithExternalComment, arg.WorkspaceID, arg.ProjectID, arg.ExternalProvider)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Question{}
+	for rows.Next() {
+		var i Question
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.ProjectID,
+			&i.ObjectiveID,
+			&i.TaskID,
+			&i.SequenceNumber,
+			&i.Identifier,
+			&i.Title,
+			&i.Context,
+			&i.Status,
+			&i.PriorityRank,
+			&i.Answer,
+			&i.AskedByActorID,
+			&i.AnsweredByActorID,
+			&i.AnsweredAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+			&i.AnswerMode,
+			&i.OptionsJson,
+			&i.AllowCustomAnswer,
+			&i.SelectedOptionIdsJson,
+			&i.SubmittedAt,
+			&i.SubmittedNote,
+			&i.ExternalProvider,
+			&i.ExternalTaskID,
+			&i.ExternalCommentID,
+			&i.ExternalCommentUrl,
+			&i.ExternalRepliesJson,
+			&i.ExternalLastSyncedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -662,7 +875,7 @@ SET
 WHERE workspace_id = $2
   AND id = $3
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at
 `
 
 type ReopenQuestionParams struct {
@@ -700,6 +913,12 @@ func (q *Queries) ReopenQuestion(ctx context.Context, arg ReopenQuestionParams) 
 		&i.SelectedOptionIdsJson,
 		&i.SubmittedAt,
 		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
 	)
 	return i, err
 }
@@ -759,7 +978,7 @@ SET
 WHERE workspace_id = $3
   AND id = $4
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at
 `
 
 type SubmitQuestionParams struct {
@@ -803,6 +1022,12 @@ func (q *Queries) SubmitQuestion(ctx context.Context, arg SubmitQuestionParams) 
 		&i.SelectedOptionIdsJson,
 		&i.SubmittedAt,
 		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
 	)
 	return i, err
 }
@@ -822,7 +1047,7 @@ SET
 WHERE workspace_id = $9
   AND id = $10
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at
 `
 
 type UpdateQuestionParams struct {
@@ -878,6 +1103,75 @@ func (q *Queries) UpdateQuestion(ctx context.Context, arg UpdateQuestionParams) 
 		&i.SelectedOptionIdsJson,
 		&i.SubmittedAt,
 		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
+	)
+	return i, err
+}
+
+const updateQuestionExternalReplies = `-- name: UpdateQuestionExternalReplies :one
+UPDATE questions
+SET
+    external_replies_json = $1,
+    external_last_synced_at = COALESCE($2, NOW()),
+    updated_at = NOW()
+WHERE workspace_id = $3
+  AND id = $4
+  AND deleted_at IS NULL
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at
+`
+
+type UpdateQuestionExternalRepliesParams struct {
+	ExternalRepliesJson  string     `json:"external_replies_json"`
+	ExternalLastSyncedAt *time.Time `json:"external_last_synced_at"`
+	WorkspaceID          uuid.UUID  `json:"workspace_id"`
+	ID                   uuid.UUID  `json:"id"`
+}
+
+// UpdateQuestionExternalReplies persists synchronized external comment thread replies and timestamp.
+func (q *Queries) UpdateQuestionExternalReplies(ctx context.Context, arg UpdateQuestionExternalRepliesParams) (Question, error) {
+	row := q.db.QueryRow(ctx, updateQuestionExternalReplies,
+		arg.ExternalRepliesJson,
+		arg.ExternalLastSyncedAt,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	var i Question
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.ProjectID,
+		&i.ObjectiveID,
+		&i.TaskID,
+		&i.SequenceNumber,
+		&i.Identifier,
+		&i.Title,
+		&i.Context,
+		&i.Status,
+		&i.PriorityRank,
+		&i.Answer,
+		&i.AskedByActorID,
+		&i.AnsweredByActorID,
+		&i.AnsweredAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
+		&i.ExternalProvider,
+		&i.ExternalTaskID,
+		&i.ExternalCommentID,
+		&i.ExternalCommentUrl,
+		&i.ExternalRepliesJson,
+		&i.ExternalLastSyncedAt,
 	)
 	return i, err
 }

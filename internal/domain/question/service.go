@@ -28,6 +28,7 @@ const (
 	maxQuestionAnswerRunes          = 16000
 	maxQuestionNoteRunes            = 4000
 	maxQuestionSubmittedNoteRunes   = 1000
+	maxExternalReplies              = 200
 	maxSearchQueryRunes             = 256
 	minQuestionOptions              = 2
 	maxQuestionOptions              = 12
@@ -64,6 +65,18 @@ type Service interface {
 	// SubmitQuestion marks an open or already-submitted Question as StatusSubmitted
 	// (posted externally, awaiting client reply) inside an atomic audited transaction.
 	SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (Question, error)
+
+	// LinkExternalComment attaches an external tracker comment thread to an open or
+	// submitted Question and transitions it to StatusSubmitted inside an audited transaction.
+	LinkExternalComment(ctx context.Context, in LinkExternalCommentInput) (Question, error)
+
+	// SyncExternalReplies reconciles synchronized upstream replies on a comment-linked Question
+	// and returns the updated Question alongside the count of newly discovered replies.
+	SyncExternalReplies(ctx context.Context, in SyncExternalRepliesInput) (Question, int, error)
+
+	// ListQuestionsWithExternalComment returns submitted active Questions linked to an external
+	// comment thread within workspaceID (optionally restricted to projectID and provider).
+	ListQuestionsWithExternalComment(ctx context.Context, workspaceID uuid.UUID, projectID *uuid.UUID, provider string) ([]Question, error)
 
 	// ReopenQuestion transitions a submitted, answered, or dismissed Question back to StatusOpen
 	// inside an atomic audited transaction.
@@ -756,6 +769,294 @@ func (s *ServiceSkeleton) SubmitQuestion(ctx context.Context, in SubmitQuestionI
 	}
 
 	return updated.Clone(), nil
+}
+
+// LinkExternalComment attaches a newly published external tracker comment thread
+// to an open or submitted Question and marks it StatusSubmitted.
+func (s *ServiceSkeleton) LinkExternalComment(ctx context.Context, in LinkExternalCommentInput) (Question, error) {
+	const op = "question.Service.LinkExternalComment"
+	if err := checkContext(ctx, op); err != nil {
+		return Question{}, err
+	}
+	caller, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID)
+	if err != nil {
+		return Question{}, err
+	}
+	if err := s.ensureWriteReady(op); err != nil {
+		return Question{}, err
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(in.Provider))
+	extTaskID := strings.TrimSpace(in.ExternalTaskID)
+	extCommentID := strings.TrimSpace(in.ExternalCommentID)
+	extCommentURL := strings.TrimSpace(in.ExternalCommentURL)
+	note := strings.TrimSpace(in.Note)
+
+	var violations []errs.FieldViolation
+	if in.QuestionID == uuid.Nil {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "question_id",
+			Description: "question_id must be a non-nil UUID",
+		})
+	}
+	if provider == "" {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "provider",
+			Description: "provider must not be empty",
+		})
+	}
+	if extTaskID == "" {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "external_task_id",
+			Description: "external_task_id must not be empty",
+		})
+	}
+	if extCommentID == "" {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "external_comment_id",
+			Description: "external_comment_id must not be empty",
+		})
+	}
+	if extCommentURL != "" && !strings.HasPrefix(extCommentURL, "https://") && !strings.HasPrefix(extCommentURL, "http://") {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "external_comment_url",
+			Description: "external_comment_url must use http:// or https://",
+		})
+	}
+	if utf8.RuneCountInString(note) > maxQuestionSubmittedNoteRunes {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "note",
+			Description: "note must not exceed 1000 characters",
+		})
+	}
+	if len(violations) > 0 {
+		return Question{}, errs.Validation(op, "invalid external comment link parameters", violations...)
+	}
+
+	now := time.Now().UTC()
+	submittedAt := in.SubmittedAt.UTC()
+	if submittedAt.IsZero() {
+		submittedAt = now
+	}
+
+	var updated Question
+	if err := s.txMgr.WithTransaction(ctx, func(ctx context.Context, scope tx.Scope) error {
+		scopedRepo := s.repo.WithScope(scope)
+		current, err := scopedRepo.GetByID(ctx, in.WorkspaceID, in.QuestionID)
+		if err != nil {
+			return err
+		}
+		if current.Status == StatusAnswered || current.Status == StatusDismissed {
+			return errs.New(errs.ErrPreconditionFailed, op, "answered or dismissed question must be reopened before linking an external comment")
+		}
+		if strings.TrimSpace(current.ExternalCommentID) != "" {
+			return errs.New(errs.ErrConflict, op, "question is already linked to an external comment thread")
+		}
+		oldSnapshot, err := marshalSnapshot(op, current)
+		if err != nil {
+			return err
+		}
+
+		persisted, err := scopedRepo.LinkExternalComment(ctx, LinkExternalCommentInput{
+			WorkspaceID:        in.WorkspaceID,
+			QuestionID:         in.QuestionID,
+			Provider:           provider,
+			ExternalTaskID:     extTaskID,
+			ExternalCommentID:  extCommentID,
+			ExternalCommentURL: extCommentURL,
+			Note:               note,
+			SubmittedAt:        submittedAt,
+		})
+		if err != nil {
+			return err
+		}
+		newSnapshot, err := marshalSnapshot(op, persisted)
+		if err != nil {
+			return err
+		}
+		if err := scope.Audit().Record(ctx, tx.AuditEntry{
+			ID:           newUUID(),
+			WorkspaceID:  in.WorkspaceID,
+			ActorID:      caller.ActorID,
+			Action:       tx.AuditActionTransition,
+			ResourceType: "question",
+			ResourceID:   in.QuestionID.String(),
+			OldValues:    oldSnapshot,
+			NewValues:    newSnapshot,
+			OccurredAt:   now,
+		}); err != nil {
+			return err
+		}
+		updated = persisted
+		return nil
+	}); err != nil {
+		return Question{}, err
+	}
+
+	return updated.Clone(), nil
+}
+
+// SyncExternalReplies reconciles synchronized upstream replies for a comment-linked
+// Question, caps stored replies at 200 most recent entries, and emits an audit log
+// entry strictly when new or modified replies are observed.
+func (s *ServiceSkeleton) SyncExternalReplies(ctx context.Context, in SyncExternalRepliesInput) (Question, int, error) {
+	const op = "question.Service.SyncExternalReplies"
+	if err := checkContext(ctx, op); err != nil {
+		return Question{}, 0, err
+	}
+	caller, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID)
+	if err != nil {
+		return Question{}, 0, err
+	}
+	if in.QuestionID == uuid.Nil {
+		return Question{}, 0, errs.Validation(op, "question_id is required", errs.FieldViolation{
+			Field:       "question_id",
+			Description: "question_id must be a non-nil UUID",
+		})
+	}
+	if err := s.ensureWriteReady(op); err != nil {
+		return Question{}, 0, err
+	}
+
+	normalized := normalizeExternalReplies(in.Replies)
+	syncedAt := in.SyncedAt.UTC()
+	if syncedAt.IsZero() {
+		syncedAt = time.Now().UTC()
+	}
+
+	var (
+		updated  Question
+		newCount int
+	)
+	if err := s.txMgr.WithTransaction(ctx, func(ctx context.Context, scope tx.Scope) error {
+		scopedRepo := s.repo.WithScope(scope)
+		current, err := scopedRepo.GetByID(ctx, in.WorkspaceID, in.QuestionID)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(current.ExternalCommentID) == "" {
+			return errs.New(errs.ErrPreconditionFailed, op, "question is not linked to an external comment thread")
+		}
+
+		existingByID := make(map[string]ExternalReply, len(current.ExternalReplies))
+		for _, er := range current.ExternalReplies {
+			existingByID[er.ID] = er
+		}
+		changed := len(normalized) != len(current.ExternalReplies)
+		for _, nr := range normalized {
+			prev, exists := existingByID[nr.ID]
+			if !exists {
+				newCount++
+				changed = true
+				continue
+			}
+			if prev.Body != nr.Body || prev.AuthorName != nr.AuthorName || prev.AuthorID != nr.AuthorID || prev.IsSelf != nr.IsSelf || !prev.CreatedAt.UTC().Equal(nr.CreatedAt.UTC()) {
+				changed = true
+			}
+		}
+
+		var oldSnapshot []byte
+		if changed {
+			oldSnapshot, err = marshalSnapshot(op, current)
+			if err != nil {
+				return err
+			}
+		}
+
+		persisted, err := scopedRepo.UpdateExternalReplies(ctx, in.WorkspaceID, in.QuestionID, normalized, syncedAt)
+		if err != nil {
+			return err
+		}
+		if changed {
+			newSnapshot, err := marshalSnapshot(op, persisted)
+			if err != nil {
+				return err
+			}
+			if err := scope.Audit().Record(ctx, tx.AuditEntry{
+				ID:           newUUID(),
+				WorkspaceID:  in.WorkspaceID,
+				ActorID:      caller.ActorID,
+				Action:       tx.AuditActionUpdate,
+				ResourceType: "question",
+				ResourceID:   in.QuestionID.String(),
+				OldValues:    oldSnapshot,
+				NewValues:    newSnapshot,
+				OccurredAt:   syncedAt,
+			}); err != nil {
+				return err
+			}
+		}
+		updated = persisted
+		return nil
+	}); err != nil {
+		return Question{}, 0, err
+	}
+
+	return updated.Clone(), newCount, nil
+}
+
+// ListQuestionsWithExternalComment returns active submitted Questions linked to an
+// external comment thread inside workspaceID (optionally filtered by projectID and provider).
+func (s *ServiceSkeleton) ListQuestionsWithExternalComment(
+	ctx context.Context,
+	workspaceID uuid.UUID,
+	projectID *uuid.UUID,
+	provider string,
+) ([]Question, error) {
+	const op = "question.Service.ListQuestionsWithExternalComment"
+	if err := checkContext(ctx, op); err != nil {
+		return nil, err
+	}
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	if err := s.ensureReadReady(op); err != nil {
+		return nil, err
+	}
+	items, err := s.repo.ListWithExternalComment(ctx, workspaceID, copyUUIDPtr(projectID), strings.ToLower(strings.TrimSpace(provider)))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Question, len(items))
+	for i := range items {
+		out[i] = items[i].Clone()
+	}
+	return out, nil
+}
+
+func normalizeExternalReplies(in []ExternalReply) []ExternalReply {
+	if len(in) == 0 {
+		return nil
+	}
+	byID := make(map[string]ExternalReply, len(in))
+	for _, r := range in {
+		id := strings.TrimSpace(r.ID)
+		if id == "" {
+			continue
+		}
+		byID[id] = ExternalReply{
+			ID:         id,
+			AuthorID:   strings.TrimSpace(r.AuthorID),
+			AuthorName: strings.TrimSpace(r.AuthorName),
+			Body:       strings.TrimSpace(r.Body),
+			CreatedAt:  r.CreatedAt.UTC(),
+			IsSelf:     r.IsSelf,
+		}
+	}
+	out := make([]ExternalReply, 0, len(byID))
+	for _, r := range byID {
+		out = append(out, r)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > maxExternalReplies {
+		out = out[len(out)-maxExternalReplies:]
+	}
+	return out
 }
 
 // ReopenQuestion transitions a submitted, answered, or dismissed Question back to StatusOpen.

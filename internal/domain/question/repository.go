@@ -57,6 +57,16 @@ type Repository interface {
 	// optional external tracking note and submission timestamp.
 	Submit(ctx context.Context, workspaceID, questionID uuid.UUID, note string, submittedAt time.Time) (Question, error)
 
+	// LinkExternalComment attaches an external tracker comment thread to an active Question
+	// and transitions it to StatusSubmitted.
+	LinkExternalComment(ctx context.Context, in LinkExternalCommentInput) (Question, error)
+
+	// UpdateExternalReplies replaces the persisted external discussion replies and sync timestamp.
+	UpdateExternalReplies(ctx context.Context, workspaceID, questionID uuid.UUID, replies []ExternalReply, syncedAt time.Time) (Question, error)
+
+	// ListWithExternalComment returns submitted active Questions linked to external comment threads.
+	ListWithExternalComment(ctx context.Context, workspaceID uuid.UUID, projectID *uuid.UUID, provider string) ([]Question, error)
+
 	// Reopen transitions an active Question back to StatusOpen, clears resolution
 	// and external submission metadata, and optionally replaces Context when non-nil.
 	Reopen(ctx context.Context, workspaceID, questionID uuid.UUID, context *string) (Question, error)

@@ -54,6 +54,23 @@ message QuestionOption {
   bool recommended = 4;
 }
 
+// QuestionExternalReply represents a single reply fetched from an external
+// issue tracker comment thread (for example, a ClickUp task comment reply).
+message QuestionExternalReply {
+  // Provider-native reply identifier unique within the external thread.
+  string id = 1 [(buf.validate.field).string.max_len = 128];
+  // Provider-native author identifier string.
+  string author_id = 2 [(buf.validate.field).string.max_len = 128];
+  // Human-readable author display name or email returned by the provider.
+  string author_name = 3 [(buf.validate.field).string.max_len = 256];
+  // Plain-text or Markdown reply content from the external thread.
+  string body = 4 [(buf.validate.field).string.max_len = 16000];
+  // UTC timestamp when the external reply was posted.
+  google.protobuf.Timestamp created_at = 5;
+  // True when the reply author matches the authenticated external tracker account.
+  bool is_self = 6;
+}
+
 // Question models an open ambiguity, specification gap, or decision prompt
 // scoped to a Project and optionally linked to an Objective or Task.
 message Question {
@@ -118,6 +135,18 @@ message Question {
   google.protobuf.Timestamp submitted_at = 23;
   // Optional external tracking note recorded when marked submitted (e.g., ClickUp ticket reference).
   string submitted_note = 24 [(buf.validate.field).string.max_len = 1000];
+  // Optional external issue tracker provider identifier (for example, "clickup").
+  string external_provider = 25 [(buf.validate.field).string.max_len = 64];
+  // Optional provider-native task ID where the question comment was posted.
+  string external_task_id = 26 [(buf.validate.field).string.max_len = 128];
+  // Optional provider-native comment ID returned when posting the question externally.
+  string external_comment_id = 27 [(buf.validate.field).string.max_len = 128];
+  // Optional validated HTTP/HTTPS deep link to the external task or comment thread.
+  string external_comment_url = 28 [(buf.validate.field).string.max_len = 1024];
+  // Ordered discussion replies synchronized from the linked external comment thread.
+  repeated QuestionExternalReply external_replies = 29 [(buf.validate.field).repeated.max_items = 200];
+  // Optional UTC timestamp when replies for this external comment were last synchronized.
+  google.protobuf.Timestamp external_last_synced_at = 30;
 }
 
 // QuestionService manages open questions, answers, dismissals, and reopenings

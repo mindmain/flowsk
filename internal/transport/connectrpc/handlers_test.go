@@ -1541,6 +1541,96 @@ func (s *fakeQuestionService) SubmitQuestion(ctx context.Context, in question.Su
 	return q.Clone(), nil
 }
 
+func (s *fakeQuestionService) LinkExternalComment(ctx context.Context, in question.LinkExternalCommentInput) (question.Question, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
+		return question.Question{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.questions[in.QuestionID]
+	if !ok || q.WorkspaceID != in.WorkspaceID || q.DeletedAt != nil {
+		return question.Question{}, errs.New(errs.ErrNotFound, "fakeQuestionService.LinkExternalComment", "question not found")
+	}
+	if q.Status == question.StatusAnswered || q.Status == question.StatusDismissed {
+		return question.Question{}, errs.New(errs.ErrPreconditionFailed, "fakeQuestionService.LinkExternalComment", "answered or dismissed question must be reopened first")
+	}
+	if strings.TrimSpace(q.ExternalCommentID) != "" {
+		return question.Question{}, errs.New(errs.ErrConflict, "fakeQuestionService.LinkExternalComment", "question already linked to an external comment")
+	}
+	now := time.Now().UTC()
+	subAt := in.SubmittedAt.UTC()
+	if subAt.IsZero() {
+		subAt = now
+	}
+	q.Status = question.StatusSubmitted
+	q.SubmittedAt = &subAt
+	if strings.TrimSpace(in.Note) != "" {
+		q.SubmittedNote = strings.TrimSpace(in.Note)
+	}
+	q.ExternalProvider = strings.ToLower(strings.TrimSpace(in.Provider))
+	q.ExternalTaskID = strings.TrimSpace(in.ExternalTaskID)
+	q.ExternalCommentID = strings.TrimSpace(in.ExternalCommentID)
+	q.ExternalCommentURL = strings.TrimSpace(in.ExternalCommentURL)
+	q.ExternalLastSyncedAt = &subAt
+	q.UpdatedAt = now
+	s.questions[q.ID] = q
+	return q.Clone(), nil
+}
+
+func (s *fakeQuestionService) SyncExternalReplies(ctx context.Context, in question.SyncExternalRepliesInput) (question.Question, int, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
+		return question.Question{}, 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.questions[in.QuestionID]
+	if !ok || q.WorkspaceID != in.WorkspaceID || q.DeletedAt != nil {
+		return question.Question{}, 0, errs.New(errs.ErrNotFound, "fakeQuestionService.SyncExternalReplies", "question not found")
+	}
+	existing := make(map[string]struct{}, len(q.ExternalReplies))
+	for _, r := range q.ExternalReplies {
+		existing[r.ID] = struct{}{}
+	}
+	newCount := 0
+	for _, r := range in.Replies {
+		if _, ok := existing[r.ID]; !ok {
+			newCount++
+		}
+	}
+	syncedAt := in.SyncedAt.UTC()
+	if syncedAt.IsZero() {
+		syncedAt = time.Now().UTC()
+	}
+	q.ExternalReplies = append([]question.ExternalReply(nil), in.Replies...)
+	q.ExternalLastSyncedAt = &syncedAt
+	q.UpdatedAt = syncedAt
+	s.questions[q.ID] = q
+	return q.Clone(), newCount, nil
+}
+
+func (s *fakeQuestionService) ListQuestionsWithExternalComment(ctx context.Context, workspaceID uuid.UUID, projectID *uuid.UUID, provider string) ([]question.Question, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	var out []question.Question
+	for _, q := range s.questions {
+		if q.WorkspaceID != workspaceID || q.DeletedAt != nil || q.Status != question.StatusSubmitted || q.ExternalCommentID == "" {
+			continue
+		}
+		if projectID != nil && *projectID != uuid.Nil && q.ProjectID != *projectID {
+			continue
+		}
+		if prov != "" && q.ExternalProvider != prov {
+			continue
+		}
+		out = append(out, q.Clone())
+	}
+	return out, nil
+}
+
 func (s *fakeQuestionService) ReopenQuestion(ctx context.Context, in question.ReopenQuestionInput) (question.Question, error) {
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
 		return question.Question{}, err

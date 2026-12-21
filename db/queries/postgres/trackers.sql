@@ -40,13 +40,15 @@ WHERE workspace_id = sqlc.arg('workspace_id')
   AND id = sqlc.arg('id')
   AND deleted_at IS NULL;
 
--- GetTrackerConnectionByProvider fetches an active external tracker connection for a workspace and provider slug.
+-- GetTrackerConnectionByProvider fetches the earliest active external tracker connection for a workspace and provider slug.
 -- name: GetTrackerConnectionByProvider :one
 SELECT *
 FROM tracker_connections
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND provider = sqlc.arg('provider')
-  AND deleted_at IS NULL;
+  AND deleted_at IS NULL
+ORDER BY created_at ASC
+LIMIT 1;
 
 -- ListTrackerConnectionsByWorkspace lists all active external tracker connections in a workspace.
 -- name: ListTrackerConnectionsByWorkspace :many
@@ -54,7 +56,7 @@ SELECT *
 FROM tracker_connections
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND deleted_at IS NULL
-ORDER BY provider ASC;
+ORDER BY provider ASC, created_at ASC;
 
 -- ListPollableTrackerConnections lists all enabled connections with background polling enabled across active workspaces.
 -- name: ListPollableTrackerConnections :many
@@ -209,6 +211,7 @@ ORDER BY tracker_project_bindings.created_at ASC;
 -- name: UpdateTrackerProjectBinding :one
 UPDATE tracker_project_bindings
 SET
+    connection_id = sqlc.arg('connection_id'),
     external_team_id = sqlc.arg('external_team_id'),
     external_space_id = sqlc.arg('external_space_id'),
     external_space_name = sqlc.arg('external_space_name'),
