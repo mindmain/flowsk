@@ -2587,6 +2587,43 @@ export const FlowskStore = signalStore(
       ),
     );
 
+    const submitQuestion = rxMethod<
+      UiActionPayload<{ questionId: string; note?: string }, QuestionModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          const actorId = store.actorId();
+          if (!wsId || !actorId) {
+            onError?.('Workspace context is unavailable.');
+            return of(null);
+          }
+          patchState(store, { saving: true, errorBanner: null });
+          return rpc.submitQuestion(wsId, actorId, payload.questionId, payload.note).pipe(
+            tapResponse({
+              next: (updated) => {
+                patchState(store, {
+                  saving: false,
+                  questions: store.questions().map((q) => (q.id === updated.id ? updated : q)),
+                  toastMessage: `Marked ${updated.identifier} as submitted`,
+                });
+                flushPendingStreamSync();
+                onSuccess?.(updated);
+              },
+              error: (err: unknown) => {
+                if (!handlePotentialAuthError(err)) {
+                  const msg = extractErrorMessage(err);
+                  patchState(store, { saving: false, errorBanner: msg });
+                  flushPendingStreamSync();
+                  onError?.(msg);
+                }
+              },
+            }),
+          );
+        }),
+      ),
+    );
+
     const reopenQuestion = rxMethod<
       UiActionPayload<{ questionId: string; note?: string }, QuestionModel>
     >(
@@ -3116,6 +3153,7 @@ export const FlowskStore = signalStore(
       createQuestion,
       updateQuestion,
       answerQuestion,
+      submitQuestion,
       reopenQuestion,
       dismissQuestion,
       deleteQuestion,

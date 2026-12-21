@@ -47,6 +47,13 @@ type QuestionStatusFilter = 'all' | QuestionStatus;
                     {{ summary().openCount }} awaiting answer
                   </span>
                 }
+                @if (summary().submittedCount > 0) {
+                  <span
+                    class="text-[11px] font-mono px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-700 dark:text-sky-300"
+                  >
+                    {{ summary().submittedCount }} submitted externally
+                  </span>
+                }
               </div>
               <p class="text-xs text-zinc-500 dark:text-zinc-400 max-w-2xl">
                 Track open product, architectural, and implementation questions raised by humans or agents across goals and tasks.
@@ -64,7 +71,7 @@ type QuestionStatusFilter = 'all' | QuestionStatus;
           </div>
 
           <!-- KPI Strip -->
-          <div class="grid grid-cols-3 gap-3 pt-1">
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
             <div class="p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950/70 border border-zinc-200/80 dark:border-zinc-800/80">
               <div class="text-[11px] text-zinc-500 dark:text-zinc-400">Open</div>
               <div
@@ -72,6 +79,16 @@ type QuestionStatusFilter = 'all' | QuestionStatus;
                 [class]="summary().openCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-900 dark:text-zinc-100'"
               >
                 {{ summary().openCount }}
+              </div>
+            </div>
+
+            <div class="p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950/70 border border-zinc-200/80 dark:border-zinc-800/80">
+              <div class="text-[11px] text-zinc-500 dark:text-zinc-400">Submitted</div>
+              <div
+                class="mt-0.5 text-lg font-mono font-semibold"
+                [class]="summary().submittedCount > 0 ? 'text-sky-600 dark:text-sky-400' : 'text-zinc-900 dark:text-zinc-100'"
+              >
+                {{ summary().submittedCount }}
               </div>
             </div>
 
@@ -102,6 +119,14 @@ type QuestionStatusFilter = 'all' | QuestionStatus;
                 [class]="filterBtnClass(statusFilter() === 'open')"
               >
                 Open ({{ summary().openCount }})
+              </button>
+              <button
+                type="button"
+                (click)="statusFilter.set('submitted')"
+                class="px-2.5 py-1 rounded-md text-xs transition-colors"
+                [class]="filterBtnClass(statusFilter() === 'submitted')"
+              >
+                Submitted ({{ summary().submittedCount }})
               </button>
               <button
                 type="button"
@@ -151,7 +176,7 @@ type QuestionStatusFilter = 'all' | QuestionStatus;
                 type="search"
                 [ngModel]="query()"
                 (ngModelChange)="query.set($event)"
-                placeholder="Search key, title, context, answer..."
+                placeholder="Search key, title, context, note, answer..."
                 class="px-3 py-1 rounded-md text-xs bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none w-56"
               />
             </div>
@@ -234,10 +259,13 @@ export class QuestionsViewComponent {
   readonly summary = computed(() => {
     const all = this.store.scopedQuestions();
     let openCount = 0;
+    let submittedCount = 0;
     let answeredCount = 0;
     let dismissedCount = 0;
     for (const q of all) {
-      if (q.status === 'answered') {
+      if (q.status === 'submitted') {
+        submittedCount++;
+      } else if (q.status === 'answered') {
         answeredCount++;
       } else if (q.status === 'dismissed') {
         dismissedCount++;
@@ -248,6 +276,7 @@ export class QuestionsViewComponent {
     return {
       totalCount: all.length,
       openCount,
+      submittedCount,
       answeredCount,
       dismissedCount,
     };
@@ -276,7 +305,7 @@ export class QuestionsViewComponent {
           const optText = item.options.map((o) => `${o.label} ${o.description}`).join(' ');
           const tids = item.taskIds.length > 0 ? item.taskIds : item.taskId ? [item.taskId] : [];
           const taskKeys = tids.map((tid) => tasksById[tid]?.identifier ?? '').join(' ');
-          const hay = `${item.identifier} ${item.title} ${item.context} ${item.answer} ${optText} ${taskKeys}`.toLowerCase();
+          const hay = `${item.identifier} ${item.title} ${item.context} ${item.submittedNote} ${item.answer} ${optText} ${taskKeys}`.toLowerCase();
           for (const tok of tokens) {
             if (!hay.includes(tok)) {
               return false;

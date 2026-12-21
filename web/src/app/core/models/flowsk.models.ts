@@ -31,7 +31,7 @@ export type ViewMode = 'kanban' | 'grid';
 
 export type ScopeTab = 'board' | 'goals' | 'questions' | 'backlog' | 'all' | 'archived' | 'settings';
 
-export type QuestionStatus = 'open' | 'answered' | 'dismissed';
+export type QuestionStatus = 'open' | 'submitted' | 'answered' | 'dismissed';
 
 export type QuestionAnswerMode = 'text' | 'single_select' | 'multi_select';
 
@@ -278,6 +278,8 @@ export interface QuestionModel {
   readonly allowCustomAnswer: boolean;
   readonly selectedOptionIds: readonly string[];
   readonly answer: string;
+  readonly submittedAt?: string;
+  readonly submittedNote: string;
   readonly askedByActorId: string;
   readonly answeredByActorId?: string;
   readonly answeredAt?: string;
@@ -535,6 +537,8 @@ export function formatQuestionPriorityLabel(priorityRank: number): string {
  */
 export function formatQuestionStatusLabel(status: QuestionStatus): string {
   switch (status) {
+    case 'submitted':
+      return 'Submitted';
     case 'answered':
       return 'Answered';
     case 'dismissed':

@@ -161,6 +161,8 @@ export interface RawQuestionDto {
   allowCustomAnswer?: boolean;
   selectedOptionIds?: string[];
   answer?: string;
+  submittedAt?: string;
+  submittedNote?: string;
   askedByActorId?: string;
   answeredByActorId?: string;
   answeredAt?: string;
@@ -1071,6 +1073,27 @@ export class FlowskRpcService {
     });
   }
 
+  submitQuestion(
+    workspaceId: string,
+    actorId: string,
+    questionId: string,
+    note?: string,
+  ): Observable<QuestionModel> {
+    return defer(() =>
+      this.http
+        .post<{ question?: RawQuestionDto }>(
+          '/flowsk.question.v1.QuestionService/SubmitQuestion',
+          {
+            workspaceId: requireUuid('workspaceId', workspaceId),
+            actorId: requireUuid('actorId', actorId),
+            questionId: requireUuid('questionId', questionId),
+            note: (note ?? '').trim(),
+          },
+        )
+        .pipe(map((res) => mapQuestionDto(res.question))),
+    );
+  }
+
   reopenQuestion(
     workspaceId: string,
     actorId: string,
@@ -1571,7 +1594,9 @@ export function mapQuestionDto(raw?: RawQuestionDto): QuestionModel {
     .replace('QUESTION_STATUS_', '')
     .toLowerCase();
   let status: QuestionStatus = 'open';
-  if (statusNorm === 'answered') {
+  if (statusNorm === 'submitted') {
+    status = 'submitted';
+  } else if (statusNorm === 'answered') {
     status = 'answered';
   } else if (statusNorm === 'dismissed') {
     status = 'dismissed';
@@ -1623,6 +1648,8 @@ export function mapQuestionDto(raw?: RawQuestionDto): QuestionModel {
     allowCustomAnswer: answerMode === 'text' ? true : Boolean(raw?.allowCustomAnswer),
     selectedOptionIds: [...(raw?.selectedOptionIds ?? [])],
     answer: raw?.answer ?? '',
+    submittedAt: raw?.submittedAt || undefined,
+    submittedNote: raw?.submittedNote ?? '',
     askedByActorId: raw?.askedByActorId ?? '',
     answeredByActorId: raw?.answeredByActorId || undefined,
     answeredAt: raw?.answeredAt || undefined,

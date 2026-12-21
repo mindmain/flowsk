@@ -16,22 +16,25 @@ Always use the **`flowsk` MCP server** tools before falling back to the CLI:
 2. `flowsk_search` — Filter ready/leased tasks, existing questions, or SDK docs (`type:questions status:open token`, `state:ready is:unclaimed`, `obj:<goal-slug>`, `ext:CU-869abc`, `type:sdk`).
 3. `flowsk_execute` — Run ES6 JavaScript against the `flowsk` SDK in **one atomic ACID transaction**:
    ```js
-   // 1. Download the entire composed Goal blueprint + answered/open questions in one call:
+   // 1. Download the entire composed Goal blueprint + open/submitted/answered questions in one call:
+   //    (Includes task-linked questions even when `objective` is unset on the question.)
    const blueprint = flowsk.goals.bundle("auth-session-hardening");
    const questions = flowsk.questions.list({ objective: "auth-session-hardening" });
    return { markdown: blueprint.markdown, questions };
    ```
    ```js
-   // 2. Claim a ready task (returns TaskDetail with inline `markdown` specification already populated):
-   return flowsk.tasks.claim("CORE-12", 1800);
+   // 2. Claim a ready task (returns TaskDetail with inline `markdown` AND inline `questions`
+   //    containing non-dismissed open, submitted, and answered questions linked to this task):
+   const task = flowsk.tasks.claim("CORE-12", 1800);
+   return { markdown: task.markdown, questions: task.questions };
    // or pick the highest-priority unblocked ready task:
    // return flowsk.tasks.next({ claim: true, ttlSeconds: 1800 });
    ```
    ```js
-   // 3. Search-Before-Ask, reuse/link, or log ONE compact structured question:
+   // 3. Search-Before-Ask, reuse/link, mark externally submitted, or log ONE compact structured question:
    const hits = flowsk.questions.search("token rotation grace");
    if (hits.length > 0) return flowsk.questions.linkTask(hits[0].key, "CORE-12");
-   return flowsk.questions.ask({
+   const q = flowsk.questions.ask({
      title: "Refresh token rotation grace window?",
      mode: "single_select",
      options: [
@@ -41,6 +44,9 @@ Always use the **`flowsk` MCP server** tools before falling back to the CLI:
      tasks: ["CORE-12"],
      objective: "auth-session-hardening"
    });
+   // If you posted the question externally (e.g. ClickUp) and are awaiting a client reply:
+   // return flowsk.questions.submit(q.key, "Posted on ClickUp #CU-881");
+   return q;
    ```
 4. `flowsk_language_guide` — Retrieve exact `flowsk.*` TypeScript signatures on demand.
 
@@ -49,7 +55,7 @@ Always use the **`flowsk` MCP server** tools before falling back to the CLI:
 ## 3. Mandatory 5-Step Developer Execution Workflow
 
 ### Step 1 — Download Composed Blueprint & Validate the Whole Plan First
-1. Start with `flowsk_digest`. When assigned a Goal (or a task belonging to a Goal), call `flowsk.goals.bundle("<goal-slug>")` (or `flowsk.projects.bundle({ includeDone: false })` / `flowsk.tasks.get("<KEY>")`) and `flowsk.questions.list({ objective: "<goal-slug>" })` so you have the **entire composed Markdown design** and prior clarified decisions in context without hunting task by task.
+1. Start with `flowsk_digest`. When assigned a Goal (or a task belonging to a Goal), call `flowsk.goals.bundle("<goal-slug>")` (which automatically includes both goal-linked and task-linked `open`, `submitted`, and `answered` questions) and inspect inline `task.questions` returned by `flowsk.tasks.{get,getByExternal,claim,next}` so every answered decision is applied directly without extra lookups.
 2. Cross-check the blueprint against the real codebase before writing code:
    - Verify target files, types, interfaces, configs, and upstream task outputs match what the `.md` spec expects.
    - Check for architectural holes, security/ownership risks, or contradictions across sibling tasks.
@@ -57,6 +63,7 @@ Always use the **`flowsk` MCP server** tools before falling back to the CLI:
 
 ### Step 2 — Claim Exclusively Before Editing Code
 - Acquire an exclusive time-bounded `ClaimLease` via `flowsk.tasks.claim("<KEY>", 1800)` or `flowsk.tasks.next({ claim: true, ttlSeconds: 1800 })`.
+- **Always read inline `task.questions` right after claiming/getting a task**: apply every `answered` question decision faithfully; treat `status: "submitted"` questions as already posted externally (e.g., ClickUp) awaiting a client reply — do not duplicate or guess past them.
 - Never modify code for a task leased by another active actor (`holder`), and never start a task with `blocked: true` until its upstream `dependsOn` tasks reach `done`.
 
 ### Step 3 — Implement Strictly Against `task.markdown`
@@ -79,10 +86,11 @@ Always use the **`flowsk` MCP server** tools before falling back to the CLI:
 - If an external impediment or mid-flight plan flaw blocks completion, record context via `flowsk.tasks.comment("<KEY>", "<impediment details>", "blocker")` (and `flowsk.questions.ask({ title, context, task: "<KEY>", objective: "<goal-slug>" })` if a spec decision is missing), then release the lease cleanly (`flowsk.tasks.release("<KEY>", { state: "in_progress", note: "<handoff>" })` or `state: "blocked"` for external impediments) and report to the user.
 
 ### Clarification Question Discipline (Zero Duplicates, Zero Preambles)
-- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open` AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
+- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open`, `submitted`, AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
 - **Reuse & Link — Zero Duplicates**:
   - If an **answered** question already settles the topic, apply that decision directly — do NOT ask again.
-  - If an **open** question already covers the topic, attach the current task via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")` instead of opening a duplicate.
+  - If an **open** or **submitted** (externally asked, e.g., on ClickUp, awaiting client reply) question already covers the topic, attach the current task via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")` instead of opening a duplicate.
+  - If you post an open question externally (e.g., on ClickUp) and are waiting for a client reply, mark it via `flowsk.questions.submit("<KEY-Q#>", "<external ref/note>")`.
   - Pass `tasks: ["KEY-1", "KEY-2"]` when a new question spans multiple tasks. The server enforces a soft duplicate guard (`ErrConflict`) listing similar questions unless `force: true` is passed for a genuinely distinct decision.
 - **Compact, Precise, Zero Preambles**: One decision per question; single-sentence `title` (no filler or `"Covers TASK-1..."` preambles); omit `context` unless needed (max 2–4 terse factual bullets like `file:symbol`, never restate options).
 - **Structured Answer Modes by Default**: Default to `mode: "single_select"` (option box) or `mode: "multi_select"` (checkboxes) with 2–6 concise `options: [{ id, label, description?, recommended? }]`; reserve `mode: "text"` strictly for genuinely open-ended answers.

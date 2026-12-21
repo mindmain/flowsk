@@ -218,8 +218,49 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
             }
           </div>
         } @else {
-          <!-- Open Question / Active Answer Editor -->
+          <!-- Open / Submitted Question / Active Answer Editor -->
           <div class="pt-1 space-y-2.5">
+            @if (q.status === 'submitted') {
+              <div
+                class="rounded-lg border border-sky-500/35 bg-sky-500/8 p-2.5 flex flex-wrap items-start justify-between gap-2"
+              >
+                <div class="space-y-1 min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                    <span class="font-semibold text-sky-700 dark:text-sky-300">
+                      Submitted externally — awaiting client reply
+                    </span>
+                    @if (q.submittedAt) {
+                      <span class="text-sky-600/80 dark:text-sky-400/80">{{ formatTimestamp(q.submittedAt) }}</span>
+                    }
+                  </div>
+                  @if (q.submittedNote.trim().length > 0) {
+                    <p class="text-xs text-zinc-700 dark:text-zinc-300 break-words">
+                      {{ q.submittedNote }}
+                    </p>
+                  }
+                </div>
+
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    (click)="openSubmitBox(q)"
+                    [disabled]="store.saving()"
+                    class="px-2 py-1 rounded text-[11px] border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15 disabled:opacity-50 transition-colors"
+                  >
+                    Update Note
+                  </button>
+                  <button
+                    type="button"
+                    (click)="reopen(q.id)"
+                    [disabled]="store.saving()"
+                    class="px-2 py-1 rounded text-[11px] border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-50 transition-colors"
+                  >
+                    Reopen
+                  </button>
+                </div>
+              </div>
+            }
+
             @if (isStructured(q)) {
               <!-- Inline Option Box / Checkboxes Picker -->
               <div class="space-y-2">
@@ -282,8 +323,18 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
                 }
 
                 <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  <div class="flex items-center gap-1.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
                     @if (q.status === 'open') {
+                      <button
+                        type="button"
+                        (click)="openSubmitBox(q)"
+                        [disabled]="store.saving()"
+                        class="px-2.5 py-1 rounded-md text-xs border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/10 disabled:opacity-50 transition-colors"
+                      >
+                        Mark Submitted
+                      </button>
+                    }
+                    @if (q.status === 'open' || q.status === 'submitted') {
                       <button
                         type="button"
                         (click)="toggleDismissBox()"
@@ -384,8 +435,18 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
                 }
 
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex items-center gap-1.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
                     @if (q.status === 'open') {
+                      <button
+                        type="button"
+                        (click)="openSubmitBox(q)"
+                        [disabled]="store.saving()"
+                        class="px-2.5 py-1 rounded text-[11px] border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/10 disabled:opacity-50"
+                      >
+                        Mark Submitted
+                      </button>
+                    }
+                    @if (q.status === 'open' || q.status === 'submitted') {
                       <button
                         type="button"
                         (click)="toggleDismissBox()"
@@ -436,6 +497,16 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
                   >
                     Answer
                   </button>
+                  @if (q.status === 'open') {
+                    <button
+                      type="button"
+                      (click)="openSubmitBox(q)"
+                      [disabled]="store.saving()"
+                      class="px-2.5 py-1 rounded-md text-xs border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/10 disabled:opacity-50 transition-colors"
+                    >
+                      Mark Submitted
+                    </button>
+                  }
                   <button
                     type="button"
                     (click)="toggleDismissBox()"
@@ -454,6 +525,38 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
                 >
                   Delete
                 </button>
+              </div>
+            }
+
+            @if (submitBoxOpen()) {
+              <div
+                class="rounded-lg border border-sky-500/35 bg-sky-50/60 dark:bg-sky-950/25 p-2.5 space-y-2"
+              >
+                <input
+                  type="text"
+                  [ngModel]="submitNote()"
+                  (ngModelChange)="submitNote.set($event)"
+                  placeholder="Optional external tracking note (e.g., ClickUp #CU-881 comment link)..."
+                  class="w-full px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-sky-300/60 dark:border-sky-800 text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                />
+                <div class="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    (click)="cancelSubmit()"
+                    [disabled]="store.saving()"
+                    class="px-2.5 py-1 rounded text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    (click)="confirmSubmit(q.id)"
+                    [disabled]="store.saving()"
+                    class="px-3 py-1 rounded-md bg-sky-600 text-white text-[11px] font-medium hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    Confirm Submitted
+                  </button>
+                </div>
               </div>
             }
 
@@ -510,6 +613,8 @@ export class QuestionCardComponent {
   readonly answerViewMode = signal<'edit' | 'preview'>('edit');
   readonly answerDraft = signal<string>('');
   readonly selectedOptionIds = signal<string[]>([]);
+  readonly submitBoxOpen = signal<boolean>(false);
+  readonly submitNote = signal<string>('');
   readonly dismissBoxOpen = signal<boolean>(false);
   readonly dismissReason = signal<string>('');
 
@@ -550,6 +655,8 @@ export class QuestionCardComponent {
         this.answerViewMode.set('edit');
         this.answerDraft.set('');
         this.selectedOptionIds.set([]);
+        this.submitBoxOpen.set(false);
+        this.submitNote.set('');
         this.dismissBoxOpen.set(false);
         this.dismissReason.set('');
       }
@@ -666,8 +773,33 @@ export class QuestionCardComponent {
     });
   }
 
+  openSubmitBox(q: QuestionModel): void {
+    this.dismissBoxOpen.set(false);
+    this.submitNote.set(q.submittedNote ?? '');
+    this.submitBoxOpen.set(true);
+  }
+
+  cancelSubmit(): void {
+    this.submitBoxOpen.set(false);
+    this.submitNote.set('');
+  }
+
+  confirmSubmit(questionId: string): void {
+    this.store.submitQuestion({
+      payload: { questionId, note: this.submitNote().trim() || undefined },
+      onSuccess: () => {
+        this.submitBoxOpen.set(false);
+        this.submitNote.set('');
+      },
+    });
+  }
+
   toggleDismissBox(): void {
-    this.dismissBoxOpen.set(!this.dismissBoxOpen());
+    const next = !this.dismissBoxOpen();
+    if (next) {
+      this.submitBoxOpen.set(false);
+    }
+    this.dismissBoxOpen.set(next);
   }
 
   cancelDismiss(): void {
@@ -679,6 +811,8 @@ export class QuestionCardComponent {
     this.store.dismissQuestion({
       payload: { questionId, reason: this.dismissReason().trim() || undefined },
       onSuccess: () => {
+        this.submitBoxOpen.set(false);
+        this.submitNote.set('');
         this.dismissBoxOpen.set(false);
         this.dismissReason.set('');
         this.answerEditorOpen.set(false);
@@ -732,6 +866,8 @@ export class QuestionCardComponent {
 
   statusBadgeClass(status: QuestionStatus): string {
     switch (status) {
+      case 'submitted':
+        return 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300';
       case 'answered':
         return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300';
       case 'dismissed':

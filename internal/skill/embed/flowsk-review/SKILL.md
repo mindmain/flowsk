@@ -16,7 +16,7 @@ Always drive Flowsk through its MCP server tools before falling back to the CLI:
 2. `flowsk_search` — Query review candidates, existing questions, and related items (`type:questions status:open token`, `state:review`, `obj:<goal-slug>`, `ext:CU-869abc`, `is:md`, `type:sdk`).
 3. `flowsk_execute` — Run ES6 JavaScript against the `flowsk` SDK inside **one atomic ACID transaction**:
    - **Blueprint & Question Context**: `flowsk.goals.bundle("<goal-slug>")`, `flowsk.tasks.get("<KEY>")`, `flowsk.questions.search("<topic>")`, `flowsk.questions.list({ objective: "<goal-slug>" })`
-   - **Review Findings & Transitions**: `flowsk.tasks.comment(key, body, "decision" | "blocker")`, `flowsk.questions.linkTask(qKey, taskKey)`, `flowsk.questions.ask({ title, mode, options, tasks, objective })`, `flowsk.tasks.done(key, note)`, `flowsk.tasks.move(key, "in_progress", note)`, `flowsk.tasks.release(key, { state: "in_progress", note })`.
+   - **Review Findings & Transitions**: `flowsk.tasks.comment(key, body, "decision" | "blocker")`, `flowsk.questions.linkTask(qKey, taskKey)`, `flowsk.questions.submit(qKey, note)`, `flowsk.questions.ask({ title, mode, options, tasks, objective })`, `flowsk.tasks.done(key, note)`, `flowsk.tasks.move(key, "in_progress", note)`, `flowsk.tasks.release(key, { state: "in_progress", note })`.
 4. `flowsk_language_guide` — Retrieve exact `flowsk.*` TypeScript declarations on demand.
 
 *(If MCP tools are unavailable in your session, run `flowsk install --yes` or use `flowsk goal bundle <slug>` / `flowsk code -c '...'`.)*
@@ -67,8 +67,8 @@ Record objective, file-referenced evidence in Flowsk before transitioning state:
   ```
 
 ### Clarification Question Discipline (Zero Duplicates, Zero Preambles)
-- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open` AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
-- **Reuse & Link — Zero Duplicates**: Apply **answered** decisions directly; attach the reviewed task to an existing **open** question via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")`; pass `tasks: ["KEY-1", "KEY-2"]` for shared questions. Server soft duplicate guard returns `ErrConflict` unless `force: true` is passed.
+- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open`, `submitted`, AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
+- **Reuse & Link — Zero Duplicates**: Apply **answered** decisions directly; attach the reviewed task to an existing **open** or **submitted** (externally asked, e.g., ClickUp) question via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")`; record externally-posted questions via `flowsk.questions.submit("<KEY-Q#>", "<external ref/note>")`; pass `tasks: ["KEY-1", "KEY-2"]` for shared questions. Server soft duplicate guard returns `ErrConflict` unless `force: true` is passed.
 - **Compact, Precise, Zero Preambles**: One decision per question; single-sentence `title`; omit `context` unless needed (max 2–4 terse factual bullets, never restate options or `"Covers TASK-1..."` walls of text).
 - **Structured Answer Modes by Default**: Default to `mode: "single_select"` (option box) or `mode: "multi_select"` (checkboxes) with 2–6 concise `options: [{ id, label, description?, recommended? }]`; reserve `mode: "text"` strictly for open-ended answers.
 

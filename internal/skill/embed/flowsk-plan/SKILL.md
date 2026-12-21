@@ -17,7 +17,7 @@ Always drive Flowsk through its MCP server tools before falling back to the CLI:
 3. `flowsk_execute` — Execute ES6 JavaScript against the `flowsk` SDK inside **one atomic ACID transaction** (`dry_run: true` to simulate):
    - **Top-down blueprint inspection**: `flowsk.projects.bundle()` and `flowsk.goals.bundle("<goal-slug>")` (alias `flowsk.goals.getDoc("<goal-slug>")`) return the single composed Markdown document of project charter + goal criteria + DAG table + every task's `.md` spec.
    - **Authoring**: `flowsk.projects.setDoc(markdown)`, `flowsk.goals.{create,update,close}`, `flowsk.tasks.{create,upsertExternal,update,setDoc,block,unblock,comment}`.
-   - **Clarification Queue**: `flowsk.questions.{search,ask,list,linkTask,unlinkTask,answer}` — always search project-wide (`open` + `answered`) before asking, link duplicate tasks to existing questions, ask compact structured option questions, and persist user decisions so `flowsk-dev` and `flowsk-review` stay aligned.
+   - **Clarification Queue**: `flowsk.questions.{search,ask,list,linkTask,unlinkTask,submit,answer}` — always search project-wide (`open` + `submitted` + `answered`) before asking, link duplicate tasks to existing questions, mark externally-posted questions with `submit(key, note)`, ask compact structured option questions, and persist user decisions so `flowsk-dev` and `flowsk-review` stay aligned.
 4. `flowsk_language_guide` — Retrieve the full TypeScript declaration (`flowsk.*`) and Code Mode recipes on demand.
 
 *(If MCP tools are unavailable in your session, run `flowsk install --yes` or use `flowsk goal bundle <slug>` / `flowsk code -c '...'`.)*
@@ -36,16 +36,17 @@ Always drive Flowsk through its MCP server tools before falling back to the CLI:
    - **Edge Cases & Failure Modes**: Error handling, backwards compatibility, concurrency, permissions, and limits;
    - **Technical Direction**: Any architectural choice that materially changes the design.
 3. **Persist Open & Answered Questions in Flowsk (Follow Clarification Question Discipline below)**:
-   - Before calling `flowsk.questions.ask(...)`, always run `flowsk.questions.search("<topic keywords>")` across the entire project (`open` + `answered`).
+   - Before calling `flowsk.questions.ask(...)`, always run `flowsk.questions.search("<topic keywords>")` across the entire project (`open` + `submitted` + `answered`).
    - Whenever an open ambiguity needs asynchronous follow-up or affects downstream `flowsk-dev` / `flowsk-review` work, record ONE compact structured question (`mode: "single_select"` or `"multi_select"` by default) via `flowsk.questions.ask({ title, mode, options, objective, tasks })` instead of losing it in chat.
-   - When the user resolves a question (new or previously opened), persist the answer via `flowsk.questions.answer(questionId, { selected: ["opt-id"], note: "..." })` (or plain string for `mode: "text"`) before locking in the final task breakdown.
+   - If you post an open question externally (e.g., on ClickUp) and are waiting on a client reply, mark it via `flowsk.questions.submit(questionKey, "<external ref/note>")`.
+   - When the user resolves a question (new, open, or submitted), persist the answer via `flowsk.questions.answer(questionId, { selected: ["opt-id"], note: "..." })` (or plain string for `mode: "text"`) before locking in the final task breakdown.
 4. Wait for blocking answers before finalizing the task breakdown.
 
 ### Clarification Question Discipline (Zero Duplicates, Zero Preambles)
-- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open` AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
+- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open`, `submitted`, AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
 - **Reuse & Link — Zero Duplicates**:
   - If an **answered** question already settles the topic, apply that decision directly — do NOT ask again.
-  - If an **open** question already covers the topic, attach the affected task via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")` instead of opening a duplicate.
+  - If an **open** or **submitted** (externally asked, e.g., on ClickUp, awaiting client reply) question already covers the topic, attach the affected task via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")` instead of opening a duplicate.
   - When a new question spans multiple tasks, pass `tasks: ["KEY-1", "KEY-2"]` in one shared question. The server enforces a soft duplicate guard (`ErrConflict`) listing similar questions unless `force: true` is passed for a genuinely distinct decision.
 - **Compact, Precise, Zero Preambles**:
   - One decision per question; concise single-sentence `title` (no greetings, filler, or `"Covers TASK-1, TASK-2..."` preambles).

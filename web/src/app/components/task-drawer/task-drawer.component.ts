@@ -770,8 +770,9 @@ export class TaskDrawerComponent {
     }
     const statusOrder = (status: QuestionModel['status']): number => {
       if (status === 'open') return 0;
-      if (status === 'answered') return 1;
-      return 2;
+      if (status === 'submitted') return 1;
+      if (status === 'answered') return 2;
+      return 3;
     };
     return this.store
       .questions()
