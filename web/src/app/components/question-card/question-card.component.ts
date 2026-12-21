@@ -13,12 +13,15 @@ import {
   ObjectiveModel,
   ProjectModel,
   QuestionAnswerMode,
+  QuestionExternalReplyModel,
   QuestionModel,
   QuestionStatus,
   TaskModel,
+  TrackerConnectionModel,
   formatQuestionPriorityLabel,
   formatQuestionShortPriority,
   formatQuestionStatusLabel,
+  isSafeHttpUrl,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
 import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.component';
@@ -222,42 +225,139 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
           <div class="pt-1 space-y-2.5">
             @if (q.status === 'submitted') {
               <div
-                class="rounded-lg border border-sky-500/35 bg-sky-500/8 p-2.5 flex flex-wrap items-start justify-between gap-2"
+                class="rounded-lg border border-sky-500/35 bg-sky-500/8 p-2.5 space-y-2.5"
               >
-                <div class="space-y-1 min-w-0 flex-1">
-                  <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-                    <span class="font-semibold text-sky-700 dark:text-sky-300">
-                      Submitted externally — awaiting client reply
-                    </span>
-                    @if (q.submittedAt) {
-                      <span class="text-sky-600/80 dark:text-sky-400/80">{{ formatTimestamp(q.submittedAt) }}</span>
+                <div class="flex flex-wrap items-start justify-between gap-2">
+                  <div class="space-y-1 min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                      <span class="font-semibold text-sky-700 dark:text-sky-300">
+                        {{
+                          q.externalCommentId
+                            ? 'Sent to ClickUp — awaiting client reply'
+                            : 'Submitted externally — awaiting client reply'
+                        }}
+                      </span>
+                      @if (q.submittedAt) {
+                        <span class="text-sky-600/80 dark:text-sky-400/80">{{ formatTimestamp(q.submittedAt) }}</span>
+                      }
+                      @if (q.externalLastSyncedAt) {
+                        <span class="text-zinc-500 dark:text-zinc-400">
+                          · Synced {{ formatTimestamp(q.externalLastSyncedAt) }}
+                        </span>
+                      }
+                    </div>
+                    @if (q.externalCommentUrl && isSafeHttpUrl(q.externalCommentUrl)) {
+                      <a
+                        [href]="q.externalCommentUrl"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="inline-flex items-center gap-1 text-[11px] font-mono text-sky-600 dark:text-sky-400 hover:underline"
+                      >
+                        Open in ClickUp ↗
+                      </a>
+                    }
+                    @if (q.submittedNote.trim().length > 0) {
+                      <p class="text-xs text-zinc-700 dark:text-zinc-300 break-words">
+                        {{ q.submittedNote }}
+                      </p>
                     }
                   </div>
-                  @if (q.submittedNote.trim().length > 0) {
-                    <p class="text-xs text-zinc-700 dark:text-zinc-300 break-words">
-                      {{ q.submittedNote }}
-                    </p>
-                  }
+
+                  <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                    @if (q.externalCommentId) {
+                      <button
+                        type="button"
+                        (click)="checkReplies(q.id)"
+                        [disabled]="store.trackerSyncingReplies()"
+                        class="px-2 py-1 rounded text-[11px] border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15 disabled:opacity-50 transition-colors"
+                      >
+                        {{ store.trackerSyncingReplies() ? 'Checking...' : 'Check Replies' }}
+                      </button>
+                    } @else {
+                      <button
+                        type="button"
+                        (click)="openSubmitBox(q)"
+                        [disabled]="store.saving()"
+                        class="px-2 py-1 rounded text-[11px] border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15 disabled:opacity-50 transition-colors"
+                      >
+                        Update Note
+                      </button>
+                    }
+                    <button
+                      type="button"
+                      (click)="reopen(q.id)"
+                      [disabled]="store.saving()"
+                      class="px-2 py-1 rounded text-[11px] border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-50 transition-colors"
+                    >
+                      Reopen
+                    </button>
+                  </div>
                 </div>
 
-                <div class="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    (click)="openSubmitBox(q)"
-                    [disabled]="store.saving()"
-                    class="px-2 py-1 rounded text-[11px] border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15 disabled:opacity-50 transition-colors"
-                  >
-                    Update Note
-                  </button>
-                  <button
-                    type="button"
-                    (click)="reopen(q.id)"
-                    [disabled]="store.saving()"
-                    class="px-2 py-1 rounded text-[11px] border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-50 transition-colors"
-                  >
-                    Reopen
-                  </button>
-                </div>
+                @if (q.externalCommentId) {
+                  @if (q.externalReplies.length > 0) {
+                    <div class="space-y-2 pt-2 border-t border-sky-500/20">
+                      <div class="text-[10px] font-mono uppercase tracking-wider text-sky-700/80 dark:text-sky-300/80">
+                        External Discussion ({{ q.externalReplies.length }})
+                      </div>
+                      @for (reply of q.externalReplies; track reply.id || $index) {
+                        <div
+                          class="rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/70 p-2.5 space-y-1.5"
+                        >
+                          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="font-medium text-zinc-900 dark:text-zinc-100">
+                                {{ reply.authorName || 'ClickUp User' }}
+                              </span>
+                              <span
+                                class="text-[10px] font-mono px-1.5 py-0.5 rounded border"
+                                [class]="
+                                  reply.isSelf
+                                    ? 'border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300'
+                                    : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                "
+                              >
+                                {{ reply.isSelf ? 'You' : 'Client' }}
+                              </span>
+                              @if (reply.createdAt) {
+                                <span class="font-mono text-[10px] text-zinc-400">
+                                  {{ formatTimestamp(reply.createdAt) }}
+                                </span>
+                              }
+                            </div>
+
+                            <div class="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                (click)="useReplyInEditor(q, reply)"
+                                [disabled]="store.saving()"
+                                class="px-2 py-0.5 rounded text-[10px] border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                              >
+                                Use in Editor
+                              </button>
+                              <button
+                                type="button"
+                                (click)="acceptReplyAsAnswer(q, reply)"
+                                [disabled]="store.saving() || !reply.body.trim()"
+                                class="px-2 py-0.5 rounded text-[10px] bg-emerald-600 text-white font-medium hover:bg-emerald-500 disabled:opacity-50"
+                              >
+                                Accept as Answer
+                              </button>
+                            </div>
+                          </div>
+
+                          <div class="text-xs text-zinc-800 dark:text-zinc-200">
+                            <app-markdown-viewer [markdown]="reply.body" />
+                          </div>
+                        </div>
+                      }
+                    </div>
+                  } @else if (q.externalLastSyncedAt) {
+                    <div class="text-[11px] text-zinc-500 dark:text-zinc-400 italic pt-1 border-t border-sky-500/15">
+                      No replies yet.
+                    </div>
+                  }
+                }
               </div>
             }
 
@@ -325,6 +425,16 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
                 <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <div class="flex flex-wrap items-center gap-1.5">
                     @if (q.status === 'open') {
+                      @if (canPublishToClickUp()) {
+                        <button
+                          type="button"
+                          (click)="openClickUpComposer(q)"
+                          [disabled]="store.saving() || isPublishingToClickUp()"
+                          class="px-2.5 py-1 rounded-md text-xs border border-indigo-500/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 disabled:opacity-50 transition-colors"
+                        >
+                          Send to ClickUp
+                        </button>
+                      }
                       <button
                         type="button"
                         (click)="openSubmitBox(q)"
@@ -437,6 +547,16 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex flex-wrap items-center gap-1.5">
                     @if (q.status === 'open') {
+                      @if (canPublishToClickUp()) {
+                        <button
+                          type="button"
+                          (click)="openClickUpComposer(q)"
+                          [disabled]="store.saving() || isPublishingToClickUp()"
+                          class="px-2.5 py-1 rounded text-[11px] border border-indigo-500/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 disabled:opacity-50"
+                        >
+                          Send to ClickUp
+                        </button>
+                      }
                       <button
                         type="button"
                         (click)="openSubmitBox(q)"
@@ -498,6 +618,16 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
                     Answer
                   </button>
                   @if (q.status === 'open') {
+                    @if (canPublishToClickUp()) {
+                      <button
+                        type="button"
+                        (click)="openClickUpComposer(q)"
+                        [disabled]="store.saving() || isPublishingToClickUp()"
+                        class="px-2.5 py-1 rounded-md text-xs border border-indigo-500/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 disabled:opacity-50 transition-colors"
+                      >
+                        Send to ClickUp
+                      </button>
+                    }
                     <button
                       type="button"
                       (click)="openSubmitBox(q)"
@@ -525,6 +655,74 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
                 >
                   Delete
                 </button>
+              </div>
+            }
+
+            @if (clickUpComposerOpen() && primaryClickUpTask(); as cuTask) {
+              <div
+                class="rounded-lg border border-indigo-500/35 bg-indigo-50/50 dark:bg-indigo-950/25 p-3 space-y-2.5"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span class="font-medium text-indigo-700 dark:text-indigo-300">
+                    Post neutral comment to ClickUp task
+                    <span class="font-mono ml-1">{{ cuTask.externalId }}</span>
+                  </span>
+                  <span class="text-zinc-500 dark:text-zinc-400">
+                    No internal keys or branding included
+                  </span>
+                </div>
+
+                @if (showPublishConnectionPicker()) {
+                  <div class="max-w-xs">
+                    <label class="block text-[10px] text-zinc-500 mb-1">ClickUp Connection</label>
+                    <select
+                      [ngModel]="clickUpConnectionId()"
+                      (ngModelChange)="clickUpConnectionId.set($event)"
+                      class="w-full px-2.5 py-1 rounded text-xs bg-white dark:bg-zinc-900 border border-indigo-300/60 dark:border-indigo-800 text-zinc-900 dark:text-zinc-100"
+                    >
+                      @for (conn of enabledClickUpConnections(); track conn.id) {
+                        <option [value]="conn.id">{{ conn.displayName || 'ClickUp' }}</option>
+                      }
+                    </select>
+                  </div>
+                }
+
+                <textarea
+                  rows="6"
+                  [ngModel]="clickUpCommentDraft()"
+                  (ngModelChange)="clickUpCommentDraft.set($event)"
+                  class="w-full p-2.5 rounded-md text-xs font-mono leading-relaxed bg-white dark:bg-zinc-900 border border-indigo-300/60 dark:border-indigo-800 text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                ></textarea>
+
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label class="inline-flex items-center gap-2 text-[11px] text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      [ngModel]="clickUpNotifyAll()"
+                      (ngModelChange)="clickUpNotifyAll.set($event)"
+                    />
+                    <span>Notify assignees</span>
+                  </label>
+
+                  <div class="flex items-center gap-2">
+                    <button
+                      type="button"
+                      (click)="cancelClickUpComposer()"
+                      [disabled]="isPublishingToClickUp()"
+                      class="px-2.5 py-1 rounded text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      (click)="confirmPublishToClickUp(q.id, cuTask.externalId)"
+                      [disabled]="isPublishingToClickUp() || !clickUpCommentDraft().trim()"
+                      class="px-3 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {{ isPublishingToClickUp() ? 'Posting...' : 'Post Comment to ClickUp' }}
+                    </button>
+                  </div>
+                </div>
               </div>
             }
 
@@ -599,6 +797,7 @@ import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.comp
 })
 export class QuestionCardComponent {
   readonly store = inject(FlowskStore);
+  protected readonly isSafeHttpUrl = isSafeHttpUrl;
 
   readonly question = input.required<QuestionModel>();
   readonly compact = input<boolean>(false);
@@ -613,6 +812,10 @@ export class QuestionCardComponent {
   readonly answerViewMode = signal<'edit' | 'preview'>('edit');
   readonly answerDraft = signal<string>('');
   readonly selectedOptionIds = signal<string[]>([]);
+  readonly clickUpComposerOpen = signal<boolean>(false);
+  readonly clickUpCommentDraft = signal<string>('');
+  readonly clickUpNotifyAll = signal<boolean>(false);
+  readonly clickUpConnectionId = signal<string>('');
   readonly submitBoxOpen = signal<boolean>(false);
   readonly submitNote = signal<string>('');
   readonly dismissBoxOpen = signal<boolean>(false);
@@ -642,6 +845,55 @@ export class QuestionCardComponent {
     return resolved;
   });
 
+  readonly primaryClickUpTask = computed<TaskModel | null>(() => {
+    for (const t of this.linkedTasks()) {
+      if (t.externalProvider?.toLowerCase() === 'clickup' && t.externalId.trim().length > 0) {
+        return t;
+      }
+    }
+    return null;
+  });
+
+  readonly enabledClickUpConnections = computed<readonly TrackerConnectionModel[]>(() =>
+    this.store
+      .trackerConnections()
+      .filter((c) => c.provider === 'TRACKER_PROVIDER_CLICKUP' && c.enabled && c.hasApiToken),
+  );
+
+  readonly projectClickUpBinding = computed(() => {
+    const pid = this.question().projectId;
+    return (
+      this.store
+        .trackerBindings()
+        .find((b) => b.projectId === pid && b.provider === 'TRACKER_PROVIDER_CLICKUP' && b.enabled) ??
+      null
+    );
+  });
+
+  readonly showPublishConnectionPicker = computed<boolean>(
+    () => !this.projectClickUpBinding() && this.enabledClickUpConnections().length > 1,
+  );
+
+  readonly canPublishToClickUp = computed<boolean>(() => {
+    const q = this.question();
+    if (q.status !== 'open' || Boolean(q.externalCommentId) || !this.primaryClickUpTask()) {
+      return false;
+    }
+    const conns = this.enabledClickUpConnections();
+    if (conns.length === 0) {
+      return false;
+    }
+    const binding = this.projectClickUpBinding();
+    if (binding) {
+      return conns.some((c) => c.id === binding.connectionId);
+    }
+    return true;
+  });
+
+  readonly isPublishingToClickUp = computed<boolean>(
+    () => this.store.trackerPublishingQuestionId() === this.question().id,
+  );
+
   private trackedQuestionId: string | null = null;
   private trackedStatus: QuestionStatus | null = null;
 
@@ -655,6 +907,10 @@ export class QuestionCardComponent {
         this.answerViewMode.set('edit');
         this.answerDraft.set('');
         this.selectedOptionIds.set([]);
+        this.clickUpComposerOpen.set(false);
+        this.clickUpCommentDraft.set('');
+        this.clickUpNotifyAll.set(false);
+        this.clickUpConnectionId.set('');
         this.submitBoxOpen.set(false);
         this.submitNote.set('');
         this.dismissBoxOpen.set(false);
@@ -773,7 +1029,105 @@ export class QuestionCardComponent {
     });
   }
 
+  openClickUpComposer(q: QuestionModel): void {
+    this.answerEditorOpen.set(false);
+    this.submitBoxOpen.set(false);
+    this.dismissBoxOpen.set(false);
+    this.clickUpCommentDraft.set(buildNeutralClickUpComment(q));
+    this.clickUpNotifyAll.set(false);
+    const binding = this.projectClickUpBinding();
+    this.clickUpConnectionId.set(binding?.connectionId ?? this.enabledClickUpConnections()[0]?.id ?? '');
+    this.clickUpComposerOpen.set(true);
+  }
+
+  cancelClickUpComposer(): void {
+    this.clickUpComposerOpen.set(false);
+    this.clickUpCommentDraft.set('');
+    this.clickUpNotifyAll.set(false);
+    this.clickUpConnectionId.set('');
+  }
+
+  confirmPublishToClickUp(questionId: string, externalTaskId: string): void {
+    const body = this.clickUpCommentDraft().trim();
+    if (!body) {
+      return;
+    }
+    const binding = this.projectClickUpBinding();
+    const connId = binding?.connectionId || this.clickUpConnectionId() || undefined;
+    this.store.publishQuestionToClickUp({
+      payload: {
+        questionId,
+        connectionId: connId,
+        externalTaskId,
+        commentBody: body,
+        notifyAll: this.clickUpNotifyAll(),
+      },
+      onSuccess: () => {
+        this.cancelClickUpComposer();
+      },
+    });
+  }
+
+  checkReplies(questionId: string): void {
+    this.store.syncClickUpQuestionReplies({
+      payload: { questionId },
+    });
+  }
+
+  useReplyInEditor(q: QuestionModel, reply: QuestionExternalReplyModel): void {
+    const text = reply.body.trim();
+    if (!text) {
+      return;
+    }
+    this.clickUpComposerOpen.set(false);
+    this.submitBoxOpen.set(false);
+    this.dismissBoxOpen.set(false);
+    if (this.isStructured(q)) {
+      if (!q.allowCustomAnswer) {
+        this.store.notifyToast('Custom note is disabled for this question — select matching option(s) above.');
+        return;
+      }
+      this.answerDraft.set(text);
+      return;
+    }
+    this.answerViewMode.set('edit');
+    this.answerDraft.set(text);
+    this.answerEditorOpen.set(true);
+  }
+
+  acceptReplyAsAnswer(q: QuestionModel, reply: QuestionExternalReplyModel): void {
+    const text = reply.body.trim();
+    if (!text) {
+      return;
+    }
+    if (!this.isStructured(q)) {
+      this.store.answerQuestion({
+        payload: { questionId: q.id, answer: text },
+      });
+      return;
+    }
+    const lower = text.toLowerCase();
+    const exactOpt = q.options.find(
+      (opt) => opt.id.toLowerCase() === lower || opt.label.toLowerCase() === lower,
+    );
+    if (exactOpt) {
+      this.selectedOptionIds.set([exactOpt.id]);
+      if (q.allowCustomAnswer) {
+        this.answerDraft.set(text);
+      }
+      this.store.notifyToast(`Selected "${exactOpt.label}" — review and click Submit Answer.`);
+      return;
+    }
+    if (q.allowCustomAnswer) {
+      this.answerDraft.set(text);
+      this.store.notifyToast('Pre-filled custom answer note — review and click Submit Answer.');
+      return;
+    }
+    this.store.notifyToast('Reply does not match an option — select one above and click Submit Answer.');
+  }
+
   openSubmitBox(q: QuestionModel): void {
+    this.clickUpComposerOpen.set(false);
     this.dismissBoxOpen.set(false);
     this.submitNote.set(q.submittedNote ?? '');
     this.submitBoxOpen.set(true);
@@ -797,6 +1151,7 @@ export class QuestionCardComponent {
   toggleDismissBox(): void {
     const next = !this.dismissBoxOpen();
     if (next) {
+      this.clickUpComposerOpen.set(false);
       this.submitBoxOpen.set(false);
     }
     this.dismissBoxOpen.set(next);
@@ -890,4 +1245,44 @@ export class QuestionCardComponent {
     const min = String(parsed.getMinutes()).padStart(2, '0');
     return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
   }
+}
+
+/**
+ * Formats a compact, neutral Markdown comment matching the backend
+ * `FormatNeutralExternalQuestionComment` helper byte-for-byte.
+ *
+ * Zero-Branding Invariant:
+ *   NEVER emit "Flowsk", "flowsk", internal question keys (e.g., "PRJ-Q1"),
+ *   or agent markers (e.g., "claude:" or "flowsk:").
+ */
+function buildNeutralClickUpComment(q: QuestionModel): string {
+  const sections: string[] = [];
+  const title = q.title.trim();
+  if (title) {
+    sections.push(`**${title}**`);
+  }
+  const ctxBody = q.context.trim();
+  if (ctxBody) {
+    sections.push(ctxBody);
+  }
+  if (q.options.length > 0) {
+    const lines = q.options.map((opt, idx) => {
+      let line = `${idx + 1}. **${opt.label.trim()}**`;
+      const desc = opt.description.trim();
+      if (desc) {
+        line += `: ${desc}`;
+      }
+      if (opt.recommended) {
+        line += ' (recommended)';
+      }
+      return line;
+    });
+    let optionsBlock = `**Options**\n${lines.join('\n')}`;
+    if (q.allowCustomAnswer) {
+      optionsBlock += '\n\nA different answer is also fine.';
+    }
+    sections.push(optionsBlock);
+  }
+  sections.push('Reply to this comment to answer.');
+  return sections.join('\n\n');
 }

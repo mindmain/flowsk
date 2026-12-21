@@ -27,12 +27,14 @@ import {
   TrackerSyncSummaryModel,
   TrackerTestResultModel,
   PruneResourcesResult,
+  PublishQuestionCommentResultModel,
   PurgeArchivedResult,
   QuestionAnswerMode,
   QuestionModel,
   QuestionOptionModel,
   ScopeTab,
   StreamConnectionState,
+  SyncQuestionRepliesResultModel,
   TaskCommentModel,
   TaskKind,
   TaskModel,
@@ -127,6 +129,7 @@ export interface FlowskState {
   readonly lastPruneResult: PruneResourcesResult | null;
 
   readonly trackerConnection: TrackerConnectionModel | null;
+  readonly trackerConnections: readonly TrackerConnectionModel[];
   readonly trackerBindings: readonly TrackerProjectBindingModel[];
   readonly trackerHierarchy: TrackerHierarchyModel | null;
   readonly trackerLoading: boolean;
@@ -134,6 +137,8 @@ export interface FlowskState {
   readonly trackerTesting: boolean;
   readonly trackerDiscovering: boolean;
   readonly trackerSyncing: boolean;
+  readonly trackerSyncingReplies: boolean;
+  readonly trackerPublishingQuestionId: string | null;
   readonly trackerTestResult: TrackerTestResultModel | null;
   readonly lastTrackerSyncResult: TrackerSyncSummaryModel | null;
   readonly trackerError: string | null;
@@ -209,6 +214,7 @@ const INITIAL_STATE: FlowskState = {
   orphanReport: EMPTY_ORPHAN_REPORT,
   lastPruneResult: null,
   trackerConnection: null,
+  trackerConnections: [],
   trackerBindings: [],
   trackerHierarchy: null,
   trackerLoading: false,
@@ -216,6 +222,8 @@ const INITIAL_STATE: FlowskState = {
   trackerTesting: false,
   trackerDiscovering: false,
   trackerSyncing: false,
+  trackerSyncingReplies: false,
+  trackerPublishingQuestionId: null,
   trackerTestResult: null,
   lastTrackerSyncResult: null,
   trackerError: null,
@@ -885,6 +893,7 @@ export const FlowskStore = signalStore(
       questions: [],
       questionObjectiveFilterId: 'all',
       trackerConnection: null,
+      trackerConnections: [],
       trackerBindings: [],
       trackerHierarchy: null,
       trackerTestResult: null,
@@ -895,6 +904,8 @@ export const FlowskStore = signalStore(
       trackerTesting: false,
       trackerDiscovering: false,
       trackerSyncing: false,
+      trackerSyncingReplies: false,
+      trackerPublishingQuestionId: null,
     });
 
     const connectLiveStream = rxMethod<{ workspaceId: string; actorHandle: string; enabled: boolean }>(
@@ -1378,11 +1389,14 @@ export const FlowskStore = signalStore(
                   orphanReport: EMPTY_ORPHAN_REPORT,
                   lastPruneResult: null,
                   trackerConnection: null,
+                  trackerConnections: [],
                   trackerBindings: [],
                   trackerHierarchy: null,
                   trackerTestResult: null,
                   lastTrackerSyncResult: null,
                   trackerError: null,
+                  trackerSyncingReplies: false,
+                  trackerPublishingQuestionId: null,
                   objectiveFilterId: 'all',
                   questionObjectiveFilterId: 'all',
                   toastMessage: res.persisted
@@ -2774,6 +2788,7 @@ export const FlowskStore = signalStore(
                     : undefined;
                 patchState(store, {
                   trackerLoading: false,
+                  ...(connections !== null ? { trackerConnections: connections } : {}),
                   ...(nextConn !== undefined ? { trackerConnection: nextConn } : {}),
                   ...(bindings !== null ? { trackerBindings: bindings } : {}),
                   ...(loadErr !== null && !(preserveError && store.trackerError())
@@ -2800,6 +2815,8 @@ export const FlowskStore = signalStore(
     const saveTrackerConnection = rxMethod<
       UiActionPayload<
         {
+          connectionId?: string;
+          createNew?: boolean;
           provider?: TrackerProvider;
           displayName: string;
           apiToken?: string;
@@ -2824,9 +2841,20 @@ export const FlowskStore = signalStore(
             .pipe(
               tapResponse({
                 next: (conn) => {
+                  const existing = store.trackerConnections();
+                  const idx = existing.findIndex((c) => c.id === conn.id);
+                  const nextConnections =
+                    idx >= 0
+                      ? existing.map((c) => (c.id === conn.id ? conn : c))
+                      : [...existing, conn];
+                  const defaultConn =
+                    nextConnections.find((c) => c.provider === 'TRACKER_PROVIDER_CLICKUP') ??
+                    nextConnections[0] ??
+                    null;
                   patchState(store, {
                     trackerSaving: false,
-                    trackerConnection: conn,
+                    trackerConnections: nextConnections,
+                    trackerConnection: defaultConn,
                     toastMessage: 'ClickUp integration settings saved',
                   });
                   onSuccess?.(conn);
@@ -2844,20 +2872,36 @@ export const FlowskStore = signalStore(
       ),
     );
 
-    const deleteTrackerConnection = rxMethod<UiActionPayload<{ provider?: TrackerProvider }, boolean>>(
+    const deleteTrackerConnection = rxMethod<
+      UiActionPayload<{ provider?: TrackerProvider; connectionId?: string }, boolean>
+    >(
       pipe(
         concatMap(({ payload, onSuccess, onError }) => {
+          const provider = payload.provider ?? 'TRACKER_PROVIDER_CLICKUP';
           patchState(store, { trackerSaving: true, trackerError: null });
-          return rpc.deleteTrackerConnection(store.workspaceId(), payload.provider ?? 'TRACKER_PROVIDER_CLICKUP').pipe(
+          return rpc.deleteTrackerConnection(store.workspaceId(), provider, payload.connectionId).pipe(
             tapResponse({
               next: (deleted) => {
+                const nextConnections = payload.connectionId
+                  ? store.trackerConnections().filter((c) => c.id !== payload.connectionId)
+                  : store.trackerConnections().filter((c) => c.provider !== provider);
+                const nextBindings = payload.connectionId
+                  ? store.trackerBindings().filter((b) => b.connectionId !== payload.connectionId)
+                  : store.trackerBindings().filter((b) => b.provider !== provider);
+                const defaultConn =
+                  nextConnections.find((c) => c.provider === 'TRACKER_PROVIDER_CLICKUP') ??
+                  nextConnections[0] ??
+                  null;
                 patchState(store, {
                   trackerSaving: false,
-                  trackerConnection: null,
-                  trackerBindings: [],
+                  trackerConnections: nextConnections,
+                  trackerConnection: defaultConn,
+                  trackerBindings: nextBindings,
                   trackerHierarchy: null,
                   trackerTestResult: null,
-                  toastMessage: 'ClickUp integration disconnected',
+                  toastMessage: payload.connectionId
+                    ? 'ClickUp connection deleted'
+                    : 'ClickUp integration disconnected',
                 });
                 onSuccess?.(deleted);
               },
@@ -2875,7 +2919,10 @@ export const FlowskStore = signalStore(
     );
 
     const testTrackerConnection = rxMethod<
-      UiActionPayload<{ provider?: TrackerProvider; apiToken?: string; apiBaseUrl?: string }, TrackerTestResultModel>
+      UiActionPayload<
+        { connectionId?: string; provider?: TrackerProvider; apiToken?: string; apiBaseUrl?: string },
+        TrackerTestResultModel
+      >
     >(
       pipe(
         concatMap(({ payload, onSuccess, onError }) => {
@@ -2883,6 +2930,7 @@ export const FlowskStore = signalStore(
           return rpc
             .testTrackerConnection({
               workspaceId: store.workspaceId(),
+              connectionId: payload.connectionId,
               provider: payload.provider,
               apiToken: payload.apiToken,
               apiBaseUrl: payload.apiBaseUrl,
@@ -2890,10 +2938,28 @@ export const FlowskStore = signalStore(
             .pipe(
               tapResponse({
                 next: (res) => {
+                  let connPatch: Partial<FlowskState> = {};
+                  if (res.connection) {
+                    const updatedConn = res.connection;
+                    const existing = store.trackerConnections();
+                    const idx = existing.findIndex((c) => c.id === updatedConn.id);
+                    const nextConnections =
+                      idx >= 0
+                        ? existing.map((c) => (c.id === updatedConn.id ? updatedConn : c))
+                        : [...existing, updatedConn];
+                    const defaultConn =
+                      nextConnections.find((c) => c.provider === 'TRACKER_PROVIDER_CLICKUP') ??
+                      nextConnections[0] ??
+                      null;
+                    connPatch = {
+                      trackerConnections: nextConnections,
+                      trackerConnection: defaultConn,
+                    };
+                  }
                   patchState(store, {
                     trackerTesting: false,
                     trackerTestResult: res,
-                    ...(res.connection ? { trackerConnection: res.connection } : {}),
+                    ...connPatch,
                     toastMessage: `Connected to ClickUp as ${res.user.username || res.user.id}`,
                   });
                   onSuccess?.(res);
@@ -2912,12 +2978,19 @@ export const FlowskStore = signalStore(
       ),
     );
 
-    const discoverTrackerHierarchy = rxMethod<UiActionPayload<{ teamId?: string }, TrackerHierarchyModel>>(
+    const discoverTrackerHierarchy = rxMethod<
+      UiActionPayload<{ connectionId?: string; teamId?: string }, TrackerHierarchyModel>
+    >(
       pipe(
         concatMap(({ payload, onSuccess, onError }) => {
           patchState(store, { trackerDiscovering: true, trackerError: null });
           return rpc
-            .discoverTrackerHierarchy(store.workspaceId(), 'TRACKER_PROVIDER_CLICKUP', payload.teamId ?? '')
+            .discoverTrackerHierarchy(
+              store.workspaceId(),
+              'TRACKER_PROVIDER_CLICKUP',
+              payload.teamId ?? '',
+              payload.connectionId,
+            )
             .pipe(
               tapResponse({
                 next: (hierarchy) => {
@@ -2945,6 +3018,7 @@ export const FlowskStore = signalStore(
       UiActionPayload<
         {
           bindingId?: string;
+          connectionId?: string;
           projectId: string;
           externalTeamId: string;
           externalSpaceId: string;
@@ -3026,7 +3100,10 @@ export const FlowskStore = signalStore(
     );
 
     const triggerTrackerSync = rxMethod<
-      UiActionPayload<{ projectId?: string; bindingId?: string; dryRun?: boolean }, TrackerSyncSummaryModel>
+      UiActionPayload<
+        { connectionId?: string; projectId?: string; bindingId?: string; dryRun?: boolean },
+        TrackerSyncSummaryModel
+      >
     >(
       pipe(
         concatMap(({ payload, onSuccess, onError }) => {
@@ -3034,6 +3111,7 @@ export const FlowskStore = signalStore(
           return rpc
             .triggerTrackerSync({
               workspaceId: store.workspaceId(),
+              connectionId: payload.connectionId,
               provider: 'TRACKER_PROVIDER_CLICKUP',
               projectId: payload.projectId,
               bindingId: payload.bindingId,
@@ -3050,18 +3128,27 @@ export const FlowskStore = signalStore(
                     !summary.dryRun && (summary.created > 0 || summary.updated > 0 || summary.pushed > 0 || summary.drifted > 0)
                       ? rpc.listTasks(store.workspaceId(), store.actorId()).pipe(catchError(() => of(null)))
                       : of(null),
+                  questions:
+                    !summary.dryRun && summary.questionRepliesSynced > 0
+                      ? rpc.listQuestions(store.workspaceId(), store.actorId()).pipe(catchError(() => of(null)))
+                      : of(null),
                 }),
               ),
               tapResponse({
-                next: ({ summary, bindings, tasks }) => {
+                next: ({ summary, bindings, tasks, questions }) => {
+                  const repliesSuffix =
+                    summary.questionRepliesSynced > 0
+                      ? ` · ${summary.questionRepliesSynced} replies`
+                      : '';
                   patchState(store, {
                     trackerSyncing: false,
                     trackerBindings: bindings,
                     lastTrackerSyncResult: summary,
                     ...(tasks ? { workspaceTasks: tasks } : {}),
+                    ...(questions ? { questions } : {}),
                     toastMessage: summary.dryRun
                       ? `Dry run: ${summary.created} create · ${summary.updated} update · ${summary.pushed} push · ${summary.drifted} drift`
-                      : `Synced: ${summary.created} created · ${summary.updated} updated · ${summary.pushed} pushed`,
+                      : `Synced: ${summary.created} created · ${summary.updated} updated · ${summary.pushed} pushed${repliesSuffix}`,
                   });
                   onSuccess?.(summary);
                 },
@@ -3070,6 +3157,123 @@ export const FlowskStore = signalStore(
                     const msg = extractErrorMessage(err);
                     patchState(store, { trackerSyncing: false, trackerError: msg });
                     loadTrackerSettings({ preserveError: true });
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
+    const publishQuestionToClickUp = rxMethod<
+      UiActionPayload<
+        {
+          questionId: string;
+          connectionId?: string;
+          externalTaskId?: string;
+          commentBody?: string;
+          notifyAll?: boolean;
+        },
+        PublishQuestionCommentResultModel
+      >
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          if (!wsId) {
+            onError?.('Workspace context is unavailable.');
+            return of(null);
+          }
+          patchState(store, {
+            trackerPublishingQuestionId: payload.questionId,
+            errorBanner: null,
+          });
+          return rpc
+            .publishQuestionComment({
+              workspaceId: wsId,
+              questionId: payload.questionId,
+              connectionId: payload.connectionId,
+              externalTaskId: payload.externalTaskId,
+              commentBody: payload.commentBody,
+              notifyAll: payload.notifyAll,
+            })
+            .pipe(
+              tapResponse({
+                next: (res) => {
+                  patchState(store, {
+                    trackerPublishingQuestionId: null,
+                    questions: store.questions().map((q) => (q.id === res.question.id ? res.question : q)),
+                    toastMessage: `Posted ${res.question.identifier} to ClickUp`,
+                  });
+                  flushPendingStreamSync();
+                  onSuccess?.(res);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, {
+                      trackerPublishingQuestionId: null,
+                      errorBanner: msg,
+                    });
+                    flushPendingStreamSync();
+                    onError?.(msg);
+                  }
+                },
+              }),
+            );
+        }),
+      ),
+    );
+
+    const syncClickUpQuestionReplies = rxMethod<
+      UiActionPayload<{ projectId?: string; questionId?: string }, SyncQuestionRepliesResultModel>
+    >(
+      pipe(
+        concatMap(({ payload, onSuccess, onError }) => {
+          const wsId = store.workspaceId();
+          if (!wsId) {
+            onError?.('Workspace context is unavailable.');
+            return of(null);
+          }
+          patchState(store, { trackerSyncingReplies: true, trackerError: null, errorBanner: null });
+          return rpc
+            .syncQuestionReplies({
+              workspaceId: wsId,
+              projectId: payload.projectId,
+              questionId: payload.questionId,
+            })
+            .pipe(
+              tapResponse({
+                next: (res) => {
+                  const byId = new Map(res.questions.map((q) => [q.id, q]));
+                  const nextQuestions =
+                    byId.size > 0
+                      ? store.questions().map((q) => byId.get(q.id) ?? q)
+                      : store.questions();
+                  const toast =
+                    res.checkedCount === 0
+                      ? 'No submitted ClickUp questions to check'
+                      : res.newRepliesCount > 0
+                        ? `Checked ${res.checkedCount} question(s) · ${res.newRepliesCount} new repl${res.newRepliesCount === 1 ? 'y' : 'ies'}`
+                        : `Checked ${res.checkedCount} question(s) · no new replies`;
+                  patchState(store, {
+                    trackerSyncingReplies: false,
+                    questions: nextQuestions,
+                    toastMessage: toast,
+                  });
+                  flushPendingStreamSync();
+                  onSuccess?.(res);
+                },
+                error: (err: unknown) => {
+                  if (!handlePotentialAuthError(err)) {
+                    const msg = extractErrorMessage(err);
+                    patchState(store, {
+                      trackerSyncingReplies: false,
+                      trackerError: msg,
+                      errorBanner: msg,
+                    });
+                    flushPendingStreamSync();
                     onError?.(msg);
                   }
                 },
@@ -3123,6 +3327,8 @@ export const FlowskStore = signalStore(
       saveTrackerBinding,
       deleteTrackerBinding,
       triggerTrackerSync,
+      publishQuestionToClickUp,
+      syncClickUpQuestionReplies,
       acknowledgeTaskExternalDrift,
       loadUpdateStatus,
       loadUiProfiles,
@@ -3196,7 +3402,10 @@ export const FlowskStore = signalStore(
       },
 
       selectProject(projectId: string | null): void {
-        const nextTab = store.scopeTab() === 'archived' ? 'board' : store.scopeTab();
+        const nextTab =
+          store.scopeTab() === 'archived' || store.scopeTab() === 'settings'
+            ? 'board'
+            : store.scopeTab();
         patchState(store, {
           activeProjectId: projectId,
           activeProjectMarkdown: '',

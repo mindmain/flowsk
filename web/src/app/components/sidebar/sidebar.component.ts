@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject, output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, output } from '@angular/core';
 import { ScopeTab } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
 
@@ -44,7 +44,7 @@ import { FlowskStore } from '../../core/store/flowsk.store';
       <!-- Primary Views -->
       <div class="p-2.5 space-y-0.5">
         <div class="px-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
-          Views
+          Work
         </div>
 
         <button
@@ -53,9 +53,12 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
           [class]="tabClass('board')"
         >
-          <span class="flex items-center gap-2">
-            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-            <span>Active Board</span>
+          <span class="flex items-center gap-2 min-w-0">
+            <svg class="w-3.5 h-3.5 shrink-0 text-emerald-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <path d="M9 3v18M15 3v18" />
+            </svg>
+            <span class="truncate">Active Board</span>
           </span>
           <span class="text-[11px] tabular-nums opacity-70">{{ store.projectActiveCount() }}</span>
         </button>
@@ -66,9 +69,13 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
           [class]="tabClass('goals')"
         >
-          <span class="flex items-center gap-2">
-            <span class="w-1.5 h-1.5 rounded-full bg-violet-400"></span>
-            <span>Goals & Roadmap</span>
+          <span class="flex items-center gap-2 min-w-0">
+            <svg class="w-3.5 h-3.5 shrink-0 text-violet-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <circle cx="12" cy="12" r="5" />
+              <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+            </svg>
+            <span class="truncate">Goals & Roadmap</span>
           </span>
           <span class="text-[11px] tabular-nums opacity-70">{{ store.activeObjectivesCount() }}</span>
         </button>
@@ -79,9 +86,13 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
           [class]="tabClass('questions')"
         >
-          <span class="flex items-center gap-2">
-            <span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
-            <span>Questions</span>
+          <span class="flex items-center gap-2 min-w-0">
+            <svg class="w-3.5 h-3.5 shrink-0 text-amber-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+              <path d="M9.5 9a2.5 2.5 0 0 1 4.9.8c0 1.4-2.4 2-2.4 3.2" />
+              <circle cx="12" cy="15.2" r="0.6" fill="currentColor" stroke="none" />
+            </svg>
+            <span class="truncate">Questions</span>
           </span>
           <span
             class="text-[11px] tabular-nums"
@@ -95,15 +106,19 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           </span>
         </button>
 
+        <div class="my-1.5 border-t border-zinc-200/70 dark:border-zinc-800/70"></div>
+
         <button
           type="button"
           (click)="selectTab('backlog')"
           class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
           [class]="tabClass('backlog')"
         >
-          <span class="flex items-center gap-2">
-            <span class="w-1.5 h-1.5 rounded-full bg-zinc-400"></span>
-            <span>Backlog & Triage</span>
+          <span class="flex items-center gap-2 min-w-0">
+            <svg class="w-3.5 h-3.5 shrink-0 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6h16M4 12h16M4 18h10" />
+            </svg>
+            <span class="truncate">Backlog & Triage</span>
           </span>
           <span class="text-[11px] tabular-nums opacity-70">{{ store.projectBacklogCount() }}</span>
         </button>
@@ -114,9 +129,13 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
           [class]="tabClass('all')"
         >
-          <span class="flex items-center gap-2">
-            <span class="w-1.5 h-1.5 rounded-full bg-sky-400"></span>
-            <span>All States</span>
+          <span class="flex items-center gap-2 min-w-0">
+            <svg class="w-3.5 h-3.5 shrink-0 text-sky-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="12 2 2 7 12 12 22 7 12 2" />
+              <polyline points="2 17 12 22 22 17" />
+              <polyline points="2 12 12 17 22 12" />
+            </svg>
+            <span class="truncate">All States</span>
           </span>
         </button>
 
@@ -126,33 +145,14 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
           [class]="tabClass('archived')"
         >
-          <span class="flex items-center gap-2">
-            <span class="w-1.5 h-1.5 rounded-full bg-slate-500"></span>
-            <span>Archive</span>
+          <span class="flex items-center gap-2 min-w-0">
+            <svg class="w-3.5 h-3.5 shrink-0 text-slate-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="5" rx="1" />
+              <path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9M10 13h4" />
+            </svg>
+            <span class="truncate">Archive</span>
           </span>
           <span class="text-[11px] tabular-nums opacity-70">{{ store.workspaceArchivedCount() }}</span>
-        </button>
-
-        <button
-          type="button"
-          (click)="selectTab('settings')"
-          class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between transition-colors"
-          [class]="tabClass('settings')"
-        >
-          <span class="flex items-center gap-2">
-            <span
-              class="w-1.5 h-1.5 rounded-full"
-              [class]="
-                store.trackerConnection()?.hasApiToken && store.trackerConnection()?.enabled
-                  ? 'bg-emerald-500'
-                  : 'bg-zinc-400'
-              "
-            ></span>
-            <span>Settings</span>
-          </span>
-          @if (store.trackerBindings().length > 0) {
-            <span class="text-[11px] tabular-nums opacity-70">{{ store.trackerBindings().length }}</span>
-          }
         </button>
       </div>
 
@@ -244,8 +244,35 @@ import { FlowskStore } from '../../core/store/flowsk.store';
         </div>
       </div>
 
-      <!-- Footer: Memory & Prune Health -->
-      <div class="p-3 border-t border-zinc-200 dark:border-zinc-800/80 space-y-2">
+      <!-- Footer: Integrations, Settings & Memory Health -->
+      <div class="p-2.5 border-t border-zinc-200 dark:border-zinc-800/80 space-y-2">
+        <button
+          type="button"
+          (click)="selectTab('settings')"
+          class="w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 transition-colors"
+          [class]="tabClass('settings')"
+          title="Configure ClickUp accounts, project bindings, and workspace settings"
+        >
+          <span class="flex items-center gap-2 min-w-0">
+            <svg class="w-3.5 h-3.5 shrink-0 opacity-80" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span class="truncate">Integrations & Settings</span>
+          </span>
+          @if (activeTrackerConnectionsCount() > 0) {
+            <span
+              class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-medium shrink-0"
+              [title]="activeTrackerConnectionsCount() + ' active connection(s), ' + store.trackerBindings().length + ' bound project(s)'"
+            >
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+              {{ store.trackerBindings().length > 0 ? store.trackerBindings().length : activeTrackerConnectionsCount() }}
+            </span>
+          } @else {
+            <span class="w-1.5 h-1.5 rounded-full bg-zinc-400/70 shrink-0" title="No active integration configured"></span>
+          }
+        </button>
+
         @if (store.orphanReport().totalIssues > 0) {
           <button
             type="button"
@@ -276,6 +303,10 @@ export class SidebarComponent {
   readonly store = inject(FlowskStore);
   readonly openNewProject = output<void>();
   readonly openPruneModal = output<void>();
+
+  readonly activeTrackerConnectionsCount = computed<number>(
+    () => this.store.trackerConnections().filter((c) => c.enabled && c.hasApiToken).length,
+  );
 
   selectTab(tab: ScopeTab): void {
     this.store.setScopeTab(tab);

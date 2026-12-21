@@ -60,14 +60,26 @@ type QuestionStatusFilter = 'all' | QuestionStatus;
               </p>
             </div>
 
-            <button
-              type="button"
-              (click)="openNewQuestion.emit()"
-              [disabled]="store.visibleProjects().length === 0"
-              class="px-3.5 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 hover:bg-zinc-800 dark:hover:bg-zinc-200 text-xs font-medium disabled:opacity-50 transition-colors"
-            >
-              + Ask Question
-            </button>
+            <div class="flex flex-wrap items-center gap-2">
+              @if (canSyncClickUpReplies()) {
+                <button
+                  type="button"
+                  (click)="syncClickUpReplies()"
+                  [disabled]="store.trackerSyncingReplies()"
+                  class="px-3 py-1.5 rounded-md border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/10 text-xs font-medium disabled:opacity-50 transition-colors"
+                >
+                  {{ store.trackerSyncingReplies() ? 'Checking ClickUp...' : 'Sync ClickUp Replies' }}
+                </button>
+              }
+              <button
+                type="button"
+                (click)="openNewQuestion.emit()"
+                [disabled]="store.visibleProjects().length === 0"
+                class="px-3.5 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 hover:bg-zinc-800 dark:hover:bg-zinc-200 text-xs font-medium disabled:opacity-50 transition-colors"
+              >
+                + Ask Question
+              </button>
+            </div>
           </div>
 
           <!-- KPI Strip -->
@@ -282,6 +294,27 @@ export class QuestionsViewComponent {
     };
   });
 
+  readonly canSyncClickUpReplies = computed<boolean>(() => {
+    if (this.summary().submittedCount === 0) {
+      return false;
+    }
+    const activePid = this.store.activeProjectId();
+    const hasScopedBinding = this.store
+      .trackerBindings()
+      .some(
+        (b) =>
+          b.enabled &&
+          b.provider === 'TRACKER_PROVIDER_CLICKUP' &&
+          (!activePid || b.projectId === activePid),
+      );
+    if (hasScopedBinding) {
+      return true;
+    }
+    return this.store
+      .scopedQuestions()
+      .some((q) => q.status === 'submitted' && Boolean(q.externalCommentId));
+  });
+
   readonly visibleQuestions = computed<readonly QuestionModel[]>(() => {
     const sf = this.statusFilter();
     const objFilter = this.store.questionObjectiveFilterId();
@@ -305,7 +338,8 @@ export class QuestionsViewComponent {
           const optText = item.options.map((o) => `${o.label} ${o.description}`).join(' ');
           const tids = item.taskIds.length > 0 ? item.taskIds : item.taskId ? [item.taskId] : [];
           const taskKeys = tids.map((tid) => tasksById[tid]?.identifier ?? '').join(' ');
-          const hay = `${item.identifier} ${item.title} ${item.context} ${item.submittedNote} ${item.answer} ${optText} ${taskKeys}`.toLowerCase();
+          const replyText = item.externalReplies.map((r) => `${r.authorName} ${r.body}`).join(' ');
+          const hay = `${item.identifier} ${item.title} ${item.context} ${item.submittedNote} ${item.answer} ${optText} ${replyText} ${taskKeys}`.toLowerCase();
           for (const tok of tokens) {
             if (!hay.includes(tok)) {
               return false;
@@ -335,6 +369,14 @@ export class QuestionsViewComponent {
 
   openTaskDrawer(taskId: string): void {
     this.store.loadTaskInspector({ taskId });
+  }
+
+  syncClickUpReplies(): void {
+    this.store.syncClickUpQuestionReplies({
+      payload: {
+        projectId: this.store.activeProjectId() ?? undefined,
+      },
+    });
   }
 
   resetFilters(): void {

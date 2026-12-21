@@ -260,6 +260,15 @@ export interface TaskCommentModel {
   readonly createdAt: string;
 }
 
+export interface QuestionExternalReplyModel {
+  readonly id: string;
+  readonly authorId: string;
+  readonly authorName: string;
+  readonly body: string;
+  readonly createdAt?: string;
+  readonly isSelf: boolean;
+}
+
 export interface QuestionModel {
   readonly id: string;
   readonly workspaceId: string;
@@ -280,6 +289,12 @@ export interface QuestionModel {
   readonly answer: string;
   readonly submittedAt?: string;
   readonly submittedNote: string;
+  readonly externalProvider?: string;
+  readonly externalTaskId?: string;
+  readonly externalCommentId?: string;
+  readonly externalCommentUrl?: string;
+  readonly externalReplies: readonly QuestionExternalReplyModel[];
+  readonly externalLastSyncedAt?: string;
   readonly askedByActorId: string;
   readonly answeredByActorId?: string;
   readonly answeredAt?: string;
@@ -610,9 +625,24 @@ export interface TrackerSyncSummaryModel {
   readonly drifted: number;
   readonly skipped: number;
   readonly errors: number;
+  readonly questionRepliesSynced: number;
   readonly startedAt: string;
   readonly completedAt: string;
   readonly items: readonly TrackerSyncItemOutcomeModel[];
+}
+
+export interface PublishQuestionCommentResultModel {
+  readonly question: QuestionModel;
+  readonly externalCommentId: string;
+  readonly externalTaskId: string;
+  readonly externalCommentUrl: string;
+}
+
+export interface SyncQuestionRepliesResultModel {
+  readonly checkedCount: number;
+  readonly updatedCount: number;
+  readonly newRepliesCount: number;
+  readonly questions: readonly QuestionModel[];
 }
 
 export interface TrackerProjectBindingModel {

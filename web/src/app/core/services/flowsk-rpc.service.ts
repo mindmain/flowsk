@@ -10,12 +10,15 @@ import {
   ProjectBindingModel,
   ProjectModel,
   PruneResourcesResult,
+  PublishQuestionCommentResultModel,
   PurgeArchivedResult,
   QuestionAnswerMode,
+  QuestionExternalReplyModel,
   QuestionModel,
   QuestionOptionModel,
   QuestionStatus,
   RuntimeBootstrapConfig,
+  SyncQuestionRepliesResultModel,
   TaskCommentModel,
   TaskKind,
   TaskModel,
@@ -143,6 +146,15 @@ export interface RawQuestionOptionDto {
   recommended?: boolean;
 }
 
+interface RawQuestionExternalReplyDto {
+  id?: string;
+  authorId?: string;
+  authorName?: string;
+  body?: string;
+  createdAt?: string;
+  isSelf?: boolean;
+}
+
 export interface RawQuestionDto {
   id?: string;
   workspaceId?: string;
@@ -163,6 +175,12 @@ export interface RawQuestionDto {
   answer?: string;
   submittedAt?: string;
   submittedNote?: string;
+  externalProvider?: string;
+  externalTaskId?: string;
+  externalCommentId?: string;
+  externalCommentUrl?: string;
+  externalReplies?: RawQuestionExternalReplyDto[];
+  externalLastSyncedAt?: string;
   askedByActorId?: string;
   answeredByActorId?: string;
   answeredAt?: string;
@@ -1154,15 +1172,21 @@ export class FlowskRpcService {
   getTrackerConnection(
     workspaceId: string,
     provider: TrackerProvider = 'TRACKER_PROVIDER_CLICKUP',
+    connectionId?: string,
   ): Observable<TrackerConnectionModel | null> {
-    return defer(() =>
-      this.http
-        .post<{ connection?: RawTrackerConnectionDto }>('/flowsk.tracker.v1.TrackerService/GetConnection', {
-          workspaceId: requireUuid('workspaceId', workspaceId),
-          provider,
-        })
-        .pipe(map((res) => (res.connection ? mapTrackerConnection(res.connection) : null))),
-    );
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', workspaceId),
+        provider,
+      };
+      const cid = optionalUuid('connectionId', connectionId);
+      if (cid) {
+        body['connectionId'] = cid;
+      }
+      return this.http
+        .post<{ connection?: RawTrackerConnectionDto }>('/flowsk.tracker.v1.TrackerService/GetConnection', body)
+        .pipe(map((res) => (res.connection ? mapTrackerConnection(res.connection) : null)));
+    });
   }
 
   listTrackerConnections(workspaceId: string): Observable<TrackerConnectionModel[]> {
@@ -1180,6 +1204,8 @@ export class FlowskRpcService {
 
   upsertTrackerConnection(params: {
     workspaceId: string;
+    connectionId?: string;
+    createNew?: boolean;
     provider?: TrackerProvider;
     displayName: string;
     apiToken?: string;
@@ -1190,60 +1216,78 @@ export class FlowskRpcService {
     enabled: boolean;
     pollIntervalSeconds: number;
   }): Observable<TrackerConnectionModel> {
-    return defer(() =>
-      this.http
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', params.workspaceId),
+        provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+        displayName: params.displayName.trim(),
+        apiToken: params.apiToken ?? '',
+        clearApiToken: Boolean(params.clearApiToken),
+        apiBaseUrl: params.apiBaseUrl?.trim() ?? '',
+        defaultTeamId: params.defaultTeamId?.trim() ?? '',
+        defaultTeamName: params.defaultTeamName?.trim() ?? '',
+        enabled: Boolean(params.enabled),
+        pollIntervalSeconds: Number(params.pollIntervalSeconds ?? 0),
+        createNew: Boolean(params.createNew),
+      };
+      const cid = optionalUuid('connectionId', params.connectionId);
+      if (cid) {
+        body['connectionId'] = cid;
+      }
+      return this.http
         .post<{ connection?: RawTrackerConnectionDto }>(
           '/flowsk.tracker.v1.TrackerService/UpsertConnection',
-          {
-            workspaceId: requireUuid('workspaceId', params.workspaceId),
-            provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
-            displayName: params.displayName.trim(),
-            apiToken: params.apiToken ?? '',
-            clearApiToken: Boolean(params.clearApiToken),
-            apiBaseUrl: params.apiBaseUrl?.trim() ?? '',
-            defaultTeamId: params.defaultTeamId?.trim() ?? '',
-            defaultTeamName: params.defaultTeamName?.trim() ?? '',
-            enabled: Boolean(params.enabled),
-            pollIntervalSeconds: Number(params.pollIntervalSeconds ?? 0),
-          },
+          body,
         )
-        .pipe(map((res) => mapTrackerConnection(res.connection))),
-    );
+        .pipe(map((res) => mapTrackerConnection(res.connection)));
+    });
   }
 
   deleteTrackerConnection(
     workspaceId: string,
     provider: TrackerProvider = 'TRACKER_PROVIDER_CLICKUP',
+    connectionId?: string,
   ): Observable<boolean> {
-    return defer(() =>
-      this.http
-        .post<{ deleted?: boolean }>('/flowsk.tracker.v1.TrackerService/DeleteConnection', {
-          workspaceId: requireUuid('workspaceId', workspaceId),
-          provider,
-        })
-        .pipe(map((res) => Boolean(res.deleted))),
-    );
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', workspaceId),
+        provider,
+      };
+      const cid = optionalUuid('connectionId', connectionId);
+      if (cid) {
+        body['connectionId'] = cid;
+      }
+      return this.http
+        .post<{ deleted?: boolean }>('/flowsk.tracker.v1.TrackerService/DeleteConnection', body)
+        .pipe(map((res) => Boolean(res.deleted)));
+    });
   }
 
   testTrackerConnection(params: {
     workspaceId: string;
+    connectionId?: string;
     provider?: TrackerProvider;
     apiToken?: string;
     apiBaseUrl?: string;
   }): Observable<TrackerTestResultModel> {
-    return defer(() =>
-      this.http
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', params.workspaceId),
+        provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+        apiToken: params.apiToken ?? '',
+        apiBaseUrl: params.apiBaseUrl?.trim() ?? '',
+      };
+      const cid = optionalUuid('connectionId', params.connectionId);
+      if (cid) {
+        body['connectionId'] = cid;
+      }
+      return this.http
         .post<{
           ok?: boolean;
           user?: RawTrackerUserDto;
           teams?: RawTrackerTeamDto[];
           connection?: RawTrackerConnectionDto;
-        }>('/flowsk.tracker.v1.TrackerService/TestConnection', {
-          workspaceId: requireUuid('workspaceId', params.workspaceId),
-          provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
-          apiToken: params.apiToken ?? '',
-          apiBaseUrl: params.apiBaseUrl?.trim() ?? '',
-        })
+        }>('/flowsk.tracker.v1.TrackerService/TestConnection', body)
         .pipe(
           map((res) => ({
             ok: Boolean(res.ok),
@@ -1251,32 +1295,38 @@ export class FlowskRpcService {
             teams: (res.teams ?? []).map(mapTrackerTeam),
             connection: res.connection ? mapTrackerConnection(res.connection) : undefined,
           })),
-        ),
-    );
+        );
+    });
   }
 
   discoverTrackerHierarchy(
     workspaceId: string,
     provider: TrackerProvider = 'TRACKER_PROVIDER_CLICKUP',
     teamId = '',
+    connectionId?: string,
   ): Observable<TrackerHierarchyModel> {
-    return defer(() =>
-      this.http
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', workspaceId),
+        provider,
+        teamId: teamId.trim(),
+      };
+      const cid = optionalUuid('connectionId', connectionId);
+      if (cid) {
+        body['connectionId'] = cid;
+      }
+      return this.http
         .post<{ hierarchy?: RawTrackerHierarchyDto }>(
           '/flowsk.tracker.v1.TrackerService/DiscoverHierarchy',
-          {
-            workspaceId: requireUuid('workspaceId', workspaceId),
-            provider,
-            teamId: teamId.trim(),
-          },
+          body,
         )
         .pipe(
           map((res) => ({
             user: mapTrackerUser(res.hierarchy?.user),
             teams: (res.hierarchy?.teams ?? []).map(mapTrackerTeam),
           })),
-        ),
-    );
+        );
+    });
   }
 
   listTrackerBindings(
@@ -1303,6 +1353,7 @@ export class FlowskRpcService {
   upsertTrackerBinding(params: {
     workspaceId: string;
     bindingId?: string;
+    connectionId?: string;
     projectId: string;
     provider?: TrackerProvider;
     externalTeamId: string;
@@ -1343,6 +1394,10 @@ export class FlowskRpcService {
       if (bid) {
         body['bindingId'] = bid;
       }
+      const cid = optionalUuid('connectionId', params.connectionId);
+      if (cid) {
+        body['connectionId'] = cid;
+      }
       return this.http
         .post<{ binding?: RawTrackerBindingDto }>(
           '/flowsk.tracker.v1.TrackerService/UpsertProjectBinding',
@@ -1365,6 +1420,7 @@ export class FlowskRpcService {
 
   triggerTrackerSync(params: {
     workspaceId: string;
+    connectionId?: string;
     provider?: TrackerProvider;
     projectId?: string;
     bindingId?: string;
@@ -1376,6 +1432,10 @@ export class FlowskRpcService {
         provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
         dryRun: Boolean(params.dryRun),
       };
+      const cid = optionalUuid('connectionId', params.connectionId);
+      if (cid) {
+        body['connectionId'] = cid;
+      }
       const pid = optionalUuid('projectId', params.projectId);
       if (pid) {
         body['projectId'] = pid;
@@ -1390,6 +1450,84 @@ export class FlowskRpcService {
           body,
         )
         .pipe(map((res) => mapTrackerSyncSummary(res.summary)));
+    });
+  }
+
+  publishQuestionComment(params: {
+    workspaceId: string;
+    questionId: string;
+    connectionId?: string;
+    externalTaskId?: string;
+    commentBody?: string;
+    notifyAll?: boolean;
+  }): Observable<PublishQuestionCommentResultModel> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', params.workspaceId),
+        questionId: requireUuid('questionId', params.questionId),
+        notifyAll: Boolean(params.notifyAll),
+      };
+      const cid = optionalUuid('connectionId', params.connectionId);
+      if (cid) {
+        body['connectionId'] = cid;
+      }
+      const extTaskId = params.externalTaskId?.trim();
+      if (extTaskId) {
+        body['externalTaskId'] = extTaskId;
+      }
+      if (params.commentBody !== undefined && params.commentBody.trim().length > 0) {
+        body['commentBody'] = params.commentBody;
+      }
+      return this.http
+        .post<{
+          question?: RawQuestionDto;
+          externalCommentId?: string;
+          externalTaskId?: string;
+          externalCommentUrl?: string;
+        }>('/flowsk.tracker.v1.TrackerService/PublishQuestionComment', body)
+        .pipe(
+          map((res) => ({
+            question: mapQuestionDto(res.question),
+            externalCommentId: res.externalCommentId ?? '',
+            externalTaskId: res.externalTaskId ?? '',
+            externalCommentUrl: res.externalCommentUrl ?? '',
+          })),
+        );
+    });
+  }
+
+  syncQuestionReplies(params: {
+    workspaceId: string;
+    projectId?: string;
+    questionId?: string;
+  }): Observable<SyncQuestionRepliesResultModel> {
+    return defer(() => {
+      const body: Record<string, unknown> = {
+        workspaceId: requireUuid('workspaceId', params.workspaceId),
+      };
+      const pid = optionalUuid('projectId', params.projectId);
+      if (pid) {
+        body['projectId'] = pid;
+      }
+      const qid = optionalUuid('questionId', params.questionId);
+      if (qid) {
+        body['questionId'] = qid;
+      }
+      return this.http
+        .post<{
+          checkedCount?: number;
+          updatedCount?: number;
+          newRepliesCount?: number;
+          questions?: RawQuestionDto[];
+        }>('/flowsk.tracker.v1.TrackerService/SyncQuestionReplies', body)
+        .pipe(
+          map((res) => ({
+            checkedCount: Number(res.checkedCount ?? 0),
+            updatedCount: Number(res.updatedCount ?? 0),
+            newRepliesCount: Number(res.newRepliesCount ?? 0),
+            questions: (res.questions ?? []).map(mapQuestionDto),
+          })),
+        );
     });
   }
 }
@@ -1629,6 +1767,16 @@ export function mapQuestionDto(raw?: RawQuestionDto): QuestionModel {
     }));
   const rankNum = Number(raw?.priorityRank ?? 0);
   const priorityRank = Number.isFinite(rankNum) ? Math.min(Math.max(Math.trunc(rankNum), 0), 4) : 0;
+  const externalReplies: QuestionExternalReplyModel[] = (raw?.externalReplies ?? [])
+    .filter((r): r is RawQuestionExternalReplyDto => Boolean(r))
+    .map((r) => ({
+      id: (r.id ?? '').trim(),
+      authorId: (r.authorId ?? '').trim(),
+      authorName: (r.authorName ?? '').trim(),
+      body: r.body ?? '',
+      createdAt: r.createdAt || undefined,
+      isSelf: Boolean(r.isSelf),
+    }));
 
   return {
     id: raw?.id ?? '',
@@ -1650,6 +1798,12 @@ export function mapQuestionDto(raw?: RawQuestionDto): QuestionModel {
     answer: raw?.answer ?? '',
     submittedAt: raw?.submittedAt || undefined,
     submittedNote: raw?.submittedNote ?? '',
+    externalProvider: raw?.externalProvider || undefined,
+    externalTaskId: raw?.externalTaskId || undefined,
+    externalCommentId: raw?.externalCommentId || undefined,
+    externalCommentUrl: raw?.externalCommentUrl || undefined,
+    externalReplies,
+    externalLastSyncedAt: raw?.externalLastSyncedAt || undefined,
     askedByActorId: raw?.askedByActorId ?? '',
     answeredByActorId: raw?.answeredByActorId || undefined,
     answeredAt: raw?.answeredAt || undefined,
@@ -1796,6 +1950,7 @@ interface RawTrackerSyncSummaryDto {
   drifted?: number;
   skipped?: number;
   errors?: number;
+  questionRepliesSynced?: number;
   startedAt?: string;
   completedAt?: string;
   items?: RawTrackerSyncItemOutcomeDto[];
@@ -1914,6 +2069,7 @@ function mapTrackerSyncSummary(raw?: RawTrackerSyncSummaryDto): TrackerSyncSumma
     drifted: Number(raw?.drifted ?? 0),
     skipped: Number(raw?.skipped ?? 0),
     errors: Number(raw?.errors ?? 0),
+    questionRepliesSynced: Number(raw?.questionRepliesSynced ?? 0),
     startedAt: raw?.startedAt ?? '',
     completedAt: raw?.completedAt ?? '',
     items: (raw?.items ?? []).map(mapTrackerSyncOutcome),

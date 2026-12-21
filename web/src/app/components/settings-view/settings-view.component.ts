@@ -11,6 +11,7 @@ import { FormsModule } from '@angular/forms';
 import {
   CANONICAL_STATUS_COLUMNS,
   TaskStatus,
+  TrackerConnectionModel,
   TrackerExternalFolderModel,
   TrackerExternalListModel,
   TrackerExternalSpaceModel,
@@ -89,166 +90,280 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
           </div>
         }
 
-        <!-- Section 1: ClickUp Connection -->
+        <!-- Section 1: ClickUp Connections (Multi-Account) -->
         <section class="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/50 p-5 space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 class="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-                <span>ClickUp Connection</span>
-                @if (store.trackerConnection()?.hasApiToken) {
-                  <span class="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300">
-                    Token set · {{ store.trackerConnection()?.apiTokenHint }}
-                  </span>
-                } @else {
-                  <span class="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
-                    Not configured
-                  </span>
-                }
+                <span>ClickUp Connections</span>
+                <span class="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                  {{ clickUpConnections().length }} account{{ clickUpConnections().length === 1 ? '' : 's' }}
+                </span>
               </h2>
               <p class="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-                Generate a Personal API Token in <span class="font-medium text-zinc-700 dark:text-zinc-300">ClickUp → Settings → Apps → API Token</span>
-                (any Workspace Member can generate one without Owner/Admin privileges). Tokens are write-only and never returned over RPC or stored in browser storage.
+                Add one or more Personal API Tokens (<span class="font-medium text-zinc-700 dark:text-zinc-300">ClickUp → Settings → Apps → API Token</span>)
+                and assign each Flowsk project to the matching ClickUp account. Tokens are write-only and never returned over RPC or stored in browser storage.
               </p>
             </div>
 
-            <label class="inline-flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                [ngModel]="connEnabled()"
-                (ngModelChange)="connEnabled.set($event)"
-                class="rounded border-zinc-300 dark:border-zinc-700"
-              />
-              <span>Enabled</span>
-            </label>
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                Personal API Token (write-only)
-              </label>
-              <div class="flex items-center gap-2">
-                <input
-                  type="password"
-                  autocomplete="off"
-                  [ngModel]="tokenDraft()"
-                  (ngModelChange)="tokenDraft.set($event)"
-                  [placeholder]="store.trackerConnection()?.hasApiToken ? 'Enter new token to replace existing pk_...' : 'pk_...'"
-                  class="flex-1 px-3 py-1.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400"
-                />
-                @if (store.trackerConnection()?.hasApiToken) {
-                  <button
-                    type="button"
-                    (click)="clearStoredToken()"
-                    [disabled]="store.trackerSaving()"
-                    class="px-2.5 py-1.5 rounded-md border border-rose-500/40 text-rose-600 dark:text-rose-300 text-xs hover:bg-rose-500/10 disabled:opacity-50"
-                  >
-                    Clear Token
-                  </button>
-                }
-              </div>
-            </div>
-
-            <div>
-              <label class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                Background Polling Cadence
-              </label>
-              <select
-                [ngModel]="pollIntervalDraft()"
-                (ngModelChange)="pollIntervalDraft.set(+$event)"
-                class="w-full px-3 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
-              >
-                @for (opt of effectivePollOptions(); track opt.seconds) {
-                  <option [ngValue]="opt.seconds">{{ opt.label }}</option>
-                }
-              </select>
-            </div>
-          </div>
-
-          <div>
             <button
               type="button"
-              (click)="showAdvancedBaseUrl.set(!showAdvancedBaseUrl())"
-              class="text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 underline"
+              (click)="openAddConnection()"
+              [disabled]="store.trackerSaving()"
+              class="px-3 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium hover:opacity-90 disabled:opacity-50"
             >
-              {{ showAdvancedBaseUrl() ? 'Hide' : 'Show' }} Advanced API Base URL Override
+              + Add ClickUp Connection
             </button>
+          </div>
 
-            @if (showAdvancedBaseUrl()) {
-              <div class="mt-2 grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <label class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                    Custom API Base URL (optional; http/https)
-                  </label>
-                  <input
-                    type="url"
-                    [ngModel]="baseUrlDraft()"
-                    (ngModelChange)="baseUrlDraft.set($event)"
-                    placeholder="https://api.clickup.com/api/v2"
-                    class="w-full px-3 py-1.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
-                  />
+          <!-- Saved Connection Cards -->
+          @if (clickUpConnections().length > 0) {
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              @for (conn of clickUpConnections(); track conn.id) {
+                <div
+                  class="p-3.5 rounded-lg border bg-white dark:bg-zinc-950/60 space-y-2.5"
+                  [class]="
+                    editingConnectionId() === conn.id
+                      ? 'border-sky-500/60 ring-1 ring-sky-500/20'
+                      : 'border-zinc-200 dark:border-zinc-800'
+                  "
+                >
+                  <div class="flex flex-wrap items-start justify-between gap-2">
+                    <div class="min-w-0 space-y-1">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                          {{ conn.displayName || 'ClickUp' }}
+                        </span>
+                        <span
+                          class="text-[10px] font-mono px-1.5 py-0.5 rounded border"
+                          [class]="
+                            conn.enabled
+                              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : 'border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 text-zinc-500'
+                          "
+                        >
+                          {{ conn.enabled ? 'Enabled' : 'Disabled' }}
+                        </span>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                        @if (conn.hasApiToken) {
+                          <span class="text-emerald-600 dark:text-emerald-400">{{ conn.apiTokenHint }}</span>
+                        } @else {
+                          <span class="text-amber-600 dark:text-amber-400">No token</span>
+                        }
+                        <span>·</span>
+                        <span>{{ formatPollLabel(conn.pollIntervalSeconds) }}</span>
+                        <span>·</span>
+                        <span>{{ boundProjectCount(conn.id) }} project{{ boundProjectCount(conn.id) === 1 ? '' : 's' }}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  @if (conn.lastTestedAt || conn.lastError) {
+                    <div class="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      @if (conn.lastTestedAt) {
+                        <span>Tested {{ formatTimestamp(conn.lastTestedAt) }}</span>
+                      }
+                      @if (conn.lastError) {
+                        <span class="text-rose-500" [class.ml-1]="conn.lastTestedAt">· {{ conn.lastError }}</span>
+                      }
+                    </div>
+                  }
+
+                  <div class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-zinc-200/70 dark:border-zinc-800/70">
+                    <button
+                      type="button"
+                      (click)="editConnection(conn)"
+                      class="px-2.5 py-1 rounded border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      (click)="testConnectionById(conn.id)"
+                      [disabled]="store.trackerTesting() || !conn.hasApiToken"
+                      class="px-2.5 py-1 rounded border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      Test
+                    </button>
+                    <button
+                      type="button"
+                      (click)="discoverListsForConnection(conn.id)"
+                      [disabled]="store.trackerDiscovering() || !conn.hasApiToken"
+                      class="px-2.5 py-1 rounded border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      Discover Lists
+                    </button>
+                    <button
+                      type="button"
+                      (click)="deleteConnectionById(conn.id)"
+                      [disabled]="store.trackerSaving()"
+                      class="px-2.5 py-1 rounded border border-rose-500/40 text-[11px] text-rose-600 dark:text-rose-300 hover:bg-rose-500/10 disabled:opacity-50 ml-auto"
+                    >
+                      Delete
+                    </button>
+                  </div>
                 </div>
+              }
+            </div>
+          }
+
+          <!-- Inline Add / Edit Connection Form -->
+          @if (connFormOpen() || clickUpConnections().length === 0) {
+            <div class="p-4 rounded-lg bg-zinc-50/80 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                  {{
+                    editingConnectionId()
+                      ? 'Edit ClickUp Connection'
+                      : 'Add ClickUp Connection'
+                  }}
+                </span>
+                <label class="inline-flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    [ngModel]="connEnabled()"
+                    (ngModelChange)="connEnabled.set($event)"
+                    class="rounded border-zinc-300 dark:border-zinc-700"
+                  />
+                  <span>Enabled</span>
+                </label>
+              </div>
+
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>
                   <label class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                    Connection Display Label
+                    Connection Display Name
                   </label>
                   <input
                     type="text"
                     [ngModel]="displayNameDraft()"
                     (ngModelChange)="displayNameDraft.set($event)"
-                    placeholder="ClickUp"
-                    class="w-full px-3 py-1.5 rounded-md text-xs bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
+                    placeholder="e.g., Client A ClickUp"
+                    class="w-full px-3 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400"
                   />
                 </div>
-              </div>
-            }
-          </div>
 
-          <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-zinc-200/70 dark:border-zinc-800/70">
-            <div class="text-[11px] text-zinc-500 dark:text-zinc-400 space-y-0.5">
-              @if (store.trackerTestResult(); as tr) {
-                <div class="text-emerald-600 dark:text-emerald-400 font-medium">
-                  Verified account: {{ tr.user.username || tr.user.email || tr.user.id }} · {{ tr.teams.length }} workspace(s)
-                </div>
-              } @else if (store.trackerConnection()?.lastTestedAt; as testedAt) {
                 <div>
-                  Last tested {{ formatTimestamp(testedAt) }}
-                  @if (store.trackerConnection()?.lastError; as lastErr) {
-                    <span class="text-rose-500 ml-1">· {{ lastErr }}</span>
-                  }
+                  <label class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                    Personal API Token (write-only)
+                  </label>
+                  <div class="flex items-center gap-2">
+                    <input
+                      type="password"
+                      autocomplete="off"
+                      [ngModel]="tokenDraft()"
+                      (ngModelChange)="tokenDraft.set($event)"
+                      [placeholder]="editingConnection()?.hasApiToken ? 'Enter new token to replace existing pk_...' : 'pk_...'"
+                      class="flex-1 min-w-0 px-3 py-1.5 rounded-md text-xs font-mono bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400"
+                    />
+                    @if (editingConnection()?.hasApiToken) {
+                      <button
+                        type="button"
+                        (click)="clearStoredToken()"
+                        [disabled]="store.trackerSaving()"
+                        class="px-2.5 py-1.5 rounded-md border border-rose-500/40 text-rose-600 dark:text-rose-300 text-xs hover:bg-rose-500/10 disabled:opacity-50 shrink-0"
+                      >
+                        Clear
+                      </button>
+                    }
+                  </div>
                 </div>
-              }
-            </div>
 
-            <div class="flex flex-wrap items-center gap-2">
-              @if (store.trackerConnection()) {
+                <div>
+                  <label class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                    Background Polling Cadence
+                  </label>
+                  <select
+                    [ngModel]="pollIntervalDraft()"
+                    (ngModelChange)="pollIntervalDraft.set(+$event)"
+                    class="w-full px-3 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
+                  >
+                    @for (opt of effectivePollOptions(); track opt.seconds) {
+                      <option [ngValue]="opt.seconds">{{ opt.label }}</option>
+                    }
+                  </select>
+                </div>
+              </div>
+
+              <div>
                 <button
                   type="button"
-                  (click)="disconnectClickUp()"
-                  [disabled]="store.trackerSaving()"
-                  class="px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                  (click)="showAdvancedBaseUrl.set(!showAdvancedBaseUrl())"
+                  class="text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 underline"
                 >
-                  Disconnect
+                  {{ showAdvancedBaseUrl() ? 'Hide' : 'Show' }} Advanced API Base URL Override
                 </button>
-              }
-              <button
-                type="button"
-                (click)="testConnection()"
-                [disabled]="store.trackerTesting() || (!tokenDraft().trim() && !store.trackerConnection()?.hasApiToken)"
-                class="px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
-              >
-                {{ store.trackerTesting() ? 'Testing...' : 'Test Connection' }}
-              </button>
-              <button
-                type="button"
-                (click)="saveConnection()"
-                [disabled]="store.trackerSaving()"
-                class="px-3.5 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium hover:opacity-90 disabled:opacity-50"
-              >
-                {{ store.trackerSaving() ? 'Saving...' : 'Save Settings' }}
-              </button>
+
+                @if (showAdvancedBaseUrl()) {
+                  <div class="mt-2 max-w-md">
+                    <label class="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                      Custom API Base URL (optional; http/https)
+                    </label>
+                    <input
+                      type="url"
+                      [ngModel]="baseUrlDraft()"
+                      (ngModelChange)="baseUrlDraft.set($event)"
+                      placeholder="https://api.clickup.com/api/v2"
+                      class="w-full px-3 py-1.5 rounded-md text-xs font-mono bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                }
+              </div>
+
+              <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-zinc-200/70 dark:border-zinc-800/70">
+                <div class="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  @if (store.trackerTestResult(); as tr) {
+                    <span class="text-emerald-600 dark:text-emerald-400 font-medium">
+                      Verified account: {{ tr.user.username || tr.user.email || tr.user.id }} · {{ tr.teams.length }} workspace(s)
+                    </span>
+                  } @else if (editingConnection()?.lastTestedAt; as testedAt) {
+                    <span>
+                      Last tested {{ formatTimestamp(testedAt) }}
+                      @if (editingConnection()?.lastError; as lastErr) {
+                        <span class="text-rose-500 ml-1">· {{ lastErr }}</span>
+                      }
+                    </span>
+                  }
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  @if (clickUpConnections().length > 0) {
+                    <button
+                      type="button"
+                      (click)="cancelConnectionForm()"
+                      [disabled]="store.trackerSaving()"
+                      class="px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  }
+                  <button
+                    type="button"
+                    (click)="testConnection()"
+                    [disabled]="store.trackerTesting() || (!tokenDraft().trim() && !editingConnection()?.hasApiToken)"
+                    class="px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {{ store.trackerTesting() ? 'Testing...' : 'Test Connection' }}
+                  </button>
+                  <button
+                    type="button"
+                    (click)="saveConnection()"
+                    [disabled]="store.trackerSaving() || !displayNameDraft().trim()"
+                    class="px-3.5 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium hover:opacity-90 disabled:opacity-50"
+                  >
+                    {{
+                      store.trackerSaving()
+                        ? 'Saving...'
+                        : editingConnectionId()
+                          ? 'Save Connection'
+                          : 'Create Connection'
+                    }}
+                  </button>
+                </div>
+              </div>
             </div>
-          </div>
+          }
         </section>
 
         <!-- Section 2: Project Bindings & Status Mapping -->
@@ -268,10 +383,18 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
               <button
                 type="button"
                 (click)="discoverLists()"
-                [disabled]="store.trackerDiscovering() || !store.trackerConnection()?.hasApiToken"
+                [disabled]="store.trackerDiscovering() || !selectedBindingConnection()?.hasApiToken"
                 class="px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
               >
                 {{ store.trackerDiscovering() ? 'Discovering...' : 'Discover ClickUp Lists' }}
+              </button>
+              <button
+                type="button"
+                (click)="syncReplies()"
+                [disabled]="store.trackerSyncingReplies() || !hasEnabledBindings()"
+                class="px-3 py-1.5 rounded-md border border-sky-500/40 text-sky-700 dark:text-sky-300 text-xs font-medium hover:bg-sky-500/10 disabled:opacity-50"
+              >
+                {{ store.trackerSyncingReplies() ? 'Checking Replies...' : 'Sync Replies' }}
               </button>
               <button
                 type="button"
@@ -312,6 +435,24 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
                   <option value="">Select Flowsk project...</option>
                   @for (p of store.visibleProjects(); track p.id) {
                     <option [value]="p.id">{{ p.keyPrefix }} · {{ p.name }}</option>
+                  }
+                </select>
+              </div>
+
+              <div>
+                <label class="block text-[11px] text-zinc-500 mb-1">ClickUp Connection</label>
+                <select
+                  [ngModel]="selectedConnectionId()"
+                  (ngModelChange)="onConnectionChange($event)"
+                  class="w-full px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
+                >
+                  @if (clickUpConnections().length === 0) {
+                    <option value="">Add a ClickUp connection above...</option>
+                  }
+                  @for (conn of clickUpConnections(); track conn.id) {
+                    <option [value]="conn.id">
+                      {{ conn.displayName || 'ClickUp' }}{{ conn.apiTokenHint ? ' (' + conn.apiTokenHint + ')' : '' }}
+                    </option>
                   }
                 </select>
               </div>
@@ -503,7 +644,7 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
               <button
                 type="button"
                 (click)="saveBinding()"
-                [disabled]="store.trackerSaving() || !selectedProjectId() || !selectedListId().trim() || !store.trackerConnection()"
+                [disabled]="store.trackerSaving() || !selectedProjectId() || !selectedListId().trim() || !selectedBindingConnection()"
                 class="px-3.5 py-1.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-zinc-50 dark:text-zinc-950 text-xs font-medium hover:opacity-90 disabled:opacity-50"
               >
                 {{ editingBindingId() ? 'Update Binding' : 'Save Project Binding' }}
@@ -528,6 +669,9 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
                       <span class="text-zinc-400">⇄</span>
                       <span class="font-mono text-zinc-700 dark:text-zinc-300">
                         {{ b.externalListName || b.externalListId }}
+                      </span>
+                      <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/10 border border-indigo-500/30 text-indigo-700 dark:text-indigo-300">
+                        {{ connectionLabel(b.connectionId) }}
                       </span>
                       <span
                         class="text-[10px] font-mono px-1.5 py-0.5 rounded border"
@@ -622,6 +766,9 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
                   <span class="text-sky-600 dark:text-sky-400">updated: {{ sum.updated }}</span>
                   <span class="text-indigo-600 dark:text-indigo-400">pushed: {{ sum.pushed }}</span>
                   <span class="text-amber-600 dark:text-amber-400">drifted: {{ sum.drifted }}</span>
+                  @if (sum.questionRepliesSynced > 0) {
+                    <span class="text-teal-600 dark:text-teal-400">replies: {{ sum.questionRepliesSynced }}</span>
+                  }
                   <span>skipped: {{ sum.skipped }}</span>
                   @if (sum.errors > 0) {
                     <span class="text-rose-600 dark:text-rose-400">errors: {{ sum.errors }}</span>
@@ -674,6 +821,9 @@ export class SettingsViewComponent {
   protected readonly isSafeHttpUrl = isSafeHttpUrl;
 
   // Connection form state (tokenDraft never enters browser storage and resets right after save)
+  readonly connFormOpen = signal<boolean>(false);
+  readonly editingConnectionId = signal<string | null>(null);
+  readonly creatingNewConnection = signal<boolean>(false);
   readonly tokenDraft = signal<string>('');
   readonly baseUrlDraft = signal<string>('');
   readonly displayNameDraft = signal<string>('ClickUp');
@@ -683,6 +833,7 @@ export class SettingsViewComponent {
 
   // Project binding form state
   readonly editingBindingId = signal<string | null>(null);
+  readonly selectedConnectionId = signal<string>('');
   readonly selectedProjectId = signal<string>('');
   readonly selectedTeamId = signal<string>('');
   readonly selectedSpaceId = signal<string>('');
@@ -697,6 +848,31 @@ export class SettingsViewComponent {
   readonly bindingEnabled = signal<boolean>(true);
   readonly pullMapDraft = signal<Record<string, string>>({});
   readonly pushMapDraft = signal<Record<string, string>>({});
+
+  readonly clickUpConnections = computed<readonly TrackerConnectionModel[]>(() =>
+    this.store.trackerConnections().filter((c) => c.provider === 'TRACKER_PROVIDER_CLICKUP'),
+  );
+
+  readonly editingConnection = computed<TrackerConnectionModel | null>(() => {
+    const id = this.editingConnectionId();
+    if (!id) {
+      return null;
+    }
+    return this.clickUpConnections().find((c) => c.id === id) ?? null;
+  });
+
+  readonly selectedBindingConnection = computed<TrackerConnectionModel | null>(() => {
+    const id = this.selectedConnectionId();
+    const all = this.clickUpConnections();
+    if (!id) {
+      return all[0] ?? null;
+    }
+    return all.find((c) => c.id === id) ?? all[0] ?? null;
+  });
+
+  readonly hasEnabledBindings = computed<boolean>(() =>
+    this.store.trackerBindings().some((b) => b.enabled),
+  );
 
   readonly effectivePollOptions = computed<readonly PollIntervalOption[]>(() => {
     const current = this.pollIntervalDraft();
@@ -764,21 +940,24 @@ export class SettingsViewComponent {
 
   constructor() {
     effect(() => {
-      const conn = this.store.trackerConnection();
-      if (conn) {
-        this.displayNameDraft.set(conn.displayName || 'ClickUp');
-        this.baseUrlDraft.set(conn.apiBaseUrl || '');
-        this.pollIntervalDraft.set(conn.pollIntervalSeconds ?? 0);
-        this.connEnabled.set(conn.enabled);
-        if (conn.apiBaseUrl) {
-          this.showAdvancedBaseUrl.set(true);
-        }
-      } else {
-        this.displayNameDraft.set('ClickUp');
-        this.baseUrlDraft.set('');
-        this.pollIntervalDraft.set(0);
-        this.connEnabled.set(true);
-        this.showAdvancedBaseUrl.set(false);
+      const conns = this.clickUpConnections();
+      const current = this.selectedConnectionId();
+      if (current && !conns.some((c) => c.id === current)) {
+        this.selectedConnectionId.set(conns[0]?.id ?? '');
+        return;
+      }
+      if (!current && conns.length > 0) {
+        this.selectedConnectionId.set(conns[0].id);
+      }
+    });
+
+    effect(() => {
+      const editId = this.editingConnectionId();
+      if (editId && !this.clickUpConnections().some((c) => c.id === editId)) {
+        this.editingConnectionId.set(null);
+        this.creatingNewConnection.set(false);
+        this.connFormOpen.set(false);
+        this.tokenDraft.set('');
       }
     });
 
@@ -799,28 +978,76 @@ export class SettingsViewComponent {
     });
   }
 
+  openAddConnection(): void {
+    this.editingConnectionId.set(null);
+    this.creatingNewConnection.set(true);
+    this.tokenDraft.set('');
+    this.displayNameDraft.set('');
+    this.baseUrlDraft.set('');
+    this.pollIntervalDraft.set(0);
+    this.connEnabled.set(true);
+    this.showAdvancedBaseUrl.set(false);
+    this.connFormOpen.set(true);
+  }
+
+  editConnection(conn: TrackerConnectionModel): void {
+    this.editingConnectionId.set(conn.id);
+    this.creatingNewConnection.set(false);
+    this.tokenDraft.set('');
+    this.displayNameDraft.set(conn.displayName || 'ClickUp');
+    this.baseUrlDraft.set(conn.apiBaseUrl || '');
+    this.pollIntervalDraft.set(conn.pollIntervalSeconds ?? 0);
+    this.connEnabled.set(conn.enabled);
+    this.showAdvancedBaseUrl.set(Boolean(conn.apiBaseUrl));
+    this.connFormOpen.set(true);
+  }
+
+  cancelConnectionForm(): void {
+    this.connFormOpen.set(false);
+    this.editingConnectionId.set(null);
+    this.creatingNewConnection.set(false);
+    this.tokenDraft.set('');
+  }
+
   saveConnection(): void {
+    const displayName = this.displayNameDraft().trim();
+    if (!displayName) {
+      return;
+    }
+    const editId = this.editingConnectionId();
+    const isCreate = !editId && (this.creatingNewConnection() || this.clickUpConnections().length > 0);
     this.store.saveTrackerConnection({
       payload: {
+        connectionId: editId ?? undefined,
+        createNew: isCreate || undefined,
         provider: 'TRACKER_PROVIDER_CLICKUP',
-        displayName: this.displayNameDraft().trim() || 'ClickUp',
+        displayName,
         apiToken: this.tokenDraft().trim(),
         apiBaseUrl: this.baseUrlDraft().trim(),
         enabled: this.connEnabled(),
         pollIntervalSeconds: this.pollIntervalDraft(),
       },
-      onSuccess: () => {
+      onSuccess: (saved) => {
         // Immediately wipe write-only token from component memory.
         this.tokenDraft.set('');
+        this.selectedConnectionId.set(saved.id);
+        this.connFormOpen.set(false);
+        this.editingConnectionId.set(null);
+        this.creatingNewConnection.set(false);
       },
     });
   }
 
   clearStoredToken(): void {
+    const editConn = this.editingConnection();
+    if (!editConn) {
+      return;
+    }
     this.store.saveTrackerConnection({
       payload: {
+        connectionId: editConn.id,
         provider: 'TRACKER_PROVIDER_CLICKUP',
-        displayName: this.displayNameDraft().trim() || 'ClickUp',
+        displayName: this.displayNameDraft().trim() || editConn.displayName || 'ClickUp',
         clearApiToken: true,
         apiBaseUrl: this.baseUrlDraft().trim(),
         enabled: this.connEnabled(),
@@ -832,22 +1059,29 @@ export class SettingsViewComponent {
     });
   }
 
-  disconnectClickUp(): void {
+  deleteConnectionById(connectionId: string): void {
     this.store.deleteTrackerConnection({
-      payload: { provider: 'TRACKER_PROVIDER_CLICKUP' },
+      payload: { provider: 'TRACKER_PROVIDER_CLICKUP', connectionId },
       onSuccess: () => {
-        this.tokenDraft.set('');
-        this.resetBindingForm();
+        if (this.editingConnectionId() === connectionId) {
+          this.cancelConnectionForm();
+        }
+        if (this.selectedConnectionId() === connectionId) {
+          this.selectedConnectionId.set('');
+          this.resetBindingForm();
+        }
       },
     });
   }
 
   testConnection(): void {
+    const editConn = this.editingConnection();
     const token = this.tokenDraft().trim();
     const baseUrl = this.baseUrlDraft().trim();
-    const savedBaseUrl = (this.store.trackerConnection()?.apiBaseUrl ?? '').trim();
+    const savedBaseUrl = (editConn?.apiBaseUrl ?? '').trim();
     this.store.testTrackerConnection({
       payload: {
+        connectionId: editConn?.id,
         provider: 'TRACKER_PROVIDER_CLICKUP',
         apiToken: token,
         apiBaseUrl: !token && baseUrl === savedBaseUrl ? undefined : baseUrl,
@@ -855,15 +1089,57 @@ export class SettingsViewComponent {
     });
   }
 
+  testConnectionById(connectionId: string): void {
+    this.store.testTrackerConnection({
+      payload: {
+        connectionId,
+        provider: 'TRACKER_PROVIDER_CLICKUP',
+      },
+    });
+  }
+
   discoverLists(): void {
+    const connId = this.selectedBindingConnection()?.id;
+    if (!connId) {
+      return;
+    }
+    this.discoverListsForConnection(connId);
+  }
+
+  discoverListsForConnection(connectionId: string): void {
+    this.selectedConnectionId.set(connectionId);
     this.store.discoverTrackerHierarchy({
-      payload: {},
+      payload: { connectionId },
       onSuccess: (hier) => {
         if (!this.editingBindingId() && !this.selectedTeamId() && hier.teams.length > 0) {
           this.onTeamChange(hier.teams[0].id);
         }
       },
     });
+  }
+
+  onConnectionChange(connectionId: string): void {
+    this.selectedConnectionId.set(connectionId);
+    this.selectedTeamId.set('');
+    this.selectedSpaceId.set('');
+    this.selectedSpaceName.set('');
+    this.selectedFolderKey.set('__folderless__');
+    this.selectedFolderName.set('');
+    this.selectedListId.set('');
+    this.selectedListName.set('');
+    this.pullMapDraft.set({});
+    this.pushMapDraft.set({});
+    const conn = this.clickUpConnections().find((c) => c.id === connectionId);
+    if (conn?.hasApiToken) {
+      this.store.discoverTrackerHierarchy({
+        payload: { connectionId },
+        onSuccess: (hier) => {
+          if (hier.teams.length > 0) {
+            this.onTeamChange(hier.teams[0].id);
+          }
+        },
+      });
+    }
   }
 
   onTeamChange(teamId: string): void {
@@ -975,6 +1251,7 @@ export class SettingsViewComponent {
     this.store.saveTrackerBinding({
       payload: {
         bindingId: this.editingBindingId() ?? undefined,
+        connectionId: this.selectedBindingConnection()?.id,
         projectId: pid,
         externalTeamId: this.selectedTeamId(),
         externalSpaceId: this.selectedSpaceId(),
@@ -1000,6 +1277,7 @@ export class SettingsViewComponent {
 
   editBinding(b: TrackerProjectBindingModel): void {
     this.editingBindingId.set(b.id);
+    this.selectedConnectionId.set(b.connectionId);
     this.selectedProjectId.set(b.projectId);
     this.selectedTeamId.set(b.externalTeamId);
     this.selectedSpaceId.set(b.externalSpaceId);
@@ -1046,6 +1324,12 @@ export class SettingsViewComponent {
     });
   }
 
+  syncReplies(): void {
+    this.store.syncClickUpQuestionReplies({
+      payload: {},
+    });
+  }
+
   removeBinding(bindingId: string): void {
     this.store.deleteTrackerBinding({
       payload: { bindingId },
@@ -1055,6 +1339,26 @@ export class SettingsViewComponent {
         }
       },
     });
+  }
+
+  connectionLabel(connectionId: string): string {
+    const match = this.clickUpConnections().find((c) => c.id === connectionId);
+    return match ? match.displayName || 'ClickUp' : 'ClickUp';
+  }
+
+  boundProjectCount(connectionId: string): number {
+    return this.store.trackerBindings().filter((b) => b.connectionId === connectionId).length;
+  }
+
+  formatPollLabel(seconds: number): string {
+    if (!seconds || seconds <= 0) {
+      return 'Manual only';
+    }
+    const preset = POLL_INTERVAL_OPTIONS.find((opt) => opt.seconds === seconds);
+    if (preset) {
+      return preset.label.replace(/^Every\s+/i, 'Poll ');
+    }
+    return `Poll ${seconds}s`;
   }
 
   projectLabel(projectId: string): string {
