@@ -24,16 +24,19 @@ import (
 	"github.com/mindmain/flowsk/internal/adapter/db/sqlite"
 	"github.com/mindmain/flowsk/internal/adapter/mdstore"
 	"github.com/mindmain/flowsk/internal/adapter/volume"
+	"github.com/mindmain/flowsk/internal/adapter/webhookhttp"
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
+	"github.com/mindmain/flowsk/internal/domain/webhook"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 	"github.com/mindmain/flowsk/internal/language"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/languagehandler"
@@ -50,16 +53,20 @@ type localEngine struct {
 	taskRepo      task.Repository
 	questionRepo  question.Repository
 	trackerRepo   tracker.Repository
+	webhookRepo   webhook.Repository
 	auditRepo     audit.Repository
 
-	workspaceSvc    workspace.Service
-	projectSvc      project.Service
-	objectiveSvc    objective.Service
-	taskSvc         task.Service
-	questionSvc     question.Service
-	trackerRegistry *tracker.Registry
-	trackerSvc      tracker.Service
-	auditSvc        audit.Service
+	workspaceSvc      workspace.Service
+	projectSvc        project.Service
+	objectiveSvc      objective.Service
+	taskSvc           task.Service
+	questionSvc       question.Service
+	trackerRegistry   *tracker.Registry
+	trackerSvc        tracker.Service
+	webhookSvc        webhook.Service
+	webhookDispatcher *webhook.Dispatcher
+	webhookOutboxHook *webhook.OutboxHook
+	auditSvc          audit.Service
 	codeMode     *codemode.Engine
 	guideProv    language.GuideProvider
 	mdStore      *mdstore.FileStore
@@ -218,6 +225,7 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 	taskRepo := adapter.TaskRepository()
 	qRepo := adapter.QuestionRepository()
 	trkRepo := adapter.TrackerRepository()
+	whRepo := adapter.WebhookRepository()
 	auditRepo := adapter.AuditRepository()
 
 	keyAlloc := task.KeyAllocatorFunc(func(allocCtx context.Context, scope tx.Scope, wsID, projID uuid.UUID) (string, error) {
@@ -245,25 +253,48 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 	trkLocks := tracker.NewBindingLocks()
 	trkRegistry := tracker.NewRegistry(clickup.NewClient(clickup.Config{}))
 	trkSvc := tracker.NewService(trkRepo, taskSvc, projSvc, txMgr, trkRegistry).WithBindingLocks(trkLocks).WithQuestionService(qSvc)
+	whPoster := webhookhttp.NewPoster(nil)
+	whSvc := webhook.NewService(whRepo, txMgr, whPoster, instanceID)
+	whDispatcher := webhook.NewDispatcher(whRepo, whPoster, webhook.DispatcherConfig{})
+	// Standalone CLI / stdio MCP processes do not run a long-lived background loop,
+	// so drain newly enqueued deliveries within a bounded 5s post-commit window.
+	// Server mode (`flowsk serve` / `flowsk ui`) swaps this to non-blocking Wake().
+	whOutboxHook := webhook.NewOutboxHook(whRepo, instanceID, func(_ int) {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = whDispatcher.DispatchOnce(drainCtx)
+	})
+	whSvc.SetWakeCallback(func() {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = whDispatcher.DispatchOnce(drainCtx)
+	})
+	if setter, ok := adapter.(db.CommitHookSetter); ok {
+		setter.SetCommitHook(whOutboxHook)
+	}
 
 	eng := &localEngine{
-		adapter:       adapter,
-		instanceID:    instanceID,
-		workspaceRepo: wsRepo,
-		projectRepo:   projRepo,
-		objectiveRepo: objRepo,
-		taskRepo:      taskRepo,
-		questionRepo:  qRepo,
-		trackerRepo:   trkRepo,
-		auditRepo:     auditRepo,
-		workspaceSvc:  workspace.NewService(wsRepo, txMgr),
-		projectSvc:    projSvc,
-		objectiveSvc:  objective.NewService(objRepo, txMgr),
-		taskSvc:       taskSvc,
-		questionSvc:   qSvc,
-		trackerRegistry: trkRegistry,
-		trackerSvc:      trkSvc,
-		auditSvc:      audit.NewService(auditRepo, txMgr),
+		adapter:           adapter,
+		instanceID:        instanceID,
+		workspaceRepo:     wsRepo,
+		projectRepo:       projRepo,
+		objectiveRepo:     objRepo,
+		taskRepo:          taskRepo,
+		questionRepo:      qRepo,
+		trackerRepo:       trkRepo,
+		webhookRepo:       whRepo,
+		auditRepo:         auditRepo,
+		workspaceSvc:      workspace.NewService(wsRepo, txMgr),
+		projectSvc:        projSvc,
+		objectiveSvc:      objective.NewService(objRepo, txMgr),
+		taskSvc:           taskSvc,
+		questionSvc:       qSvc,
+		trackerRegistry:   trkRegistry,
+		trackerSvc:        trkSvc,
+		webhookSvc:        whSvc,
+		webhookDispatcher: whDispatcher,
+		webhookOutboxHook: whOutboxHook,
+		auditSvc:          audit.NewService(auditRepo, txMgr),
 		codeMode: codemode.NewEngine(codemode.Dependencies{
 			TxManager:       txMgr,
 			ProjectRepo:     projRepo,
@@ -271,6 +302,7 @@ func buildEngineFromAdapter(ctx context.Context, adapter db.DatabaseAdapter, aut
 			TaskRepo:        taskRepo,
 			QuestionRepo:    qRepo,
 			TrackerRepo:     trkRepo,
+			WebhookRepo:     whRepo,
 			TrackerRegistry: trkRegistry,
 			TrackerLocks:    trkLocks,
 			KeyAllocator:    keyAlloc,
@@ -309,6 +341,9 @@ func (e *localEngine) QuestionService() question.Service { return e.questionSvc 
 
 // TrackerService satisfies trackerhandler ServicesDependencies.
 func (e *localEngine) TrackerService() tracker.Service { return e.trackerSvc }
+
+// WebhookService satisfies webhookhandler ServicesDependencies.
+func (e *localEngine) WebhookService() webhook.Service { return e.webhookSvc }
 
 func (e *localEngine) resolveTrackerPollerActor(ctx context.Context, workspaceID uuid.UUID) (authctx.Identity, error) {
 	if e == nil || e.workspaceRepo == nil || e.adapter == nil {
@@ -612,6 +647,88 @@ func normalizeKeyPrefix(raw string) string {
 		return "PRJ"
 	}
 	return res
+}
+
+func resolveCLIBranchFilter(branch string, allBranches, unbranchedOnly bool) (effBranch string, effUnbranched bool) {
+	if allBranches {
+		return "", false
+	}
+	if unbranchedOnly {
+		return "", true
+	}
+	switch strings.ToLower(strings.TrimSpace(branch)) {
+	case "", "all", "*":
+		return "", false
+	case "none", "unassigned", "empty", "unbranched":
+		return "", true
+	default:
+		return gitref.EffectiveFilter(branch), false
+	}
+}
+
+func resolveCLIBranchFilterWithQuery(branch string, allBranches, unbranchedOnly bool, parsedQ language.SearchQuery) (effBranch string, effUnbranched bool) {
+	if parsedQ.AllBranches {
+		return "", false
+	}
+	if parsedQ.UnbranchedOnly {
+		return "", true
+	}
+	if parsedQ.Branch != "" {
+		return gitref.EffectiveFilter(parsedQ.Branch), false
+	}
+	return resolveCLIBranchFilter(branch, allBranches, unbranchedOnly)
+}
+
+func resolveCLIUpdateBranch(op string, branch *string, clearBranch bool) (*string, error) {
+	if clearBranch {
+		if branch != nil && strings.TrimSpace(*branch) != "" {
+			return nil, errs.Validation(op, "cannot specify both git_branch and clear_git_branch", errs.FieldViolation{
+				Field:       "clear_git_branch",
+				Description: "clear_git_branch cannot be combined with a non-empty git_branch",
+			})
+		}
+		empty := ""
+		return &empty, nil
+	}
+	if branch != nil {
+		trimmed := strings.TrimSpace(*branch)
+		return &trimmed, nil
+	}
+	return nil, nil
+}
+
+func remoteBranchFilterPtr(branch string, allBranches, unbranchedOnly bool) *string {
+	effBranch, effUnbranched := resolveCLIBranchFilter(branch, allBranches, unbranchedOnly)
+	if effUnbranched {
+		none := "none"
+		return &none
+	}
+	if effBranch != "" {
+		return &effBranch
+	}
+	return nil
+}
+
+func applyRemoteBranchUpdate(op string, branch *string, clearBranch bool, dstBranch **string, dstClear *bool) error {
+	if clearBranch {
+		if branch != nil && strings.TrimSpace(*branch) != "" {
+			return errs.Validation(op, "cannot specify both git_branch and clear_git_branch", errs.FieldViolation{
+				Field:       "clear_git_branch",
+				Description: "clear_git_branch cannot be combined with a non-empty git_branch",
+			})
+		}
+		*dstClear = true
+		return nil
+	}
+	if branch != nil {
+		trimmed := strings.TrimSpace(*branch)
+		if trimmed == "" {
+			*dstClear = true
+		} else {
+			*dstBranch = &trimmed
+		}
+	}
+	return nil
 }
 
 func mapCLIPriorityToDomain(cliPrio int) task.Priority {
@@ -1382,6 +1499,7 @@ func (c *dualModeClient) CreateObjective(ctx context.Context, in cli.CreateObjec
 		Status:          objective.StatusActive,
 		PriorityRank:    int32(max(0, in.Priority)),
 		TargetDate:      targetDate,
+		GitBranch:       in.GitBranch,
 	})
 	if err != nil {
 		return cli.ObjectiveView{}, err
@@ -1409,10 +1527,13 @@ func (c *dualModeClient) ListObjectives(ctx context.Context, in cli.ListObjectiv
 		}
 		projID = proj.ID
 	}
+	effBranch, effUnbranched := resolveCLIBranchFilter(in.GitBranch, in.AllBranches, in.UnbranchedOnly)
 	filter := objective.ListObjectivesFilter{
-		WorkspaceID: ws.ID,
-		ProjectID:   projID,
-		Limit:       int32(max(1, in.Limit)),
+		WorkspaceID:    ws.ID,
+		ProjectID:      projID,
+		GitBranch:      effBranch,
+		UnbranchedOnly: effUnbranched,
+		Limit:          int32(max(1, in.Limit)),
 	}
 	kindFilter := strings.ToLower(strings.TrimSpace(in.Kind))
 	if kindFilter != "" {
@@ -1516,6 +1637,10 @@ func (c *dualModeClient) UpdateObjective(ctx context.Context, in cli.UpdateObjec
 			criteria = []string{}
 		}
 	}
+	updBranch, err := resolveCLIUpdateBranch("app.UpdateObjective", in.GitBranch, in.ClearGitBranch)
+	if err != nil {
+		return cli.ObjectiveView{}, err
+	}
 	updated, err := eng.objectiveSvc.UpdateObjective(authCtx, objective.UpdateObjectiveInput{
 		WorkspaceID:     ws.ID,
 		ObjectiveID:     target.ID,
@@ -1525,6 +1650,7 @@ func (c *dualModeClient) UpdateObjective(ctx context.Context, in cli.UpdateObjec
 		Status:          stPtr,
 		PriorityRank:    prioPtr,
 		TargetDate:      targetDate,
+		GitBranch:       updBranch,
 	})
 	if err != nil {
 		return cli.ObjectiveView{}, err
@@ -1568,6 +1694,40 @@ func (c *dualModeClient) CloseObjective(ctx context.Context, in cli.CloseObjecti
 	}
 	v := toObjectiveView(updated, string(updated.Kind), "")
 	v.Resolution = in.Resolution
+	eng.populateObjectiveTaskCounts(authCtx, ws.ID, updated.ProjectID, &v, updated.ID)
+	return v, nil
+}
+
+// CompletePlan marks planning complete on a draft or active objective (`plan.completed`).
+func (c *dualModeClient) CompletePlan(ctx context.Context, in cli.CompletePlanInput) (cli.ObjectiveView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteCompletePlan(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.ObjectiveView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	var projID uuid.UUID
+	if strings.TrimSpace(in.Project) != "" {
+		if p, pErr := eng.resolveProject(authCtx, ws.ID, in.Project); pErr == nil {
+			projID = p.ID
+		}
+	}
+	target, err := eng.resolveObjective(authCtx, ws.ID, projID, in.Objective)
+	if err != nil {
+		return cli.ObjectiveView{}, err
+	}
+	updated, err := eng.objectiveSvc.CompletePlan(authCtx, objective.CompletePlanInput{
+		WorkspaceID: ws.ID,
+		ObjectiveID: target.ID,
+		Note:        in.Note,
+	})
+	if err != nil {
+		return cli.ObjectiveView{}, err
+	}
+	v := toObjectiveView(updated, string(updated.Kind), "")
 	eng.populateObjectiveTaskCounts(authCtx, ws.ID, updated.ProjectID, &v, updated.ID)
 	return v, nil
 }
@@ -1655,6 +1815,7 @@ func (c *dualModeClient) CreateTask(ctx context.Context, in cli.CreateTaskInput)
 		Priority:           mapCLIPriorityToDomain(in.Priority),
 		AssigneeActorID:    assigneeID,
 		Tags:               in.Labels,
+		GitBranch:          in.GitBranch,
 	})
 	if err != nil {
 		return cli.TaskView{}, err
@@ -1748,16 +1909,19 @@ func (c *dualModeClient) ListTasks(ctx context.Context, in cli.ListTasksInput) (
 	if len(parsedQ.Terms) > 0 {
 		pollLimit = 1000
 	}
+	effBranch, effUnbranched := resolveCLIBranchFilterWithQuery(in.GitBranch, in.AllBranches, in.UnbranchedOnly, parsedQ)
 	rows, err := eng.taskSvc.PollWorkQueue(authCtx, task.AgentWorkQueueFilter{
-		WorkspaceID:   ws.ID,
-		ProjectID:     projID,
-		ObjectiveID:   objID,
-		ParentTaskID:  parentID,
-		ExternalID:    extFilter,
-		Statuses:      statuses,
-		RequiredTags:  reqTags,
-		OnlyUnclaimed: unclaimedOnly,
-		Limit:         pollLimit,
+		WorkspaceID:    ws.ID,
+		ProjectID:      projID,
+		ObjectiveID:    objID,
+		ParentTaskID:   parentID,
+		ExternalID:     extFilter,
+		GitBranch:      effBranch,
+		UnbranchedOnly: effUnbranched,
+		Statuses:       statuses,
+		RequiredTags:   reqTags,
+		OnlyUnclaimed:  unclaimedOnly,
+		Limit:          pollLimit,
 	})
 	if err != nil {
 		return cli.TaskListResult{}, err
@@ -1947,12 +2111,17 @@ func (c *dualModeClient) UpdateTask(ctx context.Context, in cli.UpdateTaskInput)
 		return cli.TaskView{}, err
 	}
 
+	updBranch, err := resolveCLIUpdateBranch("app.UpdateTask", in.GitBranch, in.ClearGitBranch)
+	if err != nil {
+		return cli.TaskView{}, err
+	}
 	upd := task.UpdateTaskInput{
 		WorkspaceID: ws.ID,
 		TaskID:      target.ID,
 		ExternalID:  in.ExternalID,
 		Title:       in.Title,
 		Description: in.Description,
+		GitBranch:   updBranch,
 	}
 	if in.Priority != nil {
 		p := mapCLIPriorityToDomain(*in.Priority)
@@ -2339,15 +2508,18 @@ func (c *dualModeClient) NextTask(ctx context.Context, in cli.NextTaskInput) (cl
 		idCopy := obj.ID
 		objID = &idCopy
 	}
+	effBranch, effUnbranched := resolveCLIBranchFilter(in.GitBranch, in.AllBranches, in.UnbranchedOnly)
 	queue, err := eng.taskSvc.PollWorkQueue(authCtx, task.AgentWorkQueueFilter{
-		WorkspaceID:   ws.ID,
-		ProjectID:     proj.ID,
-		ObjectiveID:   objID,
-		Statuses:      []task.Status{task.StatusReady, task.StatusBacklog},
-		RequiredTags:  in.Labels,
-		OnlyUnblocked: true,
-		OnlyUnclaimed: true,
-		Limit:         5,
+		WorkspaceID:    ws.ID,
+		ProjectID:      proj.ID,
+		ObjectiveID:    objID,
+		GitBranch:      effBranch,
+		UnbranchedOnly: effUnbranched,
+		Statuses:       []task.Status{task.StatusReady, task.StatusBacklog},
+		RequiredTags:   in.Labels,
+		OnlyUnblocked:  true,
+		OnlyUnclaimed:  true,
+		Limit:          5,
 	})
 	if err != nil {
 		return cli.NextTaskResult{}, err
@@ -2398,10 +2570,12 @@ func (c *dualModeClient) Digest(ctx context.Context, in cli.TaskDigestInput) (cl
 	if err != nil {
 		return cli.ProjectDigestView{}, err
 	}
+	effBranch, effUnbranched := resolveCLIBranchFilter(in.GitBranch, in.AllBranches, in.UnbranchedOnly)
 	lim := int32(max(5, in.Limit))
 	dig, err := eng.taskSvc.GetProjectDigest(authCtx, ws.ID, proj.ID, task.DigestOptions{
 		MaxReadyTasks:   lim,
 		MaxBlockedTasks: lim,
+		GitBranch:       effBranch,
 	})
 	if err != nil {
 		return cli.ProjectDigestView{}, err
@@ -2456,28 +2630,32 @@ func (c *dualModeClient) Digest(ctx context.Context, in cli.TaskDigestInput) (cl
 	}
 	qLimit := int32(min(max(5, int(lim)), 200))
 	openQs, qErr := eng.questionSvc.ListQuestions(authCtx, question.ListQuestionsFilter{
-		WorkspaceID: ws.ID,
-		ProjectID:   proj.ID,
-		ObjectiveID: objFilterID,
-		Status:      &openStatus,
-		Limit:       qLimit,
+		WorkspaceID:    ws.ID,
+		ProjectID:      proj.ID,
+		ObjectiveID:    objFilterID,
+		Status:         &openStatus,
+		GitBranch:      effBranch,
+		UnbranchedOnly: effUnbranched,
+		Limit:          qLimit,
 	})
 	var openQCount int
 	var openQViews []cli.QuestionView
 	if qErr == nil {
 		openQViews = eng.buildQuestionViews(authCtx, ws.ID, openQs)
 		openQCount = len(openQViews)
-		if objFilterID == nil {
+		if objFilterID == nil && effBranch == "" && !effUnbranched {
 			if cnt, cntErr := eng.questionSvc.CountOpenByProject(authCtx, ws.ID, proj.ID); cntErr == nil && int(cnt) > openQCount {
 				openQCount = int(cnt)
 			}
 		} else if int32(len(openQViews)) == qLimit && qLimit < 200 {
 			if allOpen, aErr := eng.questionSvc.ListQuestions(authCtx, question.ListQuestionsFilter{
-				WorkspaceID: ws.ID,
-				ProjectID:   proj.ID,
-				ObjectiveID: objFilterID,
-				Status:      &openStatus,
-				Limit:       200,
+				WorkspaceID:    ws.ID,
+				ProjectID:      proj.ID,
+				ObjectiveID:    objFilterID,
+				Status:         &openStatus,
+				GitBranch:      effBranch,
+				UnbranchedOnly: effUnbranched,
+				Limit:          200,
 			}); aErr == nil && len(allOpen) > openQCount {
 				openQCount = len(allOpen)
 			}
@@ -2488,6 +2666,7 @@ func (c *dualModeClient) Digest(ctx context.Context, in cli.TaskDigestInput) (cl
 		ProjectID:          proj.ID.String(),
 		ProjectKey:         proj.KeyPrefix,
 		ProjectName:        proj.Name,
+		GitBranch:          dig.GitBranch,
 		GeneratedAt:        dig.GeneratedAt,
 		CountsByState:      counts,
 		Objectives:         objViews,
@@ -2516,9 +2695,14 @@ func (c *dualModeClient) ExecuteScript(ctx context.Context, in cli.ExecuteScript
 			ambientProj = &idCopy
 		}
 	}
+	defBranch := ""
+	if !in.AllBranches {
+		defBranch = gitref.EffectiveFilter(in.GitBranch)
+	}
 	jsRes, jsErr := eng.codeMode.Execute(authCtx, codemode.ExecuteInput{
 		WorkspaceID:      ws.ID,
 		DefaultProjectID: ambientProj,
+		DefaultBranch:    defBranch,
 		Script:           in.Script,
 		DryRun:           in.DryRun,
 	})
@@ -2993,6 +3177,7 @@ func (c *dualModeClient) CreateQuestion(ctx context.Context, in cli.CreateQuesti
 		AnswerMode:        question.AnswerMode(strings.ToLower(strings.TrimSpace(in.AnswerMode))),
 		Options:           cliQuestionOptionsToDomain(in.Options),
 		AllowCustomAnswer: in.AllowCustomAnswer,
+		GitBranch:         in.GitBranch,
 		Force:             in.Force,
 	})
 	if err != nil {
@@ -3054,15 +3239,18 @@ func (c *dualModeClient) ListQuestions(ctx context.Context, in cli.ListQuestions
 	if fetchLimit > 200 {
 		fetchLimit = 200
 	}
+	effBranch, effUnbranched := resolveCLIBranchFilter(in.GitBranch, in.AllBranches, in.UnbranchedOnly)
 	filter := question.ListQuestionsFilter{
-		WorkspaceID: ws.ID,
-		ProjectID:   projID,
-		ObjectiveID: objID,
-		TaskID:      taskID,
-		Status:      statusPtr,
-		SearchQuery: strings.TrimSpace(in.Query),
-		Limit:       fetchLimit,
-		Offset:      offset,
+		WorkspaceID:    ws.ID,
+		ProjectID:      projID,
+		ObjectiveID:    objID,
+		TaskID:         taskID,
+		Status:         statusPtr,
+		GitBranch:      effBranch,
+		UnbranchedOnly: effUnbranched,
+		SearchQuery:    strings.TrimSpace(in.Query),
+		Limit:          fetchLimit,
+		Offset:         offset,
 	}
 	items, err := eng.questionSvc.ListQuestions(authCtx, filter)
 	if err != nil {
@@ -3119,12 +3307,17 @@ func (c *dualModeClient) UpdateQuestion(ctx context.Context, in cli.UpdateQuesti
 	if err != nil {
 		return cli.QuestionView{}, err
 	}
+	updBranch, err := resolveCLIUpdateBranch("app.UpdateQuestion", in.GitBranch, in.ClearGitBranch)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
 	upd := question.UpdateQuestionInput{
 		WorkspaceID:       ws.ID,
 		QuestionID:        target.ID,
 		Title:             in.Title,
 		Context:           in.Context,
 		AllowCustomAnswer: in.AllowCustomAnswer,
+		GitBranch:         updBranch,
 	}
 	if in.Priority != nil {
 		pr := int32(*in.Priority)
@@ -3500,6 +3693,7 @@ func (e *localEngine) buildQuestionViews(ctx context.Context, wsID uuid.UUID, it
 			ExternalCommentURL:   q.ExternalCommentURL,
 			ExternalReplies:      extReplies,
 			ExternalLastSyncedAt: extLastSyncedCopy,
+			GitBranch:            q.GitBranch,
 			AskedBy:              askedBy,
 			AnsweredBy:           answeredBy,
 			AnsweredAt:           answeredAtCopy,
@@ -3607,6 +3801,7 @@ func (e *localEngine) buildTaskView(
 		Blocked:        t.UnresolvedBlockerCount > 0 || t.Status == task.StatusBlocked,
 		HasMarkdownDoc: t.HasMarkdownDoc,
 		LastSignalAt:   lastSignalCopy,
+		GitBranch:      t.GitBranch,
 		CreatedAt:      t.CreatedAt,
 		UpdatedAt:      t.UpdatedAt,
 	}
@@ -3769,6 +3964,7 @@ func toObjectiveView(o objective.Objective, kind, owner string) cli.ObjectiveVie
 		Status:          string(o.Status),
 		Priority:        int(o.PriorityRank),
 		TargetDate:      td,
+		GitBranch:       o.GitBranch,
 		Owner:           owner,
 		CreatedAt:       o.CreatedAt,
 		UpdatedAt:       o.UpdatedAt,
@@ -3802,6 +3998,7 @@ func toTaskSummaryView(s task.CompactTaskSummary) cli.TaskSummaryView {
 		Blocked:        s.UnresolvedBlockerCount > 0 || s.Status == task.StatusBlocked,
 		HasMarkdownDoc: s.HasMarkdownDoc,
 		LastSignalAt:   lastSignalCopy,
+		GitBranch:      s.GitBranch,
 		UpdatedAt:      s.UpdatedAt,
 	}
 }
@@ -4700,4 +4897,330 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// webhookModeClient bridges `cli.WebhookClient` cleanly across local SQLite/PG
+// engines and remote ConnectRPC servers without colliding with `IntegrationClient`
+// method names on `dualModeClient`.
+type webhookModeClient struct {
+	rt *Runtime
+}
+
+func toWebhookConfigView(c webhook.ProjectConfig) cli.WebhookConfigView {
+	return cli.WebhookConfigView{
+		ProjectID:    c.ProjectID.String(),
+		WorkspaceID:  c.WorkspaceID.String(),
+		SigningToken: c.SigningToken,
+		CreatedAt:    c.CreatedAt,
+		UpdatedAt:    c.UpdatedAt,
+	}
+}
+
+func toWebhookView(w webhook.Webhook) cli.WebhookView {
+	events := make([]string, len(w.Events))
+	copy(events, w.Events)
+	return cli.WebhookView{
+		ID:                 w.ID.String(),
+		WorkspaceID:        w.WorkspaceID.String(),
+		ProjectID:          w.ProjectID.String(),
+		Name:               w.Name,
+		TargetURL:          w.TargetURL,
+		Events:             events,
+		Enabled:            w.Enabled,
+		LastDeliveryStatus: w.LastDeliveryStatus,
+		LastHTTPStatus:     w.LastHTTPStatus,
+		LastDeliveredAt:    w.LastDeliveredAt,
+		LastError:          w.LastError,
+		CreatedAt:          w.CreatedAt,
+		UpdatedAt:          w.UpdatedAt,
+	}
+}
+
+func toWebhookDeliveryView(d webhook.Delivery) cli.WebhookDeliveryView {
+	return cli.WebhookDeliveryView{
+		ID:              d.ID.String(),
+		WorkspaceID:     d.WorkspaceID.String(),
+		ProjectID:       d.ProjectID.String(),
+		WebhookID:       d.WebhookID.String(),
+		EventType:       d.EventType,
+		ResourceType:    d.ResourceType,
+		ResourceID:      d.ResourceID,
+		TargetURL:       d.TargetURL,
+		PayloadJSON:     d.PayloadJSON,
+		Status:          string(d.Status),
+		AttemptCount:    d.AttemptCount,
+		MaxAttempts:     d.MaxAttempts,
+		HTTPStatus:      d.HTTPStatus,
+		ResponseExcerpt: d.ResponseExcerpt,
+		ErrorMessage:    d.ErrorMessage,
+		DurationMS:      d.DurationMS,
+		CreatedAt:       d.CreatedAt,
+		DeliveredAt:     d.DeliveredAt,
+	}
+}
+
+// GetToken retrieves (creating lazily if absent) a project's shared webhook security token.
+func (c *webhookModeClient) GetToken(ctx context.Context, workspaceRef, projectRef, actorRef string) (cli.WebhookConfigView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookGetToken(ctx, opts, workspaceRef, projectRef, actorRef)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), firstNonEmpty(actorRef, opts.Actor), "")
+	proj, err := eng.resolveProject(authCtx, ws.ID, projectRef)
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	cfg, err := eng.webhookSvc.GetProjectConfig(authCtx, ws.ID, proj.ID)
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	return toWebhookConfigView(cfg), nil
+}
+
+// RotateToken replaces a project's shared webhook security token.
+func (c *webhookModeClient) RotateToken(ctx context.Context, workspaceRef, projectRef, actorRef string) (cli.WebhookConfigView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookRotateToken(ctx, opts, workspaceRef, projectRef, actorRef)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), firstNonEmpty(actorRef, opts.Actor), "")
+	proj, err := eng.resolveProject(authCtx, ws.ID, projectRef)
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	cfg, err := eng.webhookSvc.RotateProjectToken(authCtx, ws.ID, proj.ID)
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	return toWebhookConfigView(cfg), nil
+}
+
+// ListEvents lists the ordered catalog of supported outbound webhook event types.
+func (c *webhookModeClient) ListEvents(ctx context.Context, workspaceRef, actorRef string) ([]cli.WebhookEventView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookListEvents(ctx, opts, workspaceRef, actorRef)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return nil, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), firstNonEmpty(actorRef, opts.Actor), "")
+	items, err := eng.webhookSvc.ListEventCatalog(authCtx, ws.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]cli.WebhookEventView, len(items))
+	for i, d := range items {
+		out[i] = cli.WebhookEventView{
+			EventType:   string(d.EventType),
+			Category:    d.Category,
+			Label:       d.Label,
+			Description: d.Description,
+			Featured:    d.Featured,
+		}
+	}
+	return out, nil
+}
+
+// List returns active webhook subscriptions scoped to a workspace or one project.
+func (c *webhookModeClient) List(ctx context.Context, workspaceRef, projectRef, actorRef string) ([]cli.WebhookView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookList(ctx, opts, workspaceRef, projectRef, actorRef)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return nil, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), firstNonEmpty(actorRef, opts.Actor), "")
+	var projID *uuid.UUID
+	if strings.TrimSpace(projectRef) != "" {
+		p, pErr := eng.resolveProject(authCtx, ws.ID, projectRef)
+		if pErr != nil {
+			return nil, pErr
+		}
+		id := p.ID
+		projID = &id
+	}
+	items, err := eng.webhookSvc.ListWebhooks(authCtx, ws.ID, projID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]cli.WebhookView, len(items))
+	for i, w := range items {
+		out[i] = toWebhookView(w)
+	}
+	return out, nil
+}
+
+// Create registers a new project webhook subscription.
+func (c *webhookModeClient) Create(ctx context.Context, in cli.WebhookCreateInput) (cli.WebhookView, cli.WebhookConfigView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookCreate(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.WebhookView{}, cli.WebhookConfigView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	proj, err := eng.resolveProject(authCtx, ws.ID, in.Project)
+	if err != nil {
+		return cli.WebhookView{}, cli.WebhookConfigView{}, err
+	}
+	wh, cfg, err := eng.webhookSvc.CreateWebhook(authCtx, webhook.CreateWebhookInput{
+		WorkspaceID: ws.ID,
+		ProjectID:   proj.ID,
+		Name:        in.Name,
+		TargetURL:   in.TargetURL,
+		Events:      in.Events,
+		Enabled:     in.Enabled,
+	})
+	if err != nil {
+		return cli.WebhookView{}, cli.WebhookConfigView{}, err
+	}
+	return toWebhookView(wh), toWebhookConfigView(cfg), nil
+}
+
+// Update applies partial updates to an existing webhook subscription.
+func (c *webhookModeClient) Update(ctx context.Context, in cli.WebhookUpdateInput) (cli.WebhookView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookUpdate(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.WebhookView{}, err
+	}
+	whID, err := uuid.Parse(strings.TrimSpace(in.WebhookID))
+	if err != nil || whID == uuid.Nil {
+		return cli.WebhookView{}, errs.Validation("app.Webhook.Update", "webhook ID must be a valid UUID")
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	wh, err := eng.webhookSvc.UpdateWebhook(authCtx, webhook.UpdateWebhookInput{
+		WorkspaceID:   ws.ID,
+		WebhookID:     whID,
+		Name:          in.Name,
+		TargetURL:     in.TargetURL,
+		Events:        in.Events,
+		ReplaceEvents: in.ReplaceEvents,
+		Enabled:       in.Enabled,
+	})
+	if err != nil {
+		return cli.WebhookView{}, err
+	}
+	return toWebhookView(wh), nil
+}
+
+// Delete soft-deletes an active webhook subscription.
+func (c *webhookModeClient) Delete(ctx context.Context, workspaceRef, actorRef, webhookID string) error {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookDelete(ctx, opts, workspaceRef, actorRef, webhookID)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return err
+	}
+	whID, err := uuid.Parse(strings.TrimSpace(webhookID))
+	if err != nil || whID == uuid.Nil {
+		return errs.Validation("app.Webhook.Delete", "webhook ID must be a valid UUID")
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), firstNonEmpty(actorRef, opts.Actor), "")
+	return eng.webhookSvc.DeleteWebhook(authCtx, ws.ID, whID)
+}
+
+// Test sends a synthetic webhook.test delivery immediately.
+func (c *webhookModeClient) Test(ctx context.Context, workspaceRef, actorRef, webhookID string) (cli.WebhookTestResultView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookTest(ctx, opts, workspaceRef, actorRef, webhookID)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.WebhookTestResultView{}, err
+	}
+	whID, err := uuid.Parse(strings.TrimSpace(webhookID))
+	if err != nil || whID == uuid.Nil {
+		return cli.WebhookTestResultView{}, errs.Validation("app.Webhook.Test", "webhook ID must be a valid UUID")
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), firstNonEmpty(actorRef, opts.Actor), "")
+	del, wh, err := eng.webhookSvc.TestWebhook(authCtx, ws.ID, whID)
+	if err != nil {
+		return cli.WebhookTestResultView{}, err
+	}
+	return cli.WebhookTestResultView{
+		Delivery: toWebhookDeliveryView(del),
+		Webhook:  toWebhookView(wh),
+	}, nil
+}
+
+// Deliveries lists recent outbound delivery records for a project.
+func (c *webhookModeClient) Deliveries(ctx context.Context, in cli.WebhookListDeliveriesInput) ([]cli.WebhookDeliveryView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookDeliveries(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return nil, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	proj, err := eng.resolveProject(authCtx, ws.ID, in.Project)
+	if err != nil {
+		return nil, err
+	}
+	var whID *uuid.UUID
+	if trimmed := strings.TrimSpace(in.WebhookID); trimmed != "" {
+		parsed, pErr := uuid.Parse(trimmed)
+		if pErr != nil || parsed == uuid.Nil {
+			return nil, errs.Validation("app.Webhook.Deliveries", "webhook ID must be a valid UUID")
+		}
+		whID = &parsed
+	}
+	items, err := eng.webhookSvc.ListDeliveries(authCtx, webhook.ListDeliveriesFilter{
+		WorkspaceID: ws.ID,
+		ProjectID:   proj.ID,
+		WebhookID:   whID,
+		Limit:       in.Limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]cli.WebhookDeliveryView, len(items))
+	for i, d := range items {
+		out[i] = toWebhookDeliveryView(d)
+	}
+	return out, nil
+}
+
+// Retry resets a failed webhook delivery back to pending and dispatches it.
+func (c *webhookModeClient) Retry(ctx context.Context, workspaceRef, actorRef, deliveryID string) (cli.WebhookDeliveryView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteWebhookRetry(ctx, opts, workspaceRef, actorRef, deliveryID)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.WebhookDeliveryView{}, err
+	}
+	delID, err := uuid.Parse(strings.TrimSpace(deliveryID))
+	if err != nil || delID == uuid.Nil {
+		return cli.WebhookDeliveryView{}, errs.Validation("app.Webhook.Retry", "delivery ID must be a valid UUID")
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(workspaceRef, opts.Workspace), firstNonEmpty(actorRef, opts.Actor), "")
+	retried, err := eng.webhookSvc.RetryDelivery(authCtx, ws.ID, delID)
+	if err != nil {
+		return cli.WebhookDeliveryView{}, err
+	}
+	return toWebhookDeliveryView(retried), nil
 }

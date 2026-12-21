@@ -123,6 +123,7 @@ natural GitHub/Linear-style filters and free-text keywords:
 			if err != nil {
 				return err
 			}
+			effBranch, unbranchedOnly, allBranches := effectiveQueryBranchScope(ctx, opts, parsed)
 
 			normScope := "all"
 			switch scope {
@@ -135,22 +136,26 @@ natural GitHub/Linear-style filters and free-text keywords:
 			}
 
 			out := SearchView{
-				Query: rawQuery,
-				Scope: normScope,
+				Query:        rawQuery,
+				Scope:        normScope,
+				ActiveBranch: effBranch,
 			}
 
 			if normScope == "all" || normScope == "tasks" {
 				tRes, tErr := tasks.ListTasks(ctx, ListTasksInput{
-					Workspace: ws,
-					Project:   proj,
-					Objective: strings.TrimSpace(objFlag),
-					State:     effState,
-					Assignee:  strings.TrimSpace(actorFlag),
-					Labels:    cleanStringSlice(labelFlags),
-					Blocked:   onlyBlock,
-					Query:     rawQuery,
-					Priority:  -1,
-					Limit:     limit,
+					Workspace:      ws,
+					Project:        proj,
+					Objective:      strings.TrimSpace(objFlag),
+					State:          effState,
+					Assignee:       strings.TrimSpace(actorFlag),
+					Labels:         cleanStringSlice(labelFlags),
+					Blocked:        onlyBlock,
+					Query:          rawQuery,
+					GitBranch:      effBranch,
+					AllBranches:    allBranches,
+					UnbranchedOnly: unbranchedOnly,
+					Priority:       -1,
+					Limit:          limit,
 				})
 				if tErr != nil {
 					return tErr
@@ -160,9 +165,12 @@ natural GitHub/Linear-style filters and free-text keywords:
 
 			if (normScope == "all" && effState == "" && !onlyBlock && len(labelFlags) == 0 && !parsed.HasTaskOnlyStatus && len(parsed.Tags) == 0) || normScope == "goals" {
 				oRes, oErr := objectives.ListObjectives(ctx, ListObjectivesInput{
-					Workspace: ws,
-					Project:   proj,
-					Limit:     limit,
+					Workspace:      ws,
+					Project:        proj,
+					GitBranch:      effBranch,
+					AllBranches:    allBranches,
+					UnbranchedOnly: unbranchedOnly,
+					Limit:          limit,
 				})
 				if oErr != nil {
 					return oErr
@@ -180,13 +188,16 @@ natural GitHub/Linear-style filters and free-text keywords:
 					qStatus = parsed.QuestionStatuses[0]
 				}
 				qRes, qErr := questions.ListQuestions(ctx, ListQuestionsInput{
-					Workspace: ws,
-					Project:   proj,
-					Objective: firstNonEmptyCLI(strings.TrimSpace(objFlag), parsed.Objective),
-					Task:      parsed.Task,
-					Status:    qStatus,
-					Query:     strings.Join(parsed.Terms, " "),
-					Limit:     limit,
+					Workspace:      ws,
+					Project:        proj,
+					Objective:      firstNonEmptyCLI(strings.TrimSpace(objFlag), parsed.Objective),
+					Task:           parsed.Task,
+					Status:         qStatus,
+					Query:          strings.Join(parsed.Terms, " "),
+					GitBranch:      effBranch,
+					AllBranches:    allBranches,
+					UnbranchedOnly: unbranchedOnly,
+					Limit:          limit,
 				})
 				if qErr != nil {
 					return qErr
@@ -309,14 +320,17 @@ database transaction (rolling back automatically on error or --dry-run).`,
 				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, opts, localPaths)
+			effBranch, _ := resolveEffectiveBranch(ctx, opts)
 			res, err := client.ExecuteScript(ctx, ExecuteScriptInput{
-				Workspace: ws,
-				Project:   proj,
-				Actor:     strings.TrimSpace(opts.Actor),
-				Script:    script,
-				DryRun:    dryRun,
-				Density:   "standard",
-				MaxTokens: opts.MaxTokens,
+				Workspace:   ws,
+				Project:     proj,
+				GitBranch:   effBranch,
+				AllBranches: opts.AllBranches,
+				Actor:       strings.TrimSpace(opts.Actor),
+				Script:      script,
+				DryRun:      dryRun,
+				Density:     "standard",
+				MaxTokens:   opts.MaxTokens,
 			})
 			if err != nil {
 				return err

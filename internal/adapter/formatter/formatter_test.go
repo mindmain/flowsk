@@ -820,3 +820,78 @@ func TestOutputFormatter_QuestionMaxTokensElision(t *testing.T) {
 		t.Fatalf("expected next_cursor preserved in truncated FormatQuestionList(json) envelope: %v", env)
 	}
 }
+
+// TestOutputFormatter_GitBranchBadgesAndBanners verifies that active branch scope
+// banners and entity branch badges/columns render cleanly across human, compact,
+// tsv, json, jsonl, and markdown outputs.
+func TestOutputFormatter_GitBranchBadgesAndBanners(t *testing.T) {
+	t.Parallel()
+
+	const branch = "feat/branch-views"
+	fx := buildFixtures()
+	fx.objProg.Objective.GitBranch = branch
+	fx.objectives[0].Objective.GitBranch = branch
+	fx.fullTask.GitBranch = branch
+	fx.queue[0].GitBranch = branch
+	fx.question.Question.GitBranch = branch
+	fx.questions[0].Question.GitBranch = branch
+	fx.digest.GitBranch = branch
+	fx.digest.ReadyQueue[0].GitBranch = branch
+	fx.board.Digest = fx.digest
+	fx.board.Objectives = fx.objectives
+
+	outFmt := formatter.NewOutputFormatter()
+	ctx := context.Background()
+
+	formats := []formatter.Format{
+		formatter.FormatHuman,
+		formatter.FormatCompact,
+		formatter.FormatTSV,
+		formatter.FormatJSONL,
+		formatter.FormatJSON,
+		formatter.FormatMarkdown,
+	}
+
+	for _, f := range formats {
+		t.Run(string(f), func(t *testing.T) {
+			t.Parallel()
+			opts := formatter.TokenBudgetOptions{Format: f, OmitUUIDs: true}
+			cases := []struct {
+				label string
+				call  func(w *bytes.Buffer) error
+			}{
+				{"objective", func(w *bytes.Buffer) error { return outFmt.FormatObjective(ctx, w, fx.objProg, opts) }},
+				{"objectives", func(w *bytes.Buffer) error { return outFmt.FormatObjectives(ctx, w, fx.objectives, opts) }},
+				{"task", func(w *bytes.Buffer) error { return outFmt.FormatTask(ctx, w, fx.fullTask, opts) }},
+				{"queue", func(w *bytes.Buffer) error { return outFmt.FormatTaskQueue(ctx, w, fx.queue[:1], opts) }},
+				{"question", func(w *bytes.Buffer) error { return outFmt.FormatQuestion(ctx, w, fx.question, opts) }},
+				{"questions", func(w *bytes.Buffer) error { return outFmt.FormatQuestions(ctx, w, fx.questions[:1], opts) }},
+				{"digest", func(w *bytes.Buffer) error { return outFmt.FormatProjectDigest(ctx, w, fx.digest, opts) }},
+				{"board", func(w *bytes.Buffer) error { return outFmt.FormatBoard(ctx, w, fx.board, opts) }},
+			}
+			for _, tc := range cases {
+				if f == formatter.FormatTSV && (tc.label == "digest" || tc.label == "board") {
+					continue
+				}
+				var buf bytes.Buffer
+				if err := tc.call(&buf); err != nil {
+					t.Fatalf("%s(%s) err=%v", tc.label, f, err)
+				}
+				rendered := buf.String()
+				if !strings.Contains(rendered, branch) {
+					t.Fatalf("%s(%s) missing git branch %q:\n%s", tc.label, f, branch, rendered)
+				}
+				if f == formatter.FormatHuman && (tc.label == "digest" || tc.label == "board") {
+					if !strings.Contains(rendered, "Branch: "+branch) {
+						t.Fatalf("%s(human) missing 'Branch: %s' banner:\n%s", tc.label, branch, rendered)
+					}
+				}
+				if f == formatter.FormatJSON || f == formatter.FormatJSONL {
+					if !strings.Contains(rendered, `"git_branch"`) {
+						t.Fatalf("%s(%s) missing git_branch field:\n%s", tc.label, f, rendered)
+					}
+				}
+			}
+		})
+	}
+}

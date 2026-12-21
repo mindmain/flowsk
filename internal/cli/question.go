@@ -94,6 +94,8 @@ func (h *questionHandler) newAskSubcommand() *cobra.Command {
 		noCustom    bool
 		force       bool
 		priority    int
+		branch      string
+		noBranch    bool
 	)
 
 	cmd := &cobra.Command{
@@ -154,6 +156,10 @@ func (h *questionHandler) newAskSubcommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			effBranch, err := resolveCreateBranch(ctx, cmd, h.opts, branch, noBranch)
+			if err != nil {
+				return err
+			}
 			qv, err := h.client.CreateQuestion(ctx, CreateQuestionInput{
 				Workspace:         ws,
 				Project:           proj,
@@ -167,6 +173,7 @@ func (h *questionHandler) newAskSubcommand() *cobra.Command {
 				Options:           parsedOpts,
 				AllowCustomAnswer: allowCustomPtr,
 				Force:             force,
+				GitBranch:         effBranch,
 				Actor:             strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
@@ -189,6 +196,8 @@ func (h *questionHandler) newAskSubcommand() *cobra.Command {
 	flags.BoolVar(&noCustom, "no-custom", false, "Disallow free-text custom answers or supplemental notes")
 	flags.BoolVar(&force, "force", false, "Bypass soft duplicate-question detection and create anyway")
 	flags.IntVar(&priority, "priority", 2, "Priority rank: 0=none, 1=urgent, 2=high, 3=medium, 4=low")
+	flags.StringVar(&branch, "branch", "", "Logical Git branch to associate (defaults to active feature branch)")
+	flags.BoolVar(&noBranch, "no-branch", false, "Create without associating a Git branch even when inside a feature branch")
 	return cmd
 }
 
@@ -229,15 +238,20 @@ func (h *questionHandler) newListSubcommand() *cobra.Command {
 				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			parsedQ := language.ParseSearchQuery(query)
+			effBranch, unbranchedOnly, allBranches := effectiveQueryBranchScope(ctx, h.opts, parsedQ)
 			res, err := h.client.ListQuestions(ctx, ListQuestionsInput{
-				Workspace: ws,
-				Project:   proj,
-				Objective: strings.TrimSpace(objective),
-				Task:      strings.TrimSpace(taskRef),
-				Status:    normStatus,
-				Query:     strings.TrimSpace(query),
-				Limit:     limit,
-				Cursor:    strings.TrimSpace(cursor),
+				Workspace:      ws,
+				Project:        proj,
+				Objective:      strings.TrimSpace(objective),
+				Task:           strings.TrimSpace(taskRef),
+				Status:         normStatus,
+				Query:          strings.TrimSpace(query),
+				GitBranch:      effBranch,
+				AllBranches:    allBranches,
+				UnbranchedOnly: unbranchedOnly,
+				Limit:          limit,
+				Cursor:         strings.TrimSpace(cursor),
 			})
 			if err != nil {
 				return err
@@ -322,14 +336,18 @@ func (h *questionHandler) newSearchSubcommand() *cobra.Command {
 				return ErrNotImplemented
 			}
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			effBranch, unbranchedOnly, allBranches := effectiveQueryBranchScope(ctx, h.opts, parsed)
 			res, err := h.client.ListQuestions(ctx, ListQuestionsInput{
-				Workspace: ws,
-				Project:   proj,
-				Objective: firstNonEmptyCLI(strings.TrimSpace(objective), parsed.Objective),
-				Task:      firstNonEmptyCLI(strings.TrimSpace(taskRef), parsed.Task),
-				Status:    normStatus,
-				Query:     strings.Join(parsed.Terms, " "),
-				Limit:     limit,
+				Workspace:      ws,
+				Project:        proj,
+				Objective:      firstNonEmptyCLI(strings.TrimSpace(objective), parsed.Objective),
+				Task:           firstNonEmptyCLI(strings.TrimSpace(taskRef), parsed.Task),
+				Status:         normStatus,
+				Query:          strings.Join(parsed.Terms, " "),
+				GitBranch:      effBranch,
+				AllBranches:    allBranches,
+				UnbranchedOnly: unbranchedOnly,
+				Limit:          limit,
 			})
 			if err != nil {
 				return err
@@ -455,6 +473,8 @@ func (h *questionHandler) newUpdateSubcommand() *cobra.Command {
 		optionsJSON    string
 		allowCustom    bool
 		noCustom       bool
+		branch         string
+		clearBranch    bool
 	)
 
 	cmd := &cobra.Command{
@@ -567,6 +587,15 @@ func (h *questionHandler) newUpdateSubcommand() *cobra.Command {
 				in.AllowCustomAnswer = &v
 				changed = true
 			}
+			branchPtr, clearFlag, branchChanged, bErr := resolveUpdateBranch(cmd, branch, clearBranch)
+			if bErr != nil {
+				return bErr
+			}
+			if branchChanged {
+				in.GitBranch = branchPtr
+				in.ClearGitBranch = clearFlag
+				changed = true
+			}
 			if !changed {
 				return errors.New("at least one question update flag must be specified")
 			}
@@ -602,6 +631,8 @@ func (h *questionHandler) newUpdateSubcommand() *cobra.Command {
 	flags.StringVar(&optionsJSON, "options-json", "", "Replace options with JSON array of option objects")
 	flags.BoolVar(&allowCustom, "allow-custom", false, "Allow custom free-text answers or supplemental notes")
 	flags.BoolVar(&noCustom, "no-custom", false, "Disallow custom free-text answers or supplemental notes")
+	flags.StringVar(&branch, "branch", "", "Updated logical Git branch name (pass \"\" or none to clear)")
+	flags.BoolVar(&clearBranch, "clear-branch", false, "Clear the associated logical Git branch")
 	return cmd
 }
 

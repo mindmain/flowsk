@@ -163,6 +163,9 @@ func formatObjectiveHuman(w io.Writer, item ObjectiveProgress, opts TokenBudgetO
 		fmt.Sprintf("Slug: %s   Progress: %s   Target: %s", obj.Slug, renderProgressBar(item.CompletedTasks, item.TotalTasks, 8), targetStr),
 		width,
 	))
+	if obj.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "  Branch:   %s\n", obj.GitBranch)
+	}
 	if item.BlockedTasks > 0 {
 		_, _ = fmt.Fprintf(&sb, "  Blockers: [BLOCKED] %d linked task(s) blocked\n", item.BlockedTasks)
 	}
@@ -202,6 +205,10 @@ func formatObjectivesHuman(w io.Writer, items []ObjectiveProgress, opts TokenBud
 		if o.TargetDate != nil {
 			target = o.TargetDate.UTC().Format("2006-01-02")
 		}
+		titleCol := o.Title
+		if o.GitBranch != "" {
+			titleCol += " [branch=" + o.GitBranch + "]"
+		}
 		rows = append(rows, fmt.Sprintf(
 			"%s  %s  %s  %s  %s  %s  %s",
 			padRight(fmt.Sprintf("#%d", o.PriorityRank), 5),
@@ -210,7 +217,7 @@ func formatObjectivesHuman(w io.Writer, items []ObjectiveProgress, opts TokenBud
 			padRight(renderProgressBar(it.CompletedTasks, it.TotalTasks, 8), 22),
 			padRight(blk, 10),
 			padRight(target, 10),
-			o.Title,
+			titleCol,
 		))
 	}
 	return writeBudgetedItems(w, header, rows, "(no objectives)\n", FormatHuman, opts.MaxTokens)
@@ -244,6 +251,9 @@ func formatTaskHuman(w io.Writer, item task.Task, opts TokenBudgetOptions) error
 	}
 	if item.ExternalID != "" {
 		_, _ = fmt.Fprintf(&sb, "  External ID: %s\n", item.ExternalID)
+	}
+	if item.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "  Branch:      %s\n", item.GitBranch)
 	}
 	if item.HasMarkdownDoc {
 		_, _ = fmt.Fprintf(&sb, "  Markdown:    [MD] attached\n")
@@ -287,6 +297,9 @@ func formatTaskQueueHuman(w io.Writer, items []task.CompactTaskSummary, opts Tok
 		var extras []string
 		if t.ExternalID != "" {
 			extras = append(extras, "ext="+t.ExternalID)
+		}
+		if t.GitBranch != "" {
+			extras = append(extras, "branch="+t.GitBranch)
 		}
 		if t.HasMarkdownDoc {
 			extras = append(extras, "[MD]")
@@ -339,6 +352,9 @@ func formatQuestionHuman(w io.Writer, item QuestionView, opts TokenBudgetOptions
 	if !opts.OmitUUIDs && q.ID != uuid.Nil {
 		_, _ = fmt.Fprintf(&sb, "  ID:          %s\n", q.ID)
 	}
+	if q.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "  Branch:      %s\n", q.GitBranch)
+	}
 	if q.Context != "" {
 		_, _ = fmt.Fprintf(&sb, "  Context:     %s\n", truncateRunes(q.Context, opts.TruncateBodyChars))
 	}
@@ -374,6 +390,10 @@ func formatQuestionsHuman(w io.Writer, items []QuestionView, opts TokenBudgetOpt
 	rows := make([]string, 0, len(items))
 	for _, it := range items {
 		q := it.Question
+		titleCol := cleanOneLine(q.Title)
+		if q.GitBranch != "" {
+			titleCol += " [branch=" + cleanOneLine(q.GitBranch) + "]"
+		}
 		rows = append(rows, fmt.Sprintf(
 			"%s  %s  %s  %s  %s  %s",
 			padRight(questionDisplayKey(q), 10),
@@ -381,7 +401,7 @@ func formatQuestionsHuman(w io.Writer, items []QuestionView, opts TokenBudgetOpt
 			padRight(questionStatusBadge(q.Status), 12),
 			padRight(truncateRunes(questionActorLabel(it.AskedByHandle, q.AskedByActorID, opts), 14), 14),
 			padRight(truncateRunes(questionLinkLabel(it, opts), 16), 16),
-			cleanOneLine(q.Title),
+			titleCol,
 		))
 	}
 	return writeBudgetedItems(w, header, rows, "(no questions)\n", FormatHuman, opts.MaxTokens)
@@ -404,6 +424,9 @@ func formatProjectDigestHuman(w io.Writer, digest task.ProjectDigest, opts Token
 		countsSummary,
 		width,
 	))
+	if digest.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "Branch: %s\n", digest.GitBranch)
+	}
 
 	if len(digest.ActiveObjectives) > 0 {
 		sb.WriteString("\n── ACTIVE OBJECTIVES ──────────────────────────────────────────────────────────\n")
@@ -431,13 +454,17 @@ func formatBoardHuman(w io.Writer, board BoardView, opts TokenBudgetOptions) err
 	p := board.Project
 	d := board.Digest
 	pStatus := "[" + strings.ToUpper(string(p.Status)) + "]"
+	branchLabel := fallbackDash(p.DefaultBranch)
+	if d.GitBranch != "" {
+		branchLabel = d.GitBranch
+	}
 	countsSummary := fmt.Sprintf(
 		"Ready: %d  |  In Progress: %d  |  Blocked: %d  |  Done: %d   Branch: %s",
 		d.CountsByStatus[task.StatusReady],
 		d.CountsByStatus[task.StatusInProgress],
 		d.CountsByStatus[task.StatusBlocked],
 		d.CountsByStatus[task.StatusDone],
-		fallbackDash(p.DefaultBranch),
+		branchLabel,
 	)
 
 	var sb strings.Builder
@@ -446,6 +473,9 @@ func formatBoardHuman(w io.Writer, board BoardView, opts TokenBudgetOptions) err
 		countsSummary,
 		width,
 	))
+	if d.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "Branch: %s\n", d.GitBranch)
+	}
 
 	sb.WriteString("\n── STRATEGIC GOALS & OBJECTIVES ───────────────────────────────────────────────\n")
 	if len(board.Objectives) == 0 {
@@ -500,19 +530,24 @@ func writeHumanDigestSection(sb *strings.Builder, title string, items []task.Com
 		if t.HasMarkdownDoc {
 			mdBadge = "  [MD]"
 		}
+		branchBadge := ""
+		if t.GitBranch != "" {
+			branchBadge = "  branch=" + t.GitBranch
+		}
 		tags := ""
 		if len(t.Tags) > 0 {
 			tags = "  " + formatTagsInline(t.Tags)
 		}
 		_, _ = fmt.Fprintf(
 			sb,
-			"  %s  %s  %s  %s%s%s%s%s\n",
+			"  %s  %s  %s  %s%s%s%s%s%s\n",
 			padRight(t.Key, 9),
 			padRight(priorityBadge(t.Priority), 8),
 			padRight(sBadge, 13),
 			t.Title,
 			leaseBadge,
 			extBadge,
+			branchBadge,
 			mdBadge,
 			tags,
 		)

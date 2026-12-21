@@ -443,12 +443,21 @@ func TestFlowskInitSubprojectsWorktreesAndGlobalStatus(t *testing.T) {
 	}
 
 	// Verify sibling worktree subpath resolution: running `flowsk task list` from wtSecond/apps/worker resolves WORKER!
-	wtWorkerTasks, _, err := execCLIWithIO(t, rt, filepath.Join(wtSecond, "apps", "worker"), "", "--format", "compact", "task", "list")
+	// Because wtSecond is on feature branch feat/multi-wt and WORKER-1 is unassigned, default list isolates it;
+	// --all-branches confirms WORKER project resolution across sibling worktrees without leaking MPOWER-1.
+	wtWorkerIsolated, _, err := execCLIWithIO(t, rt, filepath.Join(wtSecond, "apps", "worker"), "", "--format", "compact", "task", "list")
 	if err != nil {
-		t.Fatalf("task list inside sibling worktree subpath failed: %v", err)
+		t.Fatalf("branch-isolated task list inside sibling worktree subpath failed: %v", err)
+	}
+	if strings.Contains(wtWorkerIsolated, "WORKER-1") || strings.Contains(wtWorkerIsolated, "MPOWER-1") {
+		t.Fatalf("expected unassigned tasks to be hidden by default on feature branch feat/multi-wt, got:\n%s", wtWorkerIsolated)
+	}
+	wtWorkerTasks, _, err := execCLIWithIO(t, rt, filepath.Join(wtSecond, "apps", "worker"), "", "--format", "compact", "task", "list", "--all-branches")
+	if err != nil {
+		t.Fatalf("task list --all-branches inside sibling worktree subpath failed: %v", err)
 	}
 	if !strings.Contains(wtWorkerTasks, "WORKER-1") || strings.Contains(wtWorkerTasks, "MPOWER-1") {
-		t.Fatalf("expected sibling worktree apps/worker to resolve strictly to WORKER, got:\n%s", wtWorkerTasks)
+		t.Fatalf("expected sibling worktree apps/worker with --all-branches to resolve strictly to WORKER, got:\n%s", wtWorkerTasks)
 	}
 
 	// 6. Run `flowsk status` OUTSIDE any registered folder (`outsideDir`) — MUST succeed with global overview!

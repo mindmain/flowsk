@@ -211,6 +211,12 @@ func extractSliceItems(payload any) ([]any, bool) {
 			return toAnySlice(v.Goals), true
 		}
 		return toAnySlice(v.Tasks), true
+	case []WebhookEventView:
+		return toAnySlice(v), true
+	case []WebhookView:
+		return toAnySlice(v), true
+	case []WebhookDeliveryView:
+		return toAnySlice(v), true
 	}
 	rv := reflect.ValueOf(payload)
 	if rv.IsValid() && rv.Kind() == reflect.Slice {
@@ -289,6 +295,9 @@ func compactTaskLineAt(t TaskSummaryView, now time.Time) string {
 	if t.ParentKey != "" {
 		extras = append(extras, "parent="+t.ParentKey)
 	}
+	if t.GitBranch != "" {
+		extras = append(extras, "branch="+singleLine(t.GitBranch))
+	}
 	if t.Holder != "" {
 		holderTag := "@" + t.Holder
 		if t.LeaseExpiresAt != nil && !t.LeaseExpiresAt.IsZero() {
@@ -331,6 +340,9 @@ func compactQuestionLine(q QuestionView) string {
 	}
 	if q.AnswerMode == "single_select" || q.AnswerMode == "multi_select" {
 		extras = append(extras, "mode="+q.AnswerMode)
+	}
+	if q.GitBranch != "" {
+		extras = append(extras, "branch="+singleLine(q.GitBranch))
 	}
 	if q.AskedBy != "" {
 		extras = append(extras, "@"+singleLine(q.AskedBy))
@@ -380,6 +392,9 @@ func compactObjectiveLine(o ObjectiveView) string {
 	}
 	if o.Owner != "" {
 		tail = append(tail, "@"+o.Owner)
+	}
+	if o.GitBranch != "" {
+		tail = append(tail, "branch="+singleLine(o.GitBranch))
 	}
 	suffix := ""
 	if len(tail) > 0 {
@@ -799,6 +814,52 @@ func renderCompactAt(w io.Writer, payload any, now time.Time) error {
 		return renderCompactIntegrationStatus(w, v)
 	case IntegrationTriggerSyncView:
 		return renderCompactIntegrationTriggerSync(w, v)
+	case WebhookConfigView:
+		_, err := fmt.Fprintf(w, "webhook_config project=%s token=%s updated=%s\n",
+			v.ProjectID, v.SigningToken, formatCompactTime(v.UpdatedAt))
+		return err
+	case WebhookEventView:
+		_, err := fmt.Fprintf(w, "webhook_event type=%s category=%s featured=%t label=%q\n",
+			v.EventType, v.Category, v.Featured, singleLine(v.Label))
+		return err
+	case []WebhookEventView:
+		for _, ev := range v {
+			if _, err := fmt.Fprintf(w, "webhook_event type=%s category=%s featured=%t label=%q\n",
+				ev.EventType, ev.Category, ev.Featured, singleLine(ev.Label)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case WebhookView:
+		_, err := fmt.Fprintf(w, "webhook id=%s enabled=%t status=%s http=%d events=%s url=%s name=%q\n",
+			v.ID, v.Enabled, firstNonEmptyCLI(v.LastDeliveryStatus, "idle"), v.LastHTTPStatus,
+			strings.Join(v.Events, ","), v.TargetURL, singleLine(v.Name))
+		return err
+	case []WebhookView:
+		for _, wh := range v {
+			if _, err := fmt.Fprintf(w, "webhook id=%s enabled=%t status=%s http=%d events=%s url=%s name=%q\n",
+				wh.ID, wh.Enabled, firstNonEmptyCLI(wh.LastDeliveryStatus, "idle"), wh.LastHTTPStatus,
+				strings.Join(wh.Events, ","), wh.TargetURL, singleLine(wh.Name)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case WebhookDeliveryView:
+		_, err := fmt.Fprintf(w, "webhook_delivery id=%s event=%s status=%s http=%d attempts=%d/%d latency_ms=%d err=%q\n",
+			v.ID, v.EventType, v.Status, v.HTTPStatus, v.AttemptCount, v.MaxAttempts, v.DurationMS, singleLine(v.ErrorMessage))
+		return err
+	case []WebhookDeliveryView:
+		for _, d := range v {
+			if _, err := fmt.Fprintf(w, "webhook_delivery id=%s event=%s status=%s http=%d attempts=%d/%d latency_ms=%d err=%q\n",
+				d.ID, d.EventType, d.Status, d.HTTPStatus, d.AttemptCount, d.MaxAttempts, d.DurationMS, singleLine(d.ErrorMessage)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case WebhookTestResultView:
+		_, err := fmt.Fprintf(w, "webhook_test delivery=%s status=%s http=%d latency_ms=%d webhook=%s err=%q\n",
+			v.Delivery.ID, v.Delivery.Status, v.Delivery.HTTPStatus, v.Delivery.DurationMS, v.Webhook.ID, singleLine(v.Delivery.ErrorMessage))
+		return err
 	default:
 		data, err := json.Marshal(payload)
 		if err != nil {
@@ -835,6 +896,7 @@ func renderCompactTaskDetailAt(w io.Writer, v TaskView, now time.Time) error {
 		Labels:         v.Labels,
 		Blocked:        v.Blocked,
 		BlockedBy:      v.BlockedBy,
+		GitBranch:      v.GitBranch,
 	}
 	_, _ = fmt.Fprintln(w, compactTaskLineAt(sum, now))
 	if v.Acceptance != "" {
@@ -869,6 +931,9 @@ func renderCompactDigestAt(w io.Writer, v ProjectDigestView, now time.Time) erro
 	if openQ > 0 {
 		extra = fmt.Sprintf(" open_questions=%d", openQ)
 	}
+	if v.GitBranch != "" {
+		extra += " branch=" + singleLine(v.GitBranch)
+	}
 	_, _ = fmt.Fprintf(w, "DIGEST %s [%s]%s\n", v.ProjectKey, strings.Join(counts, " "), extra)
 	for _, o := range v.Objectives {
 		_, _ = fmt.Fprintf(w, "OBJ %s\n", compactObjectiveLine(o))
@@ -896,6 +961,12 @@ func renderCompactBoardAt(w io.Writer, v BoardView, now time.Time) error {
 	}
 	if v.OrphanIssuesCount > 0 {
 		extra += fmt.Sprintf(" orphans=%d", v.OrphanIssuesCount)
+	}
+	if v.ActiveBranch != "" {
+		extra += " branch=" + singleLine(v.ActiveBranch)
+		if v.TotalUnfilteredTasks > 0 {
+			extra += fmt.Sprintf(" branch_tasks=%d/%d", v.TotalTasks, v.TotalUnfilteredTasks)
+		}
 	}
 	if sc.Total > 0 || sc.Archived > 0 {
 		_, _ = fmt.Fprintf(w, "BOARD %s (%s) total=%d backlog=%d planned=%d in_progress=%d review=%d blocked=%d done=%d canceled=%d claims=%d%s\n",
@@ -937,6 +1008,9 @@ func renderCompactSearchAt(w io.Writer, v SearchView, now time.Time) error {
 			_, _ = fmt.Fprintf(w, "%s — %s (e.g. %s)\n", m.Signature, m.Summary, m.Example)
 		}
 		return nil
+	}
+	if v.ActiveBranch != "" {
+		_, _ = fmt.Fprintf(w, "BRANCH %s\n", singleLine(v.ActiveBranch))
 	}
 	for _, g := range v.Goals {
 		_, _ = fmt.Fprintf(w, "GOAL %s\n", compactObjectiveLine(g))
@@ -1329,6 +1403,55 @@ func renderTSV(w io.Writer, payload any) error {
 			s.Errors,
 		)
 		return err
+	case WebhookConfigView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%s\n",
+			v.ProjectID, v.SigningToken, formatCompactTime(v.UpdatedAt))
+		return err
+	case WebhookEventView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%t\t%s\n",
+			v.EventType, v.Category, v.Featured, singleLine(v.Description))
+		return err
+	case []WebhookEventView:
+		for _, ev := range v {
+			if _, err := fmt.Fprintf(w, "%s\t%s\t%t\t%s\n",
+				ev.EventType, ev.Category, ev.Featured, singleLine(ev.Description)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case WebhookView:
+		_, err := fmt.Fprintf(w, "%s\t%t\t%s\t%d\t%s\t%s\t%s\n",
+			v.ID, v.Enabled, firstNonEmptyCLI(v.LastDeliveryStatus, "idle"), v.LastHTTPStatus,
+			strings.Join(v.Events, ","), singleLine(firstNonEmptyCLI(v.Name, "-")), v.TargetURL)
+		return err
+	case []WebhookView:
+		for _, wh := range v {
+			if _, err := fmt.Fprintf(w, "%s\t%t\t%s\t%d\t%s\t%s\t%s\n",
+				wh.ID, wh.Enabled, firstNonEmptyCLI(wh.LastDeliveryStatus, "idle"), wh.LastHTTPStatus,
+				strings.Join(wh.Events, ","), singleLine(firstNonEmptyCLI(wh.Name, "-")), wh.TargetURL); err != nil {
+				return err
+			}
+		}
+		return nil
+	case WebhookDeliveryView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d/%d\t%d\t%s\t%s\n",
+			v.ID, v.EventType, v.Status, v.HTTPStatus, v.AttemptCount, v.MaxAttempts, v.DurationMS,
+			formatCompactTime(v.CreatedAt), singleLine(firstNonEmptyCLI(v.ErrorMessage, "-")))
+		return err
+	case []WebhookDeliveryView:
+		for _, d := range v {
+			if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d/%d\t%d\t%s\t%s\n",
+				d.ID, d.EventType, d.Status, d.HTTPStatus, d.AttemptCount, d.MaxAttempts, d.DurationMS,
+				formatCompactTime(d.CreatedAt), singleLine(firstNonEmptyCLI(d.ErrorMessage, "-"))); err != nil {
+				return err
+			}
+		}
+		return nil
+	case WebhookTestResultView:
+		_, err := fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%s\t%s\n",
+			v.Delivery.ID, v.Delivery.Status, v.Delivery.HTTPStatus, v.Delivery.DurationMS,
+			v.Webhook.ID, singleLine(firstNonEmptyCLI(v.Delivery.ErrorMessage, "-")))
+		return err
 	default:
 		return renderCompact(w, payload)
 	}
@@ -1340,6 +1463,13 @@ func renderMarkdownAt(w io.Writer, payload any, now time.Time) error {
 		return renderMarkdownWorkspaceOverview(w, v)
 	case BoardView:
 		_, _ = fmt.Fprintf(w, "# Board: %s (%s)\n\n", v.Project.Name, v.Project.Key)
+		if v.ActiveBranch != "" {
+			if v.TotalUnfilteredTasks > 0 {
+				_, _ = fmt.Fprintf(w, "- **Branch**: `%s` (%d/%d tasks — pass `--all-branches` for all)\n", v.ActiveBranch, v.TotalTasks, v.TotalUnfilteredTasks)
+			} else {
+				_, _ = fmt.Fprintf(w, "- **Branch**: `%s` (pass `--all-branches` for all)\n", v.ActiveBranch)
+			}
+		}
 		sc := v.StateCounts
 		if sc.Total > 0 {
 			_, _ = fmt.Fprintf(w, "- **Total**: %d | **Backlog**: %d | **Planned**: %d | **In Progress**: %d | **Review**: %d | **Blocked**: %d | **Done**: %d | **Active Claims**: %d\n\n",
@@ -1486,6 +1616,9 @@ func renderMarkdownQuestion(w io.Writer, v QuestionView) error {
 	if v.AnswerMode == "single_select" || v.AnswerMode == "multi_select" {
 		_, _ = fmt.Fprintf(w, "- **Mode**: `%s`\n", v.AnswerMode)
 	}
+	if v.GitBranch != "" {
+		_, _ = fmt.Fprintf(w, "- **Branch**: `%s`\n", v.GitBranch)
+	}
 	if v.AskedBy != "" {
 		_, _ = fmt.Fprintf(w, "- **Asked By**: `@%s`\n", v.AskedBy)
 	}
@@ -1558,6 +1691,9 @@ func renderMarkdownQuestionList(w io.Writer, v QuestionListResult) error {
 
 func renderMarkdownDigestAt(w io.Writer, v ProjectDigestView, now time.Time) error {
 	_, _ = fmt.Fprintf(w, "# Project Digest: %s (%s)\n\n", v.ProjectKey, firstNonEmptyCLI(v.ProjectName, v.ProjectKey))
+	if v.GitBranch != "" {
+		_, _ = fmt.Fprintf(w, "- **Branch**: `%s`\n\n", v.GitBranch)
+	}
 	if len(v.Objectives) > 0 {
 		_, _ = fmt.Fprintln(w, "## Goals & Milestones")
 		for _, o := range v.Objectives {
@@ -1692,8 +1828,13 @@ func renderHumanAt(w io.Writer, payload any, now time.Time) error {
 		}
 		return tw.Flush()
 	case ObjectiveView:
-		_, err := fmt.Fprintf(w, "Objective: %s — %s\nKind:      %s | Status: %s | Priority: P%d\nProgress:  %s\nOwner:     %s | Target: %s\nSummary:   %s\n",
+		branchLine := ""
+		if v.GitBranch != "" {
+			branchLine = fmt.Sprintf("Branch:    %s\n", v.GitBranch)
+		}
+		_, err := fmt.Fprintf(w, "Objective: %s — %s\nKind:      %s | Status: %s | Priority: P%d\n%sProgress:  %s\nOwner:     %s | Target: %s\nSummary:   %s\n",
 			v.Key, v.Title, v.Kind, v.Status, v.Priority,
+			branchLine,
 			progressBar(v.CompletedTasks, v.TotalTasks, 10),
 			v.Owner, v.TargetDate, v.Summary)
 		return err
@@ -1701,10 +1842,14 @@ func renderHumanAt(w io.Writer, payload any, now time.Time) error {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprintln(tw, "KEY\tKIND\tSTATUS\tPRIO\tPROGRESS\tDUE\tOWNER\tTITLE")
 		for _, o := range v.Items {
+			titleCol := o.Title
+			if o.GitBranch != "" {
+				titleCol += " [branch=" + o.GitBranch + "]"
+			}
 			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\tP%d\t%s\t%s\t%s\t%s\n",
 				o.Key, o.Kind, o.Status, o.Priority,
 				progressBar(o.CompletedTasks, o.TotalTasks, 8),
-				o.TargetDate, o.Owner, o.Title)
+				o.TargetDate, o.Owner, titleCol)
 		}
 		return tw.Flush()
 	case TaskView:
@@ -1725,6 +1870,9 @@ func renderHumanAt(w io.Writer, payload any, now time.Time) error {
 			title := t.Title
 			if t.Blocked {
 				title = "[BLOCKED] " + title
+			}
+			if t.GitBranch != "" {
+				title += " [branch=" + t.GitBranch + "]"
 			}
 			_, _ = fmt.Fprintf(tw, "%s\tP%d\t%s\t%s\t%s\t%s\n",
 				t.Key, t.Priority, t.State, actor, t.ObjectiveKey, title)
@@ -1776,8 +1924,15 @@ func renderHumanSearch(w io.Writer, v SearchView) error {
 		return tw.Flush()
 	}
 	if len(v.Goals) == 0 && len(v.Questions) == 0 && len(v.Tasks) == 0 {
+		if v.ActiveBranch != "" {
+			_, err := fmt.Fprintf(w, "No matches found for query %q on branch %s (pass --all-branches for all).\n", v.Query, v.ActiveBranch)
+			return err
+		}
 		_, err := fmt.Fprintf(w, "No matches found for query %q.\n", v.Query)
 		return err
+	}
+	if v.ActiveBranch != "" {
+		_, _ = fmt.Fprintf(w, "Branch: %s (pass --all-branches for all)\n", v.ActiveBranch)
 	}
 	if len(v.Goals) > 0 {
 		_, _ = fmt.Fprintf(w, "Goals (%d):\n", len(v.Goals))
@@ -1808,6 +1963,9 @@ func renderHumanTaskDetailAt(w io.Writer, v TaskView, now time.Time) error {
 	_, _ = fmt.Fprintf(w, "Task:        %s — %s\nState:       %s | Priority: P%d\n", v.Key, v.Title, v.State, v.Priority)
 	if v.ExternalID != "" {
 		_, _ = fmt.Fprintf(w, "External ID: %s\n", v.ExternalID)
+	}
+	if v.GitBranch != "" {
+		_, _ = fmt.Fprintf(w, "Branch:      %s\n", v.GitBranch)
 	}
 	if v.ObjectiveKey != "" || v.ParentKey != "" {
 		_, _ = fmt.Fprintf(w, "Hierarchy:   objective=%s parent=%s\n", v.ObjectiveKey, v.ParentKey)
@@ -1871,6 +2029,9 @@ func renderHumanQuestionDetail(w io.Writer, v QuestionView) error {
 	}
 	if v.AnswerMode == "single_select" || v.AnswerMode == "multi_select" {
 		_, _ = fmt.Fprintf(w, "Mode:        %s (allow_custom=%t)\n", v.AnswerMode, v.AllowCustomAnswer)
+	}
+	if v.GitBranch != "" {
+		_, _ = fmt.Fprintf(w, "Branch:      %s\n", v.GitBranch)
 	}
 	if v.AskedBy != "" {
 		_, _ = fmt.Fprintf(w, "Asked By:    @%s\n", v.AskedBy)
@@ -1985,6 +2146,9 @@ func renderHumanQuestionList(w io.Writer, v QuestionListResult) error {
 
 func renderHumanDigestAt(w io.Writer, v ProjectDigestView, now time.Time) error {
 	_, _ = fmt.Fprintf(w, "Project Digest: %s (%s)\n", v.ProjectKey, v.ProjectName)
+	if v.GitBranch != "" {
+		_, _ = fmt.Fprintf(w, "Branch: %s\n", v.GitBranch)
+	}
 	if len(v.Objectives) > 0 {
 		_, _ = fmt.Fprintln(w, "\nGoals & Milestones:")
 		for _, o := range v.Objectives {
@@ -2025,6 +2189,14 @@ func renderHumanBoardAt(w io.Writer, v BoardView, now time.Time) error {
 	if len(v.ParentKeys) > 0 {
 		_, _ = fmt.Fprintf(w, "Parent Project: %s (subpath: %s)\n",
 			strings.Join(v.ParentKeys, ", "), firstNonEmptyCLI(v.ScopeSubpath, "."))
+	}
+	if v.ActiveBranch != "" {
+		if v.TotalUnfilteredTasks > 0 {
+			_, _ = fmt.Fprintf(w, "Branch: %s (%d/%d tasks — pass --all-branches for all)\n",
+				v.ActiveBranch, v.TotalTasks, v.TotalUnfilteredTasks)
+		} else {
+			_, _ = fmt.Fprintf(w, "Branch: %s (pass --all-branches for all)\n", v.ActiveBranch)
+		}
 	}
 	sc := v.StateCounts
 	archSuffix := ""
@@ -2328,9 +2500,132 @@ func renderHumanAdminAndSystem(w io.Writer, payload any) error {
 		return renderHumanIntegrationStatus(w, v)
 	case IntegrationTriggerSyncView:
 		return renderHumanIntegrationTriggerSync(w, v)
+	case WebhookConfigView:
+		_, err := fmt.Fprintf(w, "Project:       %s\nSigning Token: %s\nUpdated:       %s\n",
+			v.ProjectID, v.SigningToken, formatHumanTime(v.UpdatedAt))
+		return err
+	case WebhookEventView:
+		return renderHumanWebhookEvents(w, []WebhookEventView{v})
+	case []WebhookEventView:
+		return renderHumanWebhookEvents(w, v)
+	case WebhookView:
+		return renderHumanWebhookDetail(w, v)
+	case []WebhookView:
+		return renderHumanWebhooks(w, v)
+	case WebhookDeliveryView:
+		return renderHumanWebhookDeliveries(w, []WebhookDeliveryView{v})
+	case []WebhookDeliveryView:
+		return renderHumanWebhookDeliveries(w, v)
+	case WebhookTestResultView:
+		_, err := fmt.Fprintf(
+			w,
+			"Webhook Test:  %s\nDelivery ID:   %s\nWebhook ID:    %s\nHTTP Status:   %d\nLatency:       %dms\nError:         %s\nResponse:      %s\n",
+			strings.ToUpper(firstNonEmptyCLI(v.Delivery.Status, "unknown")),
+			v.Delivery.ID,
+			v.Webhook.ID,
+			v.Delivery.HTTPStatus,
+			v.Delivery.DurationMS,
+			firstNonEmptyCLI(singleLine(v.Delivery.ErrorMessage), "-"),
+			firstNonEmptyCLI(singleLine(v.Delivery.ResponseExcerpt), "-"),
+		)
+		return err
 	default:
 		return renderJSON(w, payload)
 	}
+}
+
+func formatCompactTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func formatHumanTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func renderHumanWebhookEvents(w io.Writer, items []WebhookEventView) error {
+	if len(items) == 0 {
+		_, err := fmt.Fprintln(w, "No webhook events registered.")
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "EVENT\tCATEGORY\tFEATURED\tDESCRIPTION")
+	for _, ev := range items {
+		featured := "no"
+		if ev.Featured {
+			featured = "yes"
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+			ev.EventType, ev.Category, featured, singleLine(ev.Description))
+	}
+	return tw.Flush()
+}
+
+func renderHumanWebhookDetail(w io.Writer, v WebhookView) error {
+	_, err := fmt.Fprintf(
+		w,
+		"ID:          %s\nName:        %s\nProject:     %s\nTarget URL:  %s\nEnabled:     %t\nEvents:      %s\nLast Status: %s (HTTP %d)\nLast Error:  %s\nUpdated:     %s\n",
+		v.ID,
+		firstNonEmptyCLI(v.Name, "-"),
+		v.ProjectID,
+		v.TargetURL,
+		v.Enabled,
+		strings.Join(v.Events, ", "),
+		firstNonEmptyCLI(v.LastDeliveryStatus, "idle"),
+		v.LastHTTPStatus,
+		firstNonEmptyCLI(singleLine(v.LastError), "-"),
+		formatHumanTime(v.UpdatedAt),
+	)
+	return err
+}
+
+func renderHumanWebhooks(w io.Writer, items []WebhookView) error {
+	if len(items) == 0 {
+		_, err := fmt.Fprintln(w, "No webhooks configured for this scope.")
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ID\tENABLED\tSTATUS\tHTTP\tEVENTS\tNAME\tTARGET URL")
+	for _, wh := range items {
+		_, _ = fmt.Fprintf(tw, "%s\t%t\t%s\t%d\t%s\t%s\t%s\n",
+			wh.ID,
+			wh.Enabled,
+			firstNonEmptyCLI(wh.LastDeliveryStatus, "idle"),
+			wh.LastHTTPStatus,
+			strings.Join(wh.Events, ","),
+			singleLine(firstNonEmptyCLI(wh.Name, "-")),
+			wh.TargetURL,
+		)
+	}
+	return tw.Flush()
+}
+
+func renderHumanWebhookDeliveries(w io.Writer, items []WebhookDeliveryView) error {
+	if len(items) == 0 {
+		_, err := fmt.Fprintln(w, "No webhook deliveries recorded yet.")
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ID\tEVENT\tSTATUS\tHTTP\tATTEMPTS\tLATENCY\tCREATED\tERROR")
+	for _, d := range items {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d/%d\t%dms\t%s\t%s\n",
+			d.ID,
+			d.EventType,
+			d.Status,
+			d.HTTPStatus,
+			d.AttemptCount,
+			d.MaxAttempts,
+			d.DurationMS,
+			formatHumanTime(d.CreatedAt),
+			firstNonEmptyCLI(singleLine(d.ErrorMessage), "-"),
+		)
+	}
+	return tw.Flush()
 }
 
 func shortConfigInstanceID(id string) string {

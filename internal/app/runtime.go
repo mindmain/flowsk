@@ -216,6 +216,7 @@ func (d *runtimeDeps) SnapshotAdmin() cli.SnapshotAdmin         { return &snapsh
 func (d *runtimeDeps) DockerManager() cli.DockerManager         { return &dockerManagerBridge{rt: d.rt} }
 func (d *runtimeDeps) SyncClient() cli.SyncClient               { return &syncBridge{rt: d.rt} }
 func (d *runtimeDeps) IntegrationClient() cli.IntegrationClient { return &dualModeClient{rt: d.rt} }
+func (d *runtimeDeps) WebhookClient() cli.WebhookClient         { return &webhookModeClient{rt: d.rt} }
 func (d *runtimeDeps) OutputFormatter() cli.OutputFormatter     { return nil }
 
 // localPathBridge adapts `internal/adapter/localpath.FileRegistry` to `cli.LocalPathRegistry`.

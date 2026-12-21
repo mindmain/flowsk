@@ -79,6 +79,7 @@ AI agents can align daily tasks with measurable project outcomes.`,
 		h.newBundleSubcommand(),
 		h.newUpdateSubcommand(),
 		h.newCloseSubcommand(),
+		h.newPlanCompleteSubcommand(),
 	)
 
 	return objCmd
@@ -93,6 +94,8 @@ func (h *objectiveHandler) newCreateSubcommand() *cobra.Command {
 		priority        int
 		targetDate      string
 		owner           string
+		branch          string
+		noBranch        bool
 	)
 
 	cmd := &cobra.Command{
@@ -127,6 +130,10 @@ func (h *objectiveHandler) newCreateSubcommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			effBranch, err := resolveCreateBranch(ctx, cmd, h.opts, branch, noBranch)
+			if err != nil {
+				return err
+			}
 			obj, err := h.client.CreateObjective(ctx, CreateObjectiveInput{
 				Workspace:       ws,
 				Project:         proj,
@@ -138,6 +145,7 @@ func (h *objectiveHandler) newCreateSubcommand() *cobra.Command {
 				Priority:        priority,
 				TargetDate:      strings.TrimSpace(targetDate),
 				Owner:           strings.TrimSpace(owner),
+				GitBranch:       effBranch,
 				Actor:           strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
@@ -154,6 +162,8 @@ func (h *objectiveHandler) newCreateSubcommand() *cobra.Command {
 	cmd.Flags().IntVar(&priority, "priority", 2, "Priority rank: 0=none, 1=urgent, 2=high, 3=medium, 4=low")
 	cmd.Flags().StringVar(&targetDate, "target-date", "", "Optional target date in YYYY-MM-DD format")
 	cmd.Flags().StringVar(&owner, "owner", "", "Responsible actor handle")
+	cmd.Flags().StringVar(&branch, "branch", "", "Logical Git branch to associate (defaults to active feature branch)")
+	cmd.Flags().BoolVar(&noBranch, "no-branch", false, "Create without associating a Git branch even when inside a feature branch")
 	return cmd
 }
 
@@ -201,14 +211,18 @@ func (h *objectiveHandler) newListSubcommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			effBranch, unbranchedOnly, _ := resolveBranchScope(ctx, h.opts)
 			res, err := h.client.ListObjectives(ctx, ListObjectivesInput{
-				Workspace: ws,
-				Project:   proj,
-				Kind:      normKind,
-				Status:    normStatus,
-				Owner:     strings.TrimSpace(owner),
-				Limit:     limit,
-				Cursor:    strings.TrimSpace(cursor),
+				Workspace:      ws,
+				Project:        proj,
+				Kind:           normKind,
+				Status:         normStatus,
+				Owner:          strings.TrimSpace(owner),
+				GitBranch:      effBranch,
+				AllBranches:    h.opts.AllBranches,
+				UnbranchedOnly: unbranchedOnly,
+				Limit:          limit,
+				Cursor:         strings.TrimSpace(cursor),
 			})
 			if err != nil {
 				return err
@@ -314,6 +328,8 @@ func (h *objectiveHandler) newUpdateSubcommand() *cobra.Command {
 		priority        int
 		targetDate      string
 		owner           string
+		branch          string
+		clearBranch     bool
 	)
 
 	cmd := &cobra.Command{
@@ -384,6 +400,15 @@ func (h *objectiveHandler) newUpdateSubcommand() *cobra.Command {
 				in.Owner = &v
 				changed = true
 			}
+			branchPtr, clearFlag, branchChanged, bErr := resolveUpdateBranch(cmd, branch, clearBranch)
+			if bErr != nil {
+				return bErr
+			}
+			if branchChanged {
+				in.GitBranch = branchPtr
+				in.ClearGitBranch = clearFlag
+				changed = true
+			}
 			if !changed {
 				return errors.New("at least one objective field flag must be specified")
 			}
@@ -409,6 +434,8 @@ func (h *objectiveHandler) newUpdateSubcommand() *cobra.Command {
 	cmd.Flags().IntVar(&priority, "priority", -1, "Updated priority rank (0..4)")
 	cmd.Flags().StringVar(&targetDate, "target-date", "", "Updated YYYY-MM-DD target date")
 	cmd.Flags().StringVar(&owner, "owner", "", "Updated owner actor handle")
+	cmd.Flags().StringVar(&branch, "branch", "", "Updated logical Git branch name (pass \"\" or none to clear)")
+	cmd.Flags().BoolVar(&clearBranch, "clear-branch", false, "Clear the associated logical Git branch")
 	return cmd
 }
 
@@ -458,6 +485,49 @@ func (h *objectiveHandler) newCloseSubcommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&resolution, "resolution", "completed", "Closure resolution: completed|canceled|superseded")
 	cmd.Flags().StringVar(&note, "note", "", "Audit summary recorded on objective closure")
+	return cmd
+}
+
+func (h *objectiveHandler) newPlanCompleteSubcommand() *cobra.Command {
+	var note string
+
+	cmd := &cobra.Command{
+		Use:     "plan-complete <objective-id-or-slug>",
+		Aliases: []string{"complete-plan", "plan-ready"},
+		Short:   "Mark planning complete for a draft or active goal (emits plan.completed webhook)",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("objective plan-complete context canceled: %w", err)
+			}
+			ref := strings.TrimSpace(args[0])
+			if ref == "" {
+				return errors.New("objective identifier or slug must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			completer, ok := h.client.(ObjectivePlanCompleter)
+			if !ok {
+				return ErrNotImplemented
+			}
+			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			obj, err := completer.CompletePlan(ctx, CompletePlanInput{
+				Workspace: ws,
+				Project:   proj,
+				Objective: ref,
+				Actor:     strings.TrimSpace(h.opts.Actor),
+				Note:      strings.TrimSpace(note),
+			})
+			if err != nil {
+				return err
+			}
+			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, obj)
+		},
+	}
+
+	cmd.Flags().StringVar(&note, "note", "", "Optional handoff note attached to the plan.completed event")
 	return cmd
 }
 

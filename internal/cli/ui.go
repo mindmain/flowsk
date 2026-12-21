@@ -99,6 +99,7 @@ Capabilities:
 			}
 
 			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			branch, _ := resolveEffectiveBranch(ctx, h.opts)
 			out := cmd.OutOrStdout()
 
 			effective := ServeConfig{
@@ -111,12 +112,16 @@ Capabilities:
 				EnableProfileSwitcher: true,
 				UIWorkspace:           ws,
 				UIProject:             proj,
+				UIBranch:              branch,
 				UIActor:               strings.TrimSpace(h.opts.Actor),
 				OnListen: func(boundAddr string) {
 					uiURL := formatBrowserURL(boundAddr)
 					_, _ = fmt.Fprintf(out, "Flowsk Web UI listening on %s (workspace=%s", uiURL, defaultWorkspace(ws))
 					if proj != "" {
 						_, _ = fmt.Fprintf(out, ", project=%s", proj)
+					}
+					if branch != "" {
+						_, _ = fmt.Fprintf(out, ", branch=%s", branch)
 					}
 					_, _ = fmt.Fprintln(out, ") — press Ctrl+C to stop.")
 					if !noOpen {

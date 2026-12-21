@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mindmain/flowsk/internal/language"
 	"github.com/spf13/cobra"
 )
 
@@ -182,10 +183,15 @@ func (h *boardHandler) fetchBoardPayload(ctx context.Context, cfg boardFetchConf
 	if err != nil {
 		return nil, err
 	}
+	parsedQ := language.ParseSearchQuery(cfg.searchQuery)
+	effBranch, unbranchedOnly, allBranches := effectiveQueryBranchScope(ctx, h.opts, parsedQ)
 	objRes, err := h.objectives.ListObjectives(ctx, ListObjectivesInput{
-		Workspace: ws,
-		Project:   projView.Key,
-		Limit:     200,
+		Workspace:      ws,
+		Project:        projView.Key,
+		GitBranch:      effBranch,
+		AllBranches:    allBranches,
+		UnbranchedOnly: unbranchedOnly,
+		Limit:          200,
 	})
 	if err != nil {
 		return nil, err
@@ -196,6 +202,7 @@ func (h *boardHandler) fetchBoardPayload(ctx context.Context, cfg boardFetchConf
 		Workspace:       ws,
 		Project:         projView.Key,
 		IncludeArchived: true,
+		AllBranches:     true,
 		Priority:        -1,
 		Limit:           500,
 	})
@@ -216,16 +223,19 @@ func (h *boardHandler) fetchBoardPayload(ctx context.Context, cfg boardFetchConf
 		}
 		visibleTasks = append(visibleTasks, it)
 	}
-	if cfg.effState != "" || cfg.onlyBlocked || strings.TrimSpace(cfg.searchQuery) != "" || strings.TrimSpace(cfg.objectiveFilter) != "" {
+	if effBranch != "" || unbranchedOnly || cfg.effState != "" || cfg.onlyBlocked || strings.TrimSpace(cfg.searchQuery) != "" || strings.TrimSpace(cfg.objectiveFilter) != "" {
 		filteredRes, fErr := h.tasks.ListTasks(ctx, ListTasksInput{
-			Workspace: ws,
-			Project:   projView.Key,
-			Objective: strings.TrimSpace(cfg.objectiveFilter),
-			State:     cfg.effState,
-			Blocked:   cfg.onlyBlocked,
-			Query:     strings.TrimSpace(cfg.searchQuery),
-			Priority:  -1,
-			Limit:     500,
+			Workspace:      ws,
+			Project:        projView.Key,
+			Objective:      strings.TrimSpace(cfg.objectiveFilter),
+			State:          cfg.effState,
+			Blocked:        cfg.onlyBlocked,
+			Query:          strings.TrimSpace(cfg.searchQuery),
+			GitBranch:      effBranch,
+			AllBranches:    allBranches,
+			UnbranchedOnly: unbranchedOnly,
+			Priority:       -1,
+			Limit:          500,
 		})
 		if fErr != nil {
 			return nil, fErr
@@ -239,6 +249,13 @@ func (h *boardHandler) fetchBoardPayload(ctx context.Context, cfg boardFetchConf
 	}
 	board := assembleBoardView(projView, states, objRes.Items, visibleTasks, effShowCompleted, strings.TrimSpace(cfg.objectiveFilter), maxPerCol)
 	board.StateCounts = fullCounts
+	if effBranch != "" {
+		board.ActiveBranch = effBranch
+		board.TotalUnfilteredTasks = fullCounts.Total
+	} else if unbranchedOnly {
+		board.ActiveBranch = "none"
+		board.TotalUnfilteredTasks = fullCounts.Total
+	}
 	if orphanRep, oErr := h.tasks.InspectOrphans(ctx, ws); oErr == nil {
 		board.OrphanIssuesCount = orphanRep.TotalIssues
 	}
@@ -419,6 +436,7 @@ func (h *boardHandler) buildSingleProjectSummary(
 		Workspace:       ws,
 		Project:         proj.Key,
 		IncludeArchived: true,
+		AllBranches:     true,
 		Priority:        -1,
 		Limit:           500,
 	})
@@ -426,9 +444,10 @@ func (h *boardHandler) buildSingleProjectSummary(
 		return ProjectStatusSummaryView{}, err
 	}
 	oRes, err := h.objectives.ListObjectives(ctx, ListObjectivesInput{
-		Workspace: ws,
-		Project:   proj.Key,
-		Limit:     200,
+		Workspace:   ws,
+		Project:     proj.Key,
+		AllBranches: true,
+		Limit:       200,
 	})
 	if err != nil {
 		return ProjectStatusSummaryView{}, err

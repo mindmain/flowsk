@@ -85,6 +85,9 @@ func formatObjectivesCompact(w io.Writer, items []ObjectiveProgress, opts TokenB
 			pct = (int64(it.CompletedTasks) * 100) / int64(it.TotalTasks)
 		}
 		line := fmt.Sprintf("obj %s [P%d|%s] %d/%d (%d%%) %q", o.Slug, o.PriorityRank, o.Status, it.CompletedTasks, it.TotalTasks, pct, cleanOneLine(o.Title))
+		if o.GitBranch != "" {
+			line += " branch=" + cleanOneLine(o.GitBranch)
+		}
 		if it.BlockedTasks > 0 {
 			line += fmt.Sprintf(" blk=%d", it.BlockedTasks)
 		}
@@ -94,18 +97,19 @@ func formatObjectivesCompact(w io.Writer, items []ObjectiveProgress, opts TokenB
 }
 
 func formatObjectivesTSV(w io.Writer, items []ObjectiveProgress, opts TokenBudgetOptions) error {
-	header := "rank\tslug\tstatus\tcompleted\ttotal\tblocked\ttitle\n"
+	header := "rank\tslug\tstatus\tcompleted\ttotal\tblocked\tgit_branch\ttitle\n"
 	rows := make([]string, 0, len(items))
 	for _, it := range items {
 		o := it.Objective
 		rows = append(rows, fmt.Sprintf(
-			"%d\t%s\t%s\t%d\t%d\t%d\t%s",
+			"%d\t%s\t%s\t%d\t%d\t%d\t%s\t%s",
 			o.PriorityRank,
 			cleanOneLine(o.Slug),
 			o.Status,
 			it.CompletedTasks,
 			it.TotalTasks,
 			it.BlockedTasks,
+			cleanOneLine(fallbackDash(o.GitBranch)),
 			cleanOneLine(o.Title),
 		))
 	}
@@ -129,6 +133,9 @@ func compactSummaryLine(t task.CompactTaskSummary) string {
 	}
 	if t.ObjectiveSlug != "" {
 		sb.WriteString(" ~" + t.ObjectiveSlug)
+	}
+	if t.GitBranch != "" {
+		sb.WriteString(" branch=" + cleanOneLine(t.GitBranch))
 	}
 	if t.HasMarkdownDoc {
 		sb.WriteString(" md")
@@ -155,6 +162,7 @@ func formatTaskCompact(w io.Writer, item task.Task, opts TokenBudgetOptions) err
 		HolderHandle:           holder,
 		UnresolvedBlockerCount: item.UnresolvedBlockerCount,
 		HasMarkdownDoc:         item.HasMarkdownDoc,
+		GitBranch:              item.GitBranch,
 		Tags:                   item.Tags,
 		UpdatedAt:              item.UpdatedAt,
 	})
@@ -171,9 +179,9 @@ func formatTaskTSV(w io.Writer, item task.Task, opts TokenBudgetOptions) error {
 	if item.ActiveLease != nil && item.ActiveLease.HolderHandle != "" {
 		holder = item.ActiveLease.HolderHandle
 	}
-	header := "key\texternal_id\tkind\tpriority\tstatus\tholder\tblockers\thas_markdown_doc\ttitle\ttags\n"
+	header := "key\texternal_id\tkind\tpriority\tstatus\tholder\tblockers\thas_markdown_doc\tgit_branch\ttitle\ttags\n"
 	row := fmt.Sprintf(
-		"%s\t%s\t%s\tP%d\t%s\t%s\t%d\t%t\t%s\t%s",
+		"%s\t%s\t%s\tP%d\t%s\t%s\t%d\t%t\t%s\t%s\t%s",
 		cleanOneLine(item.Key),
 		cleanOneLine(fallbackDash(item.ExternalID)),
 		item.Kind,
@@ -182,6 +190,7 @@ func formatTaskTSV(w io.Writer, item task.Task, opts TokenBudgetOptions) error {
 		cleanOneLine(holder),
 		item.UnresolvedBlockerCount,
 		item.HasMarkdownDoc,
+		cleanOneLine(fallbackDash(item.GitBranch)),
 		cleanOneLine(item.Title),
 		cleanOneLine(strings.Join(item.Tags, ",")),
 	)
@@ -197,11 +206,11 @@ func formatTaskQueueCompact(w io.Writer, items []task.CompactTaskSummary, opts T
 }
 
 func formatTaskQueueTSV(w io.Writer, items []task.CompactTaskSummary, opts TokenBudgetOptions) error {
-	header := "key\texternal_id\tpriority\tstatus\tholder\tblockers\thas_markdown_doc\ttitle\ttags\n"
+	header := "key\texternal_id\tpriority\tstatus\tholder\tblockers\thas_markdown_doc\tgit_branch\ttitle\ttags\n"
 	rows := make([]string, 0, len(items))
 	for _, t := range items {
 		rows = append(rows, fmt.Sprintf(
-			"%s\t%s\tP%d\t%s\t%s\t%d\t%t\t%s\t%s",
+			"%s\t%s\tP%d\t%s\t%s\t%d\t%t\t%s\t%s\t%s",
 			cleanOneLine(t.Key),
 			cleanOneLine(fallbackDash(t.ExternalID)),
 			t.Priority,
@@ -209,6 +218,7 @@ func formatTaskQueueTSV(w io.Writer, items []task.CompactTaskSummary, opts Token
 			cleanOneLine(fallbackDash(t.HolderHandle)),
 			t.UnresolvedBlockerCount,
 			t.HasMarkdownDoc,
+			cleanOneLine(fallbackDash(t.GitBranch)),
 			cleanOneLine(t.Title),
 			cleanOneLine(strings.Join(t.Tags, ",")),
 		))
@@ -228,6 +238,9 @@ func compactQuestionLine(it QuestionView, opts TokenBudgetOptions) string {
 	}
 	if tsk := resolveOptionalRef(it.TaskKey, q.TaskID, opts); tsk != "" {
 		sb.WriteString(" task=" + cleanOneLine(tsk))
+	}
+	if q.GitBranch != "" {
+		sb.WriteString(" branch=" + cleanOneLine(q.GitBranch))
 	}
 	if askedBy := questionActorLabel(it.AskedByHandle, q.AskedByActorID, opts); askedBy != "-" {
 		if strings.HasPrefix(askedBy, "@") {
@@ -265,7 +278,7 @@ func formatQuestionsCompact(w io.Writer, items []QuestionView, opts TokenBudgetO
 func questionTSVBaseColumns(it QuestionView, opts TokenBudgetOptions) string {
 	q := it.Question
 	return fmt.Sprintf(
-		"%s\tP%d\t%s\t%s\t%s\t%s\t%s\t%s",
+		"%s\tP%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s",
 		cleanOneLine(questionDisplayKey(q)),
 		q.PriorityRank,
 		fallbackQuestionStatus(q.Status),
@@ -273,13 +286,14 @@ func questionTSVBaseColumns(it QuestionView, opts TokenBudgetOptions) string {
 		cleanOneLine(questionActorLabel(it.AnsweredByHandle, derefUUID(q.AnsweredByActorID), opts)),
 		cleanOneLine(fallbackDash(resolveOptionalRef(it.ObjectiveSlug, q.ObjectiveID, opts))),
 		cleanOneLine(fallbackDash(resolveOptionalRef(it.TaskKey, q.TaskID, opts))),
+		cleanOneLine(fallbackDash(q.GitBranch)),
 		cleanOneLine(q.Title),
 	)
 }
 
 func formatQuestionTSV(w io.Writer, item QuestionView, opts TokenBudgetOptions) error {
 	q := item.Question
-	header := "identifier\tpriority\tstatus\tasked_by\tanswered_by\tobjective\ttask\ttitle\tcontext\tanswer\n"
+	header := "identifier\tpriority\tstatus\tasked_by\tanswered_by\tobjective\ttask\tgit_branch\ttitle\tcontext\tanswer\n"
 	row := fmt.Sprintf(
 		"%s\t%s\t%s",
 		questionTSVBaseColumns(item, opts),
@@ -290,7 +304,7 @@ func formatQuestionTSV(w io.Writer, item QuestionView, opts TokenBudgetOptions) 
 }
 
 func formatQuestionsTSV(w io.Writer, items []QuestionView, opts TokenBudgetOptions) error {
-	header := "identifier\tpriority\tstatus\tasked_by\tanswered_by\tobjective\ttask\ttitle\n"
+	header := "identifier\tpriority\tstatus\tasked_by\tanswered_by\tobjective\ttask\tgit_branch\ttitle\n"
 	rows := make([]string, 0, len(items))
 	for _, it := range items {
 		rows = append(rows, questionTSVBaseColumns(it, opts))
@@ -299,14 +313,19 @@ func formatQuestionsTSV(w io.Writer, items []QuestionView, opts TokenBudgetOptio
 }
 
 func formatProjectDigestCompact(w io.Writer, digest task.ProjectDigest, opts TokenBudgetOptions) error {
+	branchPart := ""
+	if digest.GitBranch != "" {
+		branchPart = " branch=" + cleanOneLine(digest.GitBranch)
+	}
 	header := fmt.Sprintf(
-		"digest %s [%s] ready=%d wip=%d blk=%d done=%d\n",
+		"digest %s [%s] ready=%d wip=%d blk=%d done=%d%s\n",
 		digest.ProjectSlug,
 		digest.ProjectKeyPrefix,
 		digest.CountsByStatus[task.StatusReady],
 		digest.CountsByStatus[task.StatusInProgress],
 		digest.CountsByStatus[task.StatusBlocked],
 		digest.CountsByStatus[task.StatusDone],
+		branchPart,
 	)
 	var rows []string
 	for _, o := range digest.ActiveObjectives {
@@ -352,8 +371,12 @@ func formatProjectDigestTSV(w io.Writer, digest task.ProjectDigest, opts TokenBu
 }
 
 func formatBoardCompact(w io.Writer, board BoardView, opts TokenBudgetOptions) error {
+	branchPart := ""
+	if board.Digest.GitBranch != "" {
+		branchPart = " branch=" + cleanOneLine(board.Digest.GitBranch)
+	}
 	header := fmt.Sprintf(
-		"board %s [%s|%s] ready=%d wip=%d blk=%d done=%d\n",
+		"board %s [%s|%s] ready=%d wip=%d blk=%d done=%d%s\n",
 		board.Project.Slug,
 		board.Project.KeyPrefix,
 		board.Project.Status,
@@ -361,6 +384,7 @@ func formatBoardCompact(w io.Writer, board BoardView, opts TokenBudgetOptions) e
 		board.Digest.CountsByStatus[task.StatusInProgress],
 		board.Digest.CountsByStatus[task.StatusBlocked],
 		board.Digest.CountsByStatus[task.StatusDone],
+		branchPart,
 	)
 	var rows []string
 	for _, op := range board.Objectives {

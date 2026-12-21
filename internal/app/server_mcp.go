@@ -31,12 +31,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/formatter"
+	"github.com/mindmain/flowsk/internal/adapter/localpath"
 	"github.com/mindmain/flowsk/internal/adapter/updatecheck"
 	"github.com/mindmain/flowsk/internal/adapter/volume"
 	"github.com/mindmain/flowsk/internal/adapter/webui"
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/language"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc"
@@ -48,6 +50,7 @@ import (
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/synchandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/taskhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/trackerhandler"
+	"github.com/mindmain/flowsk/internal/transport/connectrpc/webhookhandler"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc/workspacehandler"
 	"github.com/mindmain/flowsk/internal/transport/mcp"
 	"github.com/mindmain/flowsk/internal/version"
@@ -287,6 +290,7 @@ func newLocalEngineConnectHandlers(
 		Audit:     audithandler.New(eng.adapter, eng),
 		Sync:      synchandler.New(eng.adapter.TxManager(), newSyncServiceFromEngine(eng)),
 		Tracker:   trackerhandler.New(eng, trackerSyncNotificationHook(broker)),
+		Webhook:   webhookhandler.New(eng),
 	}
 
 	validator, err := connectrpc.NewProtoValidator()
@@ -384,6 +388,21 @@ func startEngineAuditRelay(
 			poller.Start(relayCtx)
 		}()
 	}
+	if eng != nil && eng.webhookDispatcher != nil {
+		if eng.webhookOutboxHook != nil {
+			eng.webhookOutboxHook.SetAfterCommit(func(_ int) {
+				eng.webhookDispatcher.Wake()
+			})
+		}
+		if setter, ok := eng.webhookSvc.(interface{ SetWakeCallback(func()) }); ok {
+			setter.SetWakeCallback(eng.webhookDispatcher.Wake)
+		}
+		relayWG.Add(1)
+		go func() {
+			defer relayWG.Done()
+			eng.webhookDispatcher.Start(relayCtx)
+		}()
+	}
 	return stopRelay, &relayWG
 }
 
@@ -436,6 +455,7 @@ func buildEngineUIBootstrap(
 		WorkspaceSlug: firstNonEmpty(ws.Slug, wsRef),
 		ProjectSlug:   firstNonEmpty(cfg.UIProject, opts.Project),
 		ActorHandle:   sanitizeActorHandle(firstNonEmpty(ident.Handle, actorRef)),
+		GitBranch:     gitref.EffectiveFilter(cfg.UIBranch),
 	}
 	if instID := eng.InstanceID(); instID != uuid.Nil {
 		bootCfg.InstanceID = instID.String()
@@ -463,6 +483,7 @@ type uiConfigAuthenticatedResponse struct {
 	ProjectSlug   string `json:"projectSlug,omitempty"`
 	ActorID       string `json:"actorId,omitempty"`
 	ActorHandle   string `json:"actorHandle,omitempty"`
+	GitBranch     string `json:"gitBranch,omitempty"`
 	AuthRequired  bool   `json:"authRequired"`
 	Authenticated bool   `json:"authenticated"`
 }
@@ -622,6 +643,7 @@ func newUIConfigHandler(bootCfg webui.RuntimeBootstrap, expectedToken string, se
 			ProjectSlug:   bootCfg.ProjectSlug,
 			ActorID:       bootCfg.ActorID,
 			ActorHandle:   bootCfg.ActorHandle,
+			GitBranch:     gitref.EffectiveFilter(bootCfg.GitBranch),
 			AuthRequired:  expectedToken != "",
 			Authenticated: true,
 		})
@@ -801,6 +823,7 @@ func (s *appServerRunner) runRemoteUIProxy(ctx context.Context, cfg cli.ServeCon
 		WorkspaceSlug: firstNonEmpty(cfg.UIWorkspace, opts.Workspace, "default"),
 		ProjectSlug:   firstNonEmpty(cfg.UIProject, opts.Project),
 		ActorHandle:   sanitizeActorHandle(firstNonEmpty(cfg.UIActor, opts.Actor, "web-operator")),
+		GitBranch:     gitref.EffectiveFilter(cfg.UIBranch),
 	}, "remote", bearerToken, sessionSecret); err != nil {
 		return err
 	}
@@ -984,6 +1007,15 @@ func (m *appMCPRunner) NewMCPServer(cfg mcp.Config) mcp.Server {
 			f.SetString(tok)
 		}
 	}
+	if cfg.DynamicBranchCWD && cfg.BranchResolver == nil {
+		cfg.BranchResolver = func(ctx context.Context) string {
+			cwd, err := os.Getwd()
+			if err != nil || strings.TrimSpace(cwd) == "" {
+				return ""
+			}
+			return localpath.InspectDirectoryGit(ctx, cwd).Head.Branch
+		}
+	}
 	bridge := &mcpDepsBridge{
 		client: &dualModeClient{rt: m.rt},
 		fmt:    formatter.NewOutputFormatter(),
@@ -1035,18 +1067,38 @@ func (b *mcpDepsBridge) Search(ctx context.Context, in mcp.SearchInput) (mcp.Sea
 		}, nil
 	}
 
+	effBranch := in.Branch
+	effAllBranches := in.AllBranches
+	effUnbranched := false
+	if parsed.AllBranches {
+		effBranch = ""
+		effAllBranches = true
+		effUnbranched = false
+	} else if parsed.UnbranchedOnly {
+		effBranch = ""
+		effAllBranches = false
+		effUnbranched = true
+	} else if parsed.Branch != "" {
+		effBranch = parsed.Branch
+		effAllBranches = false
+		effUnbranched = false
+	}
+
 	view := cli.SearchView{
 		Query: in.Query,
 		Scope: scope,
 	}
 	if scope == "all" || scope == "tasks" {
 		tRes, err := b.client.ListTasks(ctx, cli.ListTasksInput{
-			Workspace: in.WorkspaceID,
-			Project:   in.ProjectID,
-			State:     in.State,
-			Query:     in.Query,
-			Priority:  -1,
-			Limit:     in.Limit,
+			Workspace:      in.WorkspaceID,
+			Project:        in.ProjectID,
+			State:          in.State,
+			Query:          in.Query,
+			GitBranch:      effBranch,
+			AllBranches:    effAllBranches,
+			UnbranchedOnly: effUnbranched,
+			Priority:       -1,
+			Limit:          in.Limit,
 		})
 		if err != nil {
 			return mcp.SearchOutput{}, err
@@ -1055,9 +1107,12 @@ func (b *mcpDepsBridge) Search(ctx context.Context, in mcp.SearchInput) (mcp.Sea
 	}
 	if (scope == "all" && in.State == "" && !parsed.HasTaskOnlyStatus && len(parsed.Tags) == 0) || scope == "goals" {
 		oRes, err := b.client.ListObjectives(ctx, cli.ListObjectivesInput{
-			Workspace: in.WorkspaceID,
-			Project:   in.ProjectID,
-			Limit:     in.Limit,
+			Workspace:      in.WorkspaceID,
+			Project:        in.ProjectID,
+			GitBranch:      effBranch,
+			AllBranches:    effAllBranches,
+			UnbranchedOnly: effUnbranched,
+			Limit:          in.Limit,
 		})
 		if err != nil {
 			return mcp.SearchOutput{}, err
@@ -1077,13 +1132,16 @@ func (b *mcpDepsBridge) Search(ctx context.Context, in mcp.SearchInput) (mcp.Sea
 			qStatus = normalizeQuestionStatusAlias(in.State)
 		}
 		qRes, err := b.client.ListQuestions(ctx, cli.ListQuestionsInput{
-			Workspace: in.WorkspaceID,
-			Project:   in.ProjectID,
-			Objective: parsed.Objective,
-			Task:      parsed.Task,
-			Status:    qStatus,
-			Query:     strings.Join(parsed.Terms, " "),
-			Limit:     in.Limit,
+			Workspace:      in.WorkspaceID,
+			Project:        in.ProjectID,
+			Objective:      parsed.Objective,
+			Task:           parsed.Task,
+			Status:         qStatus,
+			GitBranch:      effBranch,
+			AllBranches:    effAllBranches,
+			UnbranchedOnly: effUnbranched,
+			Query:          strings.Join(parsed.Terms, " "),
+			Limit:          in.Limit,
 		})
 		if err != nil {
 			return mcp.SearchOutput{}, err
@@ -1142,6 +1200,8 @@ func (b *mcpDepsBridge) Execute(ctx context.Context, in mcp.ExecuteScriptInput) 
 		IdempotencyKey: in.IdempotencyKey,
 		Density:        string(in.Density),
 		MaxTokens:      in.MaxTokens,
+		GitBranch:      in.Branch,
+		AllBranches:    in.AllBranches,
 	})
 	if err != nil {
 		return mcp.ExecuteScriptOutput{}, err
@@ -1194,6 +1254,8 @@ func (b *mcpDepsBridge) digestSingleProject(ctx context.Context, in mcp.DigestIn
 		Project:        in.ProjectID,
 		Objective:      in.ObjectiveID,
 		IncludeBlocked: in.IncludeBlocked,
+		GitBranch:      in.Branch,
+		AllBranches:    in.AllBranches,
 		Limit:          in.Limit,
 		MaxTokens:      in.MaxTokens,
 	})
@@ -1228,10 +1290,12 @@ func (b *mcpDepsBridge) digestWorkspace(ctx context.Context, in mcp.DigestInput)
 
 	qLimit := max(5, in.Limit)
 	qRes, qErr := b.client.ListQuestions(ctx, cli.ListQuestionsInput{
-		Workspace: in.WorkspaceID,
-		Objective: in.ObjectiveID,
-		Status:    "open",
-		Limit:     qLimit,
+		Workspace:   in.WorkspaceID,
+		Objective:   in.ObjectiveID,
+		Status:      "open",
+		GitBranch:   in.Branch,
+		AllBranches: in.AllBranches,
+		Limit:       qLimit,
 	})
 	if qErr != nil {
 		return mcp.DigestOutput{}, qErr
@@ -1248,6 +1312,8 @@ func (b *mcpDepsBridge) digestWorkspace(ctx context.Context, in mcp.DigestInput)
 			Project:        p.Key,
 			Objective:      in.ObjectiveID,
 			IncludeBlocked: in.IncludeBlocked,
+			GitBranch:      in.Branch,
+			AllBranches:    in.AllBranches,
 			Limit:          in.Limit,
 		})
 		if dErr != nil {
@@ -1260,8 +1326,14 @@ func (b *mcpDepsBridge) digestWorkspace(ctx context.Context, in mcp.DigestInput)
 	}
 
 	var bld strings.Builder
-	fmt.Fprintf(&bld, "DIGEST WORKSPACE [projects=%d ready=%d in_progress=%d blocked=%d] open_questions=%d\n",
-		len(projs.Items), readyCount, inProgressCount, blockedCount, len(qRes.Items))
+	branchTag := ""
+	if !in.AllBranches {
+		if eff := gitref.EffectiveFilter(in.Branch); eff != "" {
+			branchTag = " branch=" + eff
+		}
+	}
+	fmt.Fprintf(&bld, "DIGEST WORKSPACE [projects=%d ready=%d in_progress=%d blocked=%d] open_questions=%d%s\n",
+		len(projs.Items), readyCount, inProgressCount, blockedCount, len(qRes.Items), branchTag)
 	for i, q := range qRes.Items {
 		if qLimit > 0 && i >= qLimit {
 			break
@@ -1295,8 +1367,13 @@ func formatCompactDigestWithQuestions(dig cli.ProjectDigestView, limit int) stri
 		return ""
 	}
 	lines := strings.Split(raw, "\n")
-	if len(lines) > 0 && strings.HasPrefix(lines[0], "DIGEST ") && !strings.Contains(lines[0], "open_questions=") {
-		lines[0] = fmt.Sprintf("%s open_questions=%d", lines[0], dig.OpenQuestionsCount)
+	if len(lines) > 0 && strings.HasPrefix(lines[0], "DIGEST ") {
+		if !strings.Contains(lines[0], "open_questions=") {
+			lines[0] = fmt.Sprintf("%s open_questions=%d", lines[0], dig.OpenQuestionsCount)
+		}
+		if dig.GitBranch != "" && !strings.Contains(lines[0], "branch=") {
+			lines[0] = fmt.Sprintf("%s branch=%s", lines[0], dig.GitBranch)
+		}
 	}
 	if !strings.Contains(raw, "\nQUESTION ") && len(dig.OpenQuestions) > 0 {
 		qLimit := max(5, limit)

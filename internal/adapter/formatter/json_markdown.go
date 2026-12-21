@@ -92,6 +92,9 @@ func objectiveProgressToJSONMap(it ObjectiveProgress, opts TokenBudgetOptions) m
 	if o.TargetDate != nil {
 		m["target_date"] = o.TargetDate.UTC().Format("2006-01-02")
 	}
+	if o.GitBranch != "" {
+		m["git_branch"] = o.GitBranch
+	}
 	return m
 }
 
@@ -112,6 +115,9 @@ func taskToJSONMap(t task.Task, opts TokenBudgetOptions) map[string]any {
 	}
 	if t.ExternalID != "" {
 		m["external_id"] = t.ExternalID
+	}
+	if t.GitBranch != "" {
+		m["git_branch"] = t.GitBranch
 	}
 	if t.HasMarkdownDoc {
 		m["has_markdown_doc"] = true
@@ -149,6 +155,9 @@ func compactTaskToJSONMap(t task.CompactTaskSummary, opts TokenBudgetOptions) ma
 	if t.ExternalID != "" {
 		m["external_id"] = t.ExternalID
 	}
+	if t.GitBranch != "" {
+		m["git_branch"] = t.GitBranch
+	}
 	if t.HasMarkdownDoc {
 		m["has_markdown_doc"] = true
 	}
@@ -163,6 +172,9 @@ func compactTaskToJSONMap(t task.CompactTaskSummary, opts TokenBudgetOptions) ma
 	}
 	if t.ParentKey != "" {
 		m["parent_key"] = t.ParentKey
+	}
+	if t.GitBranch != "" {
+		m["git_branch"] = t.GitBranch
 	}
 	if len(t.Tags) > 0 {
 		m["tags"] = append([]string(nil), t.Tags...)
@@ -210,6 +222,9 @@ func questionViewToJSONMap(it QuestionView, opts TokenBudgetOptions) map[string]
 	}
 	if it.TaskKey != "" {
 		m["task_key"] = it.TaskKey
+	}
+	if q.GitBranch != "" {
+		m["git_branch"] = q.GitBranch
 	}
 	if it.AskedByHandle != "" {
 		m["asked_by_handle"] = it.AskedByHandle
@@ -274,6 +289,9 @@ func digestToJSONMap(d task.ProjectDigest, opts TokenBudgetOptions) map[string]a
 		"ready_queue":        ready,
 		"active_leases":      leases,
 		"blocked_tasks":      blocked,
+	}
+	if d.GitBranch != "" {
+		m["git_branch"] = d.GitBranch
 	}
 	if !opts.OmitUUIDs {
 		m["workspace_id"] = d.WorkspaceID.String()
@@ -548,6 +566,9 @@ func formatObjectiveMarkdown(w io.Writer, it ObjectiveProgress, opts TokenBudget
 	var sb strings.Builder
 	_, _ = fmt.Fprintf(&sb, "## Objective: %s (`%s`)\n\n", escapeMD(o.Title), escapeMD(o.Slug))
 	_, _ = fmt.Fprintf(&sb, "- **Status**: `%s`\n- **Progress**: `%s`\n", o.Status, renderProgressBar(it.CompletedTasks, it.TotalTasks, 8))
+	if o.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "- **Branch**: `%s`\n", escapeMD(o.GitBranch))
+	}
 	if o.Summary != "" {
 		_, _ = fmt.Fprintf(&sb, "\n%s\n", truncateRunes(o.Summary, opts.TruncateBodyChars))
 	}
@@ -559,7 +580,11 @@ func formatObjectivesMarkdown(w io.Writer, items []ObjectiveProgress, opts Token
 	rows := make([]string, 0, len(items))
 	for _, it := range items {
 		o := it.Objective
-		rows = append(rows, fmt.Sprintf("| #%d | `%s` | `%s` | `%s` | %s |", o.PriorityRank, escapeMD(o.Slug), o.Status, renderProgressBar(it.CompletedTasks, it.TotalTasks, 8), escapeMD(o.Title)))
+		titleCol := escapeMD(o.Title)
+		if o.GitBranch != "" {
+			titleCol += " `branch=" + escapeMD(o.GitBranch) + "`"
+		}
+		rows = append(rows, fmt.Sprintf("| #%d | `%s` | `%s` | `%s` | %s |", o.PriorityRank, escapeMD(o.Slug), o.Status, renderProgressBar(it.CompletedTasks, it.TotalTasks, 8), titleCol))
 	}
 	return writeBudgetedItems(w, header, rows, "_No objectives._\n", FormatMarkdown, opts.MaxTokens)
 }
@@ -570,6 +595,9 @@ func formatTaskMarkdown(w io.Writer, item task.Task, opts TokenBudgetOptions) er
 	_, _ = fmt.Fprintf(&sb, "- **Priority**: `%s`\n- **Status**: `%s`\n- **Kind**: `%s`\n", priorityBadge(item.Priority), item.Status, item.Kind)
 	if item.ExternalID != "" {
 		_, _ = fmt.Fprintf(&sb, "- **External ID**: `%s`\n", escapeMD(item.ExternalID))
+	}
+	if item.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "- **Branch**: `%s`\n", escapeMD(item.GitBranch))
 	}
 	if item.HasMarkdownDoc {
 		sb.WriteString("- **Markdown Doc**: `true`\n")
@@ -599,7 +627,11 @@ func formatTaskQueueMarkdown(w io.Writer, items []task.CompactTaskSummary, opts 
 		if t.HasMarkdownDoc {
 			md = "`md`"
 		}
-		rows = append(rows, fmt.Sprintf("| `%s` | %s | `%s` | `%s` | %s | %s | %s | %s |", escapeMD(t.Key), ext, priorityBadge(t.Priority), t.Status, escapeMD(lease), md, escapeMD(t.Title), escapeMD(formatTagsInline(t.Tags))))
+		titleCol := escapeMD(t.Title)
+		if t.GitBranch != "" {
+			titleCol += " `branch=" + escapeMD(t.GitBranch) + "`"
+		}
+		rows = append(rows, fmt.Sprintf("| `%s` | %s | `%s` | `%s` | %s | %s | %s | %s |", escapeMD(t.Key), ext, priorityBadge(t.Priority), t.Status, escapeMD(lease), md, titleCol, escapeMD(formatTagsInline(t.Tags))))
 	}
 	return writeBudgetedItems(w, header, rows, "_Queue is empty._\n", FormatMarkdown, opts.MaxTokens)
 }
@@ -617,6 +649,9 @@ func formatQuestionMarkdown(w io.Writer, it QuestionView, opts TokenBudgetOption
 	}
 	if tsk := resolveOptionalRef(it.TaskKey, q.TaskID, opts); tsk != "" {
 		_, _ = fmt.Fprintf(&sb, "- **Task**: `%s`\n", escapeMD(tsk))
+	}
+	if q.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "- **Branch**: `%s`\n", escapeMD(q.GitBranch))
 	}
 	if askedBy := questionActorLabel(it.AskedByHandle, q.AskedByActorID, opts); askedBy != "-" {
 		_, _ = fmt.Fprintf(&sb, "- **Asked By**: `%s`\n", escapeMD(askedBy))
@@ -641,6 +676,10 @@ func formatQuestionsMarkdown(w io.Writer, items []QuestionView, opts TokenBudget
 	rows := make([]string, 0, len(items))
 	for _, it := range items {
 		q := it.Question
+		titleCol := escapeMD(q.Title)
+		if q.GitBranch != "" {
+			titleCol += " `branch=" + escapeMD(q.GitBranch) + "`"
+		}
 		rows = append(rows, fmt.Sprintf(
 			"| `%s` | `%s` | `%s` | %s | %s | %s |",
 			escapeMD(questionDisplayKey(q)),
@@ -648,7 +687,7 @@ func formatQuestionsMarkdown(w io.Writer, items []QuestionView, opts TokenBudget
 			fallbackQuestionStatus(q.Status),
 			escapeMD(questionActorLabel(it.AskedByHandle, q.AskedByActorID, opts)),
 			escapeMD(questionLinkLabel(it, opts)),
-			escapeMD(q.Title),
+			titleCol,
 		))
 	}
 	return writeBudgetedItems(w, header, rows, "_No questions._\n", FormatMarkdown, opts.MaxTokens)
@@ -657,6 +696,9 @@ func formatQuestionsMarkdown(w io.Writer, items []QuestionView, opts TokenBudget
 func formatProjectDigestMarkdown(w io.Writer, d task.ProjectDigest, opts TokenBudgetOptions) error {
 	var sb strings.Builder
 	_, _ = fmt.Fprintf(&sb, "## Project Digest: `%s` (`%s`)\n\n", escapeMD(d.ProjectSlug), escapeMD(d.ProjectKeyPrefix))
+	if d.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "- **Branch**: `%s`\n", escapeMD(d.GitBranch))
+	}
 	_, _ = fmt.Fprintf(&sb, "- Ready: **%d** | In Progress: **%d** | Blocked: **%d** | Done: **%d**\n",
 		d.CountsByStatus[task.StatusReady],
 		d.CountsByStatus[task.StatusInProgress],
@@ -672,6 +714,9 @@ func formatProjectDigestMarkdown(w io.Writer, d task.ProjectDigest, opts TokenBu
 func formatBoardMarkdown(w io.Writer, b BoardView, opts TokenBudgetOptions) error {
 	var sb strings.Builder
 	_, _ = fmt.Fprintf(&sb, "# Board: %s (`%s`)\n\n", escapeMD(b.Project.Name), escapeMD(b.Project.KeyPrefix))
+	if b.Digest.GitBranch != "" {
+		_, _ = fmt.Fprintf(&sb, "- **Branch**: `%s`\n\n", escapeMD(b.Digest.GitBranch))
+	}
 	sb.WriteString("## Objectives\n\n")
 	for _, op := range b.Objectives {
 		_, _ = fmt.Fprintf(&sb, "- **%s** (`%s`): `%s`\n", escapeMD(op.Objective.Title), escapeMD(op.Objective.Slug), renderProgressBar(op.CompletedTasks, op.TotalTasks, 8))

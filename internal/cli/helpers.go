@@ -13,7 +13,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mindmain/flowsk/internal/adapter/localpath"
 	"github.com/mindmain/flowsk/internal/config"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
+	"github.com/mindmain/flowsk/internal/language"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -109,6 +112,111 @@ func resolveOptionalProject(ctx context.Context, opts *GlobalOptions, localPaths
 		projRef = strings.TrimSpace(binding.ProjectKey)
 	}
 	return ws, projRef
+}
+
+// resolveEffectiveBranch returns the normalized active feature Git branch
+// scope and whether it was auto-detected from the current working directory.
+// Base branches (main, master, dev, develop, HEAD, detached) return ("", false).
+// When --all-branches (or --branch all/*) is set, ("", false) is returned.
+func resolveEffectiveBranch(ctx context.Context, opts *GlobalOptions) (string, bool) {
+	branch, _, autoDetected := resolveBranchScope(ctx, opts)
+	return branch, autoDetected
+}
+
+// resolveBranchScope resolves the full CLI branch filter scope including the
+// explicit "none" / "unassigned" selector for unbranched items.
+func resolveBranchScope(ctx context.Context, opts *GlobalOptions) (branch string, unbranchedOnly bool, autoDetected bool) {
+	if opts == nil || opts.AllBranches {
+		return "", false, false
+	}
+	if explicit := strings.TrimSpace(opts.Branch); explicit != "" {
+		switch strings.ToLower(explicit) {
+		case "all", "*":
+			return "", false, false
+		case "none", "unassigned":
+			return "", true, false
+		default:
+			return gitref.EffectiveFilter(explicit), false, false
+		}
+	}
+	cwd, err := os.Getwd()
+	if err != nil || strings.TrimSpace(cwd) == "" {
+		return "", false, false
+	}
+	info := localpath.InspectDirectoryGit(ctx, cwd)
+	if !info.InsideGitRepo {
+		return "", false, false
+	}
+	eff := gitref.EffectiveFilter(info.Head.Branch)
+	return eff, false, eff != ""
+}
+
+// effectiveQueryBranchScope merges CLI global/CWD branch scoping with any
+// explicit branch: / is:unbranched qualifiers present in a parsed search query.
+func effectiveQueryBranchScope(ctx context.Context, opts *GlobalOptions, parsed language.SearchQuery) (branch string, unbranchedOnly bool, allBranches bool) {
+	if parsed.AllBranches {
+		return "", false, true
+	}
+	if parsed.UnbranchedOnly {
+		return "", true, false
+	}
+	if strings.TrimSpace(parsed.Branch) != "" {
+		return gitref.EffectiveFilter(parsed.Branch), false, false
+	}
+	effBranch, effUnbranched, _ := resolveBranchScope(ctx, opts)
+	return effBranch, effUnbranched, opts != nil && opts.AllBranches
+}
+
+// resolveCreateBranch determines the GitBranch assigned when creating a goal,
+// task, or question: explicit --no-branch clears, explicit --branch validates
+// and normalizes, and omitting both inherits the active feature branch.
+func resolveCreateBranch(ctx context.Context, cmd *cobra.Command, opts *GlobalOptions, explicitBranch string, noBranch bool) (string, error) {
+	branchChanged := cmd != nil && cmd.Flags().Changed("branch")
+	if branchChanged && noBranch {
+		return "", errors.New("--branch and --no-branch cannot be used together")
+	}
+	if noBranch {
+		return "", nil
+	}
+	if branchChanged {
+		trimmed := strings.TrimSpace(explicitBranch)
+		if trimmed == "" || strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "unassigned") {
+			return "", nil
+		}
+		norm, violation := gitref.NormalizeBranch(trimmed)
+		if violation != nil {
+			return "", fmt.Errorf("invalid --branch %q: %s", explicitBranch, violation.Description)
+		}
+		return norm, nil
+	}
+	eff, _ := resolveEffectiveBranch(ctx, opts)
+	return eff, nil
+}
+
+// resolveUpdateBranch validates --branch and --clear-branch update flags for
+// goals, tasks, and questions, returning (branchPtr, clearFlag, changed, err).
+func resolveUpdateBranch(cmd *cobra.Command, explicitBranch string, clearBranch bool) (*string, bool, bool, error) {
+	branchChanged := cmd != nil && cmd.Flags().Changed("branch")
+	if branchChanged && clearBranch {
+		return nil, false, false, errors.New("--branch and --clear-branch cannot be used together")
+	}
+	if clearBranch {
+		empty := ""
+		return &empty, true, true, nil
+	}
+	if branchChanged {
+		trimmed := strings.TrimSpace(explicitBranch)
+		if trimmed == "" || strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "unassigned") {
+			empty := ""
+			return &empty, true, true, nil
+		}
+		norm, violation := gitref.NormalizeBranch(trimmed)
+		if violation != nil {
+			return nil, false, false, fmt.Errorf("invalid --branch %q: %s", explicitBranch, violation.Description)
+		}
+		return &norm, false, true, nil
+	}
+	return nil, false, false, nil
 }
 
 func resolveClientConfigPaths(opts *GlobalOptions) (string, string, string, string, error) {

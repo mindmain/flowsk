@@ -97,6 +97,7 @@ func (h *mcpHandler) newServeSubcommand(v *viper.Viper) *cobra.Command {
 			if h.runner == nil {
 				return ErrNotImplemented
 			}
+			defaultBranch, _ := resolveEffectiveBranch(cmd.Context(), h.opts)
 			mcpCfg := mcp.Config{
 				Transport:          kind,
 				HTTPAddr:           resolvedAddr,
@@ -106,6 +107,8 @@ func (h *mcpHandler) newServeSubcommand(v *viper.Viper) *cobra.Command {
 				DefaultWorkspaceID: defaultWorkspace(h.opts.Workspace),
 				DefaultProjectID:   strings.TrimSpace(h.opts.Project),
 				DefaultActorID:     strings.TrimSpace(h.opts.Actor),
+				DefaultBranch:      defaultBranch,
+				DynamicBranchCWD:   kind == mcp.TransportStdio && !h.opts.AllBranches && strings.TrimSpace(h.opts.Branch) == "",
 				MaxTokensDefault:   h.opts.MaxTokens,
 			}
 			setMCPConfigAuthToken(&mcpCfg, firstNonEmptyCLI(h.opts.AuthToken, os.Getenv("FLOWSK_AUTH_TOKEN")))

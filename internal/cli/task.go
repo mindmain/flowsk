@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mindmain/flowsk/internal/language"
 	"github.com/spf13/cobra"
 )
 
@@ -96,6 +97,8 @@ func (h *taskHandler) newCreateSubcommand() *cobra.Command {
 		estimate    int
 		dependsOn   []string
 		acceptance  string
+		branch      string
+		noBranch    bool
 	)
 
 	cmd := &cobra.Command{
@@ -129,6 +132,10 @@ func (h *taskHandler) newCreateSubcommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			effBranch, err := resolveCreateBranch(ctx, cmd, h.opts, branch, noBranch)
+			if err != nil {
+				return err
+			}
 			tv, err := h.client.CreateTask(ctx, CreateTaskInput{
 				Workspace:   ws,
 				Project:     proj,
@@ -145,6 +152,7 @@ func (h *taskHandler) newCreateSubcommand() *cobra.Command {
 				Estimate:    estimate,
 				DependsOn:   cleanStringSlice(dependsOn),
 				Acceptance:  strings.TrimSpace(acceptance),
+				GitBranch:   effBranch,
 				Actor:       strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
@@ -167,6 +175,8 @@ func (h *taskHandler) newCreateSubcommand() *cobra.Command {
 	flags.IntVar(&estimate, "estimate", 0, "Optional complexity estimate points")
 	flags.StringSliceVar(&dependsOn, "depends-on", nil, "Prerequisite task keys that must complete before this task is unblocked")
 	flags.StringVar(&acceptance, "acceptance", "", "Deterministic verification / acceptance criteria")
+	flags.StringVar(&branch, "branch", "", "Logical Git branch to associate (defaults to active feature branch)")
+	flags.BoolVar(&noBranch, "no-branch", false, "Create without associating a Git branch even when inside a feature branch")
 	return cmd
 }
 
@@ -216,21 +226,26 @@ func (h *taskHandler) newListSubcommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			parsedQ := language.ParseSearchQuery(searchQ)
+			effBranch, unbranchedOnly, allBranches := effectiveQueryBranchScope(ctx, h.opts, parsedQ)
 			res, err := h.client.ListTasks(ctx, ListTasksInput{
-				Workspace:  ws,
-				Project:    proj,
-				Objective:  strings.TrimSpace(objective),
-				Parent:     strings.TrimSpace(parent),
-				ExternalID: strings.TrimSpace(externalID),
-				State:      effState,
-				Priority:   priority,
-				Assignee:   strings.TrimSpace(assignee),
-				Labels:     cleanStringSlice(labels),
-				Unclaimed:  unclaimed,
-				Blocked:    blocked,
-				Query:      strings.TrimSpace(searchQ),
-				Limit:      limit,
-				Cursor:     strings.TrimSpace(cursor),
+				Workspace:      ws,
+				Project:        proj,
+				Objective:      strings.TrimSpace(objective),
+				Parent:         strings.TrimSpace(parent),
+				ExternalID:     strings.TrimSpace(externalID),
+				State:          effState,
+				Priority:       priority,
+				Assignee:       strings.TrimSpace(assignee),
+				Labels:         cleanStringSlice(labels),
+				Unclaimed:      unclaimed,
+				Blocked:        blocked,
+				Query:          strings.TrimSpace(searchQ),
+				GitBranch:      effBranch,
+				AllBranches:    allBranches,
+				UnbranchedOnly: unbranchedOnly,
+				Limit:          limit,
+				Cursor:         strings.TrimSpace(cursor),
 			})
 			if err != nil {
 				return err
@@ -318,6 +333,8 @@ func (h *taskHandler) newUpdateSubcommand() *cobra.Command {
 		removeLabels []string
 		estimate     int
 		acceptance   string
+		branch       string
+		clearBranch  bool
 	)
 
 	cmd := &cobra.Command{
@@ -394,6 +411,15 @@ func (h *taskHandler) newUpdateSubcommand() *cobra.Command {
 				in.Acceptance = &v
 				changed = true
 			}
+			branchPtr, clearFlag, branchChanged, bErr := resolveUpdateBranch(cmd, branch, clearBranch)
+			if bErr != nil {
+				return bErr
+			}
+			if branchChanged {
+				in.GitBranch = branchPtr
+				in.ClearGitBranch = clearFlag
+				changed = true
+			}
 			if !changed {
 				return errors.New("at least one task update flag must be specified")
 			}
@@ -423,6 +449,8 @@ func (h *taskHandler) newUpdateSubcommand() *cobra.Command {
 	flags.StringSliceVar(&removeLabels, "remove-label", nil, "Labels to detach")
 	flags.IntVar(&estimate, "estimate", -1, "Updated complexity estimate")
 	flags.StringVar(&acceptance, "acceptance", "", "Updated verification / acceptance criteria")
+	flags.StringVar(&branch, "branch", "", "Updated logical Git branch name (pass \"\" or none to clear)")
+	flags.BoolVar(&clearBranch, "clear-branch", false, "Clear the associated logical Git branch")
 	return cmd
 }
 
@@ -823,14 +851,18 @@ func (h *taskHandler) newNextSubcommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			effBranch, unbranchedOnly, _ := resolveBranchScope(ctx, h.opts)
 			res, err := h.client.NextTask(ctx, NextTaskInput{
-				Workspace: ws,
-				Project:   proj,
-				Objective: strings.TrimSpace(objective),
-				Labels:    cleanStringSlice(labels),
-				Claim:     claim,
-				Actor:     actor,
-				LeaseTTL:  leaseTTL,
+				Workspace:      ws,
+				Project:        proj,
+				Objective:      strings.TrimSpace(objective),
+				Labels:         cleanStringSlice(labels),
+				GitBranch:      effBranch,
+				AllBranches:    h.opts.AllBranches,
+				UnbranchedOnly: unbranchedOnly,
+				Claim:          claim,
+				Actor:          actor,
+				LeaseTTL:       leaseTTL,
 			})
 			if err != nil {
 				return err
@@ -873,10 +905,14 @@ func (h *taskHandler) newDigestSubcommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			effBranch, unbranchedOnly, _ := resolveBranchScope(ctx, h.opts)
 			digest, err := h.client.Digest(ctx, TaskDigestInput{
 				Workspace:      ws,
 				Project:        proj,
 				Objective:      strings.TrimSpace(objective),
+				GitBranch:      effBranch,
+				AllBranches:    h.opts.AllBranches,
+				UnbranchedOnly: unbranchedOnly,
 				IncludeBlocked: includeBlocked,
 				Limit:          limit,
 				MaxTokens:      h.opts.MaxTokens,

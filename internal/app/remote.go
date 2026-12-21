@@ -20,11 +20,13 @@ import (
 	flowsk_question_pb "github.com/mindmain/flowsk/gen/go/flowsk/question/v1"
 	flowsk_task_pb "github.com/mindmain/flowsk/gen/go/flowsk/task/v1"
 	flowsk_tracker_pb "github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1"
+	flowsk_webhook_pb "github.com/mindmain/flowsk/gen/go/flowsk/webhook/v1"
 	flowsk_workspace_pb "github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1"
 	"github.com/mindmain/flowsk/internal/adapter/client"
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/language"
@@ -736,6 +738,7 @@ func (c *dualModeClient) remoteCreateObjective(ctx context.Context, opts cli.Glo
 		SuccessCriteria: strings.Join(in.SuccessCriteria, "\n"),
 		PriorityRank:    &prio,
 		TargetDate:      td,
+		GitBranch:       in.GitBranch,
 	}))
 	if err != nil {
 		return cli.ObjectiveView{}, err
@@ -760,13 +763,14 @@ func (c *dualModeClient) remoteListObjectives(ctx context.Context, opts cli.Glob
 	kindFilter := strings.ToLower(strings.TrimSpace(in.Kind))
 	statusFilter := strings.ToLower(strings.TrimSpace(in.Status))
 	resp, err := sess.prov.ObjectiveClient().ListObjectives(sess.ctx, connect.NewRequest(&flowsk_objective_pb.ListObjectivesRequest{
-		WorkspaceId:  sess.workspaceID.String(),
-		ActorId:      sess.actorID.String(),
-		ProjectId:    projIDPtr,
-		KindFilter:   mapCLIObjectiveKindToProto(kindFilter),
-		StatusFilter: mapCLIObjectiveStatusToProto(statusFilter),
-		PageSize:     int32(min(max(1, in.Limit), 200)),
-		PageToken:    in.Cursor,
+		WorkspaceId:     sess.workspaceID.String(),
+		ActorId:         sess.actorID.String(),
+		ProjectId:       projIDPtr,
+		KindFilter:      mapCLIObjectiveKindToProto(kindFilter),
+		StatusFilter:    mapCLIObjectiveStatusToProto(statusFilter),
+		GitBranchFilter: remoteBranchFilterPtr(in.GitBranch, in.AllBranches, in.UnbranchedOnly),
+		PageSize:        int32(min(max(1, in.Limit), 200)),
+		PageToken:       in.Cursor,
 	}))
 	if err != nil {
 		return cli.ObjectiveListResult{}, err
@@ -813,6 +817,9 @@ func (c *dualModeClient) remoteUpdateObjective(ctx context.Context, opts cli.Glo
 		ObjectiveId: cur.ID,
 		Title:       in.Title,
 		Description: in.Summary,
+	}
+	if err := applyRemoteBranchUpdate("app.remoteUpdateObjective", in.GitBranch, in.ClearGitBranch, &req.GitBranch, &req.ClearGitBranch); err != nil {
+		return cli.ObjectiveView{}, err
 	}
 	if in.SuccessCriteria != nil {
 		joined := strings.Join(*in.SuccessCriteria, "\n")
@@ -863,6 +870,27 @@ func (c *dualModeClient) remoteCloseObjective(ctx context.Context, opts cli.Glob
 		ObjectiveId:       cur.ID,
 		TerminalStatus:    term,
 		ResolutionSummary: in.Note,
+	}))
+	if err != nil {
+		return cli.ObjectiveView{}, err
+	}
+	return protoObjectiveToCLI(resp.Msg.GetObjective()), nil
+}
+
+func (c *dualModeClient) remoteCompletePlan(ctx context.Context, opts cli.GlobalOptions, in cli.CompletePlanInput) (cli.ObjectiveView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.ObjectiveView{}, err
+	}
+	cur, err := c.remoteGetObjective(ctx, opts, in.Workspace, in.Project, in.Objective)
+	if err != nil {
+		return cli.ObjectiveView{}, err
+	}
+	resp, err := sess.prov.ObjectiveClient().CompletePlan(sess.ctx, connect.NewRequest(&flowsk_objective_pb.CompletePlanRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ActorId:     sess.actorID.String(),
+		ObjectiveId: cur.ID,
+		Note:        in.Note,
 	}))
 	if err != nil {
 		return cli.ObjectiveView{}, err
@@ -946,6 +974,7 @@ func (c *dualModeClient) remoteCreateTask(ctx context.Context, opts cli.GlobalOp
 		EstimatePoints:     int32(max(0, in.Estimate)),
 		ExternalId:         strings.TrimSpace(in.ExternalID),
 		Tags:               in.Labels,
+		GitBranch:          in.GitBranch,
 	}))
 	if err != nil {
 		return cli.TaskView{}, err
@@ -997,12 +1026,14 @@ func (c *dualModeClient) remoteListTasks(ctx context.Context, opts cli.GlobalOpt
 		effActorID, _ = sess.resolveOrRegisterRemoteActor(effActor)
 	}
 
+	effBranch, effUnbranched := resolveCLIBranchFilterWithQuery(in.GitBranch, in.AllBranches, in.UnbranchedOnly, parsedQ)
 	resp, err := sess.prov.TaskClient().ListTasks(sess.ctx, connect.NewRequest(&flowsk_task_pb.ListTasksRequest{
 		WorkspaceId:      sess.workspaceID.String(),
 		ActorId:          sess.actorID.String(),
 		ProjectId:        projIDPtr,
 		UnclaimedOnly:    in.Unclaimed,
 		ExternalIdFilter: extFilterPtr,
+		GitBranchFilter:  remoteBranchFilterPtr(effBranch, false, effUnbranched),
 		PageSize:         int32(min(max(100, in.Limit*2), 200)),
 		PageToken:        in.Cursor,
 	}))
@@ -1115,6 +1146,9 @@ func (c *dualModeClient) remoteUpdateTask(ctx context.Context, opts cli.GlobalOp
 		Title:              in.Title,
 		Description:        in.Description,
 		AcceptanceCriteria: in.Acceptance,
+	}
+	if err := applyRemoteBranchUpdate("app.remoteUpdateTask", in.GitBranch, in.ClearGitBranch, &req.GitBranch, &req.ClearGitBranch); err != nil {
+		return cli.TaskView{}, err
 	}
 	if in.ExternalID != nil {
 		trimmed := strings.TrimSpace(*in.ExternalID)
@@ -1490,10 +1524,11 @@ func (c *dualModeClient) remoteNextTask(ctx context.Context, opts cli.GlobalOpti
 	}
 	pid := p.GetId()
 	qResp, err := sess.prov.TaskClient().GetAgentWorkQueue(sess.ctx, connect.NewRequest(&flowsk_task_pb.GetAgentWorkQueueRequest{
-		WorkspaceId: sess.workspaceID.String(),
-		ActorId:     sess.actorID.String(),
-		ProjectId:   &pid,
-		MaxItems:    5,
+		WorkspaceId:     sess.workspaceID.String(),
+		ActorId:         sess.actorID.String(),
+		ProjectId:       &pid,
+		GitBranchFilter: remoteBranchFilterPtr(in.GitBranch, in.AllBranches, in.UnbranchedOnly),
+		MaxItems:        5,
 	}))
 	if err != nil {
 		return cli.NextTaskResult{}, err
@@ -1533,10 +1568,12 @@ func (c *dualModeClient) remoteDigest(ctx context.Context, opts cli.GlobalOption
 	if err != nil {
 		return cli.ProjectDigestView{}, err
 	}
+	branchFilterPtr := remoteBranchFilterPtr(in.GitBranch, in.AllBranches, in.UnbranchedOnly)
 	resp, err := sess.prov.TaskClient().GetProjectDigest(sess.ctx, connect.NewRequest(&flowsk_task_pb.GetProjectDigestRequest{
-		WorkspaceId: sess.workspaceID.String(),
-		ActorId:     sess.actorID.String(),
-		ProjectId:   p.GetId(),
+		WorkspaceId:     sess.workspaceID.String(),
+		ActorId:         sess.actorID.String(),
+		ProjectId:       p.GetId(),
+		GitBranchFilter: branchFilterPtr,
 	}))
 	if err != nil {
 		return cli.ProjectDigestView{}, err
@@ -1568,13 +1605,14 @@ func (c *dualModeClient) remoteDigest(ctx context.Context, opts cli.GlobalOption
 	pageToken := ""
 	for {
 		qResp, qErr := sess.prov.QuestionClient().ListQuestions(sess.ctx, connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
-			WorkspaceId:  sess.workspaceID.String(),
-			ActorId:      sess.actorID.String(),
-			ProjectId:    &projID,
-			ObjectiveId:  objFilterID,
-			StatusFilter: flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN,
-			PageSize:     200,
-			PageToken:    pageToken,
+			WorkspaceId:     sess.workspaceID.String(),
+			ActorId:         sess.actorID.String(),
+			ProjectId:       &projID,
+			ObjectiveId:     objFilterID,
+			StatusFilter:    flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN,
+			GitBranchFilter: branchFilterPtr,
+			PageSize:        200,
+			PageToken:       pageToken,
 		}))
 		if qErr != nil {
 			break
@@ -1590,11 +1628,13 @@ func (c *dualModeClient) remoteDigest(ctx context.Context, opts cli.GlobalOption
 		allOpenPB = allOpenPB[:qDisplayLimit]
 	}
 	openQViews := sess.protoQuestionsToCLI(allOpenPB)
+	effDigestBranch, _ := resolveCLIBranchFilter(in.GitBranch, in.AllBranches, in.UnbranchedOnly)
 	return cli.ProjectDigestView{
 		WorkspaceID:        sess.workspaceID.String(),
 		ProjectID:          p.GetId(),
 		ProjectKey:         p.GetKeyPrefix(),
 		ProjectName:        p.GetName(),
+		GitBranch:          effDigestBranch,
 		GeneratedAt:        dig.GetGeneratedAt().AsTime(),
 		CountsByState:      counts,
 		ReadyQueue:         ready,
@@ -1620,10 +1660,17 @@ func (c *dualModeClient) remoteExecuteScript(ctx context.Context, opts cli.Globa
 	if in.DryRun {
 		mode = flowsk_language_pb.ExecutionMode_EXECUTION_MODE_DRY_RUN
 	}
+	var defBranchPtr *string
+	if !in.AllBranches {
+		if eff := gitref.EffectiveFilter(in.GitBranch); eff != "" {
+			defBranchPtr = &eff
+		}
+	}
 	resp, err := sess.prov.LanguageClient().ExecuteScript(sess.ctx, connect.NewRequest(&flowsk_language_pb.ExecuteScriptRequest{
 		WorkspaceId:      sess.workspaceID.String(),
 		ActorId:          sess.actorID.String(),
 		DefaultProjectId: defProjPtr,
+		DefaultGitBranch: defBranchPtr,
 		Script:           in.Script,
 		Mode:             mode,
 		OutputDensity:    flowsk_language_pb.OutputDensity_OUTPUT_DENSITY_MINIMAL_TOKENS,
@@ -2143,6 +2190,7 @@ func (c *dualModeClient) remoteCreateQuestion(ctx context.Context, opts cli.Glob
 		AnswerMode:        modePB,
 		Options:           mapCLIQuestionOptionsToProto(in.Options),
 		AllowCustomAnswer: in.AllowCustomAnswer,
+		GitBranch:         in.GitBranch,
 		Force:             in.Force,
 	}))
 	if err != nil {
@@ -2192,15 +2240,16 @@ func (c *dualModeClient) remoteListQuestions(ctx context.Context, opts cli.Globa
 		pageSize = int32(min(in.Limit, 200))
 	}
 	resp, err := sess.prov.QuestionClient().ListQuestions(sess.ctx, connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
-		WorkspaceId:  sess.workspaceID.String(),
-		ActorId:      sess.actorID.String(),
-		ProjectId:    projIDPtr,
-		ObjectiveId:  objIDPtr,
-		TaskId:       taskIDPtr,
-		StatusFilter: stFilter,
-		SearchQuery:  strings.TrimSpace(in.Query),
-		PageSize:     pageSize,
-		PageToken:    strings.TrimSpace(in.Cursor),
+		WorkspaceId:     sess.workspaceID.String(),
+		ActorId:         sess.actorID.String(),
+		ProjectId:       projIDPtr,
+		ObjectiveId:     objIDPtr,
+		TaskId:          taskIDPtr,
+		StatusFilter:    stFilter,
+		GitBranchFilter: remoteBranchFilterPtr(in.GitBranch, in.AllBranches, in.UnbranchedOnly),
+		SearchQuery:     strings.TrimSpace(in.Query),
+		PageSize:        pageSize,
+		PageToken:       strings.TrimSpace(in.Cursor),
 	}))
 	if err != nil {
 		return cli.QuestionListResult{}, err
@@ -2239,6 +2288,9 @@ func (c *dualModeClient) remoteUpdateQuestion(ctx context.Context, opts cli.Glob
 		Title:             in.Title,
 		Context:           in.Context,
 		AllowCustomAnswer: in.AllowCustomAnswer,
+	}
+	if err := applyRemoteBranchUpdate("app.remoteUpdateQuestion", in.GitBranch, in.ClearGitBranch, &req.GitBranch, &req.ClearGitBranch); err != nil {
+		return cli.QuestionView{}, err
 	}
 	if in.Priority != nil {
 		pr := int32(*in.Priority)
@@ -2637,6 +2689,7 @@ func (s *remoteSession) protoQuestionsToCLI(items []*flowsk_question_pb.Question
 			ExternalCommentURL:   q.GetExternalCommentUrl(),
 			ExternalReplies:      extReplies,
 			ExternalLastSyncedAt: extLastSynced,
+			GitBranch:            q.GetGitBranch(),
 			AskedBy:              askedBy,
 			AnsweredBy:           answeredBy,
 			AnsweredAt:           answeredAt,
@@ -2769,6 +2822,7 @@ func protoObjectiveToCLI(o *flowsk_objective_pb.Objective) cli.ObjectiveView {
 		Status:          status,
 		Priority:        int(o.GetPriorityRank()),
 		TargetDate:      td,
+		GitBranch:       o.GetGitBranch(),
 		CompletedTasks:  int(o.GetCompletedTaskCount()),
 		TotalTasks:      int(o.GetTotalTaskCount()),
 		CreatedAt:       o.GetCreatedAt().AsTime(),
@@ -2819,6 +2873,7 @@ func protoTaskToCLI(t *flowsk_task_pb.Task) cli.TaskView {
 		Lease:          lease,
 		HasMarkdownDoc: t.GetHasMarkdownDoc(),
 		LastSignalAt:   lastSignalAt,
+		GitBranch:      t.GetGitBranch(),
 		CreatedAt:      t.GetCreatedAt().AsTime(),
 		UpdatedAt:      t.GetUpdatedAt().AsTime(),
 	}
@@ -2941,6 +2996,7 @@ func protoTaskToSummaryCLI(t *flowsk_task_pb.Task) cli.TaskSummaryView {
 		Blocked:        cat == "blocked",
 		HasMarkdownDoc: t.GetHasMarkdownDoc(),
 		LastSignalAt:   lastSignalAt,
+		GitBranch:      t.GetGitBranch(),
 		UpdatedAt:      t.GetUpdatedAt().AsTime(),
 	}
 }
@@ -2964,6 +3020,7 @@ func protoCompactSummaryToCLI(s *flowsk_task_pb.CompactTaskSummary) cli.TaskSumm
 		Blocked:        s.GetIsBlocked(),
 		HasMarkdownDoc: s.GetHasMarkdownDoc(),
 		LastSignalAt:   lastSignalAt,
+		GitBranch:      s.GetGitBranch(),
 	}
 }
 
@@ -3945,4 +4002,291 @@ func hasAllRemoteTags(have, required []string) bool {
 		}
 	}
 	return true
+}
+
+func protoWebhookConfigToCLI(c *flowsk_webhook_pb.ProjectWebhookConfig) cli.WebhookConfigView {
+	if c == nil {
+		return cli.WebhookConfigView{}
+	}
+	return cli.WebhookConfigView{
+		ProjectID:    c.GetProjectId(),
+		WorkspaceID:  c.GetWorkspaceId(),
+		SigningToken: c.GetSigningToken(),
+		CreatedAt:    protoTimeValue(c.GetCreatedAt()),
+		UpdatedAt:    protoTimeValue(c.GetUpdatedAt()),
+	}
+}
+
+func protoWebhookToCLI(w *flowsk_webhook_pb.ProjectWebhook) cli.WebhookView {
+	if w == nil {
+		return cli.WebhookView{}
+	}
+	var lastAt *time.Time
+	if w.GetLastDeliveredAt() != nil && w.GetLastDeliveredAt().IsValid() {
+		t := w.GetLastDeliveredAt().AsTime().UTC()
+		lastAt = &t
+	}
+	return cli.WebhookView{
+		ID:                 w.GetId(),
+		WorkspaceID:        w.GetWorkspaceId(),
+		ProjectID:          w.GetProjectId(),
+		Name:               w.GetName(),
+		TargetURL:          w.GetTargetUrl(),
+		Events:             append([]string(nil), w.GetEvents()...),
+		Enabled:            w.GetEnabled(),
+		LastDeliveryStatus: w.GetLastDeliveryStatus(),
+		LastHTTPStatus:     w.GetLastHttpStatus(),
+		LastDeliveredAt:    lastAt,
+		LastError:          w.GetLastError(),
+		CreatedAt:          protoTimeValue(w.GetCreatedAt()),
+		UpdatedAt:          protoTimeValue(w.GetUpdatedAt()),
+	}
+}
+
+func protoWebhookDeliveryToCLI(d *flowsk_webhook_pb.WebhookDelivery) cli.WebhookDeliveryView {
+	if d == nil {
+		return cli.WebhookDeliveryView{}
+	}
+	status := "pending"
+	switch d.GetStatus() {
+	case flowsk_webhook_pb.WebhookDeliveryStatus_WEBHOOK_DELIVERY_STATUS_DELIVERING:
+		status = "delivering"
+	case flowsk_webhook_pb.WebhookDeliveryStatus_WEBHOOK_DELIVERY_STATUS_SUCCEEDED:
+		status = "succeeded"
+	case flowsk_webhook_pb.WebhookDeliveryStatus_WEBHOOK_DELIVERY_STATUS_FAILED:
+		status = "failed"
+	}
+	var delAt *time.Time
+	if d.GetDeliveredAt() != nil && d.GetDeliveredAt().IsValid() {
+		t := d.GetDeliveredAt().AsTime().UTC()
+		delAt = &t
+	}
+	return cli.WebhookDeliveryView{
+		ID:              d.GetId(),
+		WorkspaceID:     d.GetWorkspaceId(),
+		ProjectID:       d.GetProjectId(),
+		WebhookID:       d.GetWebhookId(),
+		EventType:       d.GetEventType(),
+		ResourceType:    d.GetResourceType(),
+		ResourceID:      d.GetResourceId(),
+		TargetURL:       d.GetTargetUrl(),
+		PayloadJSON:     d.GetPayloadJson(),
+		Status:          status,
+		AttemptCount:    d.GetAttemptCount(),
+		MaxAttempts:     d.GetMaxAttempts(),
+		HTTPStatus:      d.GetHttpStatus(),
+		ResponseExcerpt: d.GetResponseExcerpt(),
+		ErrorMessage:    d.GetErrorMessage(),
+		DurationMS:      d.GetDurationMs(),
+		CreatedAt:       protoTimeValue(d.GetCreatedAt()),
+		DeliveredAt:     delAt,
+	}
+}
+
+func (c *webhookModeClient) remoteWebhookGetToken(ctx context.Context, opts cli.GlobalOptions, wsRef, projRef, actorRef string) (cli.WebhookConfigView, error) {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, wsRef, firstNonEmpty(actorRef, opts.Actor))
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	proj, err := sess.resolveRemoteProject(projRef)
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	resp, err := sess.prov.WebhookClient().GetProjectWebhookConfig(sess.ctx, connect.NewRequest(&flowsk_webhook_pb.GetProjectWebhookConfigRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ProjectId:   proj.GetId(),
+	}))
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	return protoWebhookConfigToCLI(resp.Msg.GetConfig()), nil
+}
+
+func (c *webhookModeClient) remoteWebhookRotateToken(ctx context.Context, opts cli.GlobalOptions, wsRef, projRef, actorRef string) (cli.WebhookConfigView, error) {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, wsRef, firstNonEmpty(actorRef, opts.Actor))
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	proj, err := sess.resolveRemoteProject(projRef)
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	resp, err := sess.prov.WebhookClient().RotateProjectWebhookToken(sess.ctx, connect.NewRequest(&flowsk_webhook_pb.RotateProjectWebhookTokenRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ProjectId:   proj.GetId(),
+	}))
+	if err != nil {
+		return cli.WebhookConfigView{}, err
+	}
+	return protoWebhookConfigToCLI(resp.Msg.GetConfig()), nil
+}
+
+func (c *webhookModeClient) remoteWebhookListEvents(ctx context.Context, opts cli.GlobalOptions, wsRef, actorRef string) ([]cli.WebhookEventView, error) {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, wsRef, firstNonEmpty(actorRef, opts.Actor))
+	if err != nil {
+		return nil, err
+	}
+	resp, err := sess.prov.WebhookClient().ListWebhookEventCatalog(sess.ctx, connect.NewRequest(&flowsk_webhook_pb.ListWebhookEventCatalogRequest{
+		WorkspaceId: sess.workspaceID.String(),
+	}))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]cli.WebhookEventView, 0, len(resp.Msg.GetEvents()))
+	for _, ev := range resp.Msg.GetEvents() {
+		if ev == nil {
+			continue
+		}
+		out = append(out, cli.WebhookEventView{
+			EventType:   ev.GetEventType(),
+			Category:    ev.GetCategory(),
+			Label:       ev.GetLabel(),
+			Description: ev.GetDescription(),
+			Featured:    ev.GetFeatured(),
+		})
+	}
+	return out, nil
+}
+
+func (c *webhookModeClient) remoteWebhookList(ctx context.Context, opts cli.GlobalOptions, wsRef, projRef, actorRef string) ([]cli.WebhookView, error) {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, wsRef, firstNonEmpty(actorRef, opts.Actor))
+	if err != nil {
+		return nil, err
+	}
+	req := &flowsk_webhook_pb.ListWebhooksRequest{
+		WorkspaceId: sess.workspaceID.String(),
+	}
+	if strings.TrimSpace(projRef) != "" {
+		proj, pErr := sess.resolveRemoteProject(projRef)
+		if pErr != nil {
+			return nil, pErr
+		}
+		pid := proj.GetId()
+		req.ProjectId = &pid
+	}
+	resp, err := sess.prov.WebhookClient().ListWebhooks(sess.ctx, connect.NewRequest(req))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]cli.WebhookView, 0, len(resp.Msg.GetWebhooks()))
+	for _, wh := range resp.Msg.GetWebhooks() {
+		out = append(out, protoWebhookToCLI(wh))
+	}
+	return out, nil
+}
+
+func (c *webhookModeClient) remoteWebhookCreate(ctx context.Context, opts cli.GlobalOptions, in cli.WebhookCreateInput) (cli.WebhookView, cli.WebhookConfigView, error) {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.WebhookView{}, cli.WebhookConfigView{}, err
+	}
+	proj, err := sess.resolveRemoteProject(in.Project)
+	if err != nil {
+		return cli.WebhookView{}, cli.WebhookConfigView{}, err
+	}
+	resp, err := sess.prov.WebhookClient().CreateWebhook(sess.ctx, connect.NewRequest(&flowsk_webhook_pb.CreateWebhookRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ProjectId:   proj.GetId(),
+		Name:        in.Name,
+		TargetUrl:   in.TargetURL,
+		Events:      in.Events,
+		Enabled:     in.Enabled,
+	}))
+	if err != nil {
+		return cli.WebhookView{}, cli.WebhookConfigView{}, err
+	}
+	return protoWebhookToCLI(resp.Msg.GetWebhook()), protoWebhookConfigToCLI(resp.Msg.GetConfig()), nil
+}
+
+func (c *webhookModeClient) remoteWebhookUpdate(ctx context.Context, opts cli.GlobalOptions, in cli.WebhookUpdateInput) (cli.WebhookView, error) {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.WebhookView{}, err
+	}
+	resp, err := sess.prov.WebhookClient().UpdateWebhook(sess.ctx, connect.NewRequest(&flowsk_webhook_pb.UpdateWebhookRequest{
+		WorkspaceId:   sess.workspaceID.String(),
+		WebhookId:     strings.TrimSpace(in.WebhookID),
+		Name:          in.Name,
+		TargetUrl:     in.TargetURL,
+		Events:        in.Events,
+		ReplaceEvents: in.ReplaceEvents,
+		Enabled:       in.Enabled,
+	}))
+	if err != nil {
+		return cli.WebhookView{}, err
+	}
+	return protoWebhookToCLI(resp.Msg.GetWebhook()), nil
+}
+
+func (c *webhookModeClient) remoteWebhookDelete(ctx context.Context, opts cli.GlobalOptions, wsRef, actorRef, webhookID string) error {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, wsRef, firstNonEmpty(actorRef, opts.Actor))
+	if err != nil {
+		return err
+	}
+	_, err = sess.prov.WebhookClient().DeleteWebhook(sess.ctx, connect.NewRequest(&flowsk_webhook_pb.DeleteWebhookRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		WebhookId:   strings.TrimSpace(webhookID),
+	}))
+	return err
+}
+
+func (c *webhookModeClient) remoteWebhookTest(ctx context.Context, opts cli.GlobalOptions, wsRef, actorRef, webhookID string) (cli.WebhookTestResultView, error) {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, wsRef, firstNonEmpty(actorRef, opts.Actor))
+	if err != nil {
+		return cli.WebhookTestResultView{}, err
+	}
+	resp, err := sess.prov.WebhookClient().TestWebhook(sess.ctx, connect.NewRequest(&flowsk_webhook_pb.TestWebhookRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		WebhookId:   strings.TrimSpace(webhookID),
+	}))
+	if err != nil {
+		return cli.WebhookTestResultView{}, err
+	}
+	return cli.WebhookTestResultView{
+		Delivery: protoWebhookDeliveryToCLI(resp.Msg.GetDelivery()),
+		Webhook:  protoWebhookToCLI(resp.Msg.GetWebhook()),
+	}, nil
+}
+
+func (c *webhookModeClient) remoteWebhookDeliveries(ctx context.Context, opts cli.GlobalOptions, in cli.WebhookListDeliveriesInput) ([]cli.WebhookDeliveryView, error) {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return nil, err
+	}
+	proj, err := sess.resolveRemoteProject(in.Project)
+	if err != nil {
+		return nil, err
+	}
+	req := &flowsk_webhook_pb.ListWebhookDeliveriesRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ProjectId:   proj.GetId(),
+		Limit:       in.Limit,
+	}
+	if wid := strings.TrimSpace(in.WebhookID); wid != "" {
+		req.WebhookId = &wid
+	}
+	resp, err := sess.prov.WebhookClient().ListWebhookDeliveries(sess.ctx, connect.NewRequest(req))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]cli.WebhookDeliveryView, 0, len(resp.Msg.GetDeliveries()))
+	for _, d := range resp.Msg.GetDeliveries() {
+		out = append(out, protoWebhookDeliveryToCLI(d))
+	}
+	return out, nil
+}
+
+func (c *webhookModeClient) remoteWebhookRetry(ctx context.Context, opts cli.GlobalOptions, wsRef, actorRef, deliveryID string) (cli.WebhookDeliveryView, error) {
+	sess, err := (&dualModeClient{rt: c.rt}).openRemoteSession(ctx, opts, wsRef, firstNonEmpty(actorRef, opts.Actor))
+	if err != nil {
+		return cli.WebhookDeliveryView{}, err
+	}
+	resp, err := sess.prov.WebhookClient().RetryWebhookDelivery(sess.ctx, connect.NewRequest(&flowsk_webhook_pb.RetryWebhookDeliveryRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		DeliveryId:  strings.TrimSpace(deliveryID),
+	}))
+	if err != nil {
+		return cli.WebhookDeliveryView{}, err
+	}
+	return protoWebhookDeliveryToCLI(resp.Msg.GetDelivery()), nil
 }

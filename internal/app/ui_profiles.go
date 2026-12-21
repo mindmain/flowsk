@@ -31,6 +31,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1/flowsk_tracker_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/webhook/v1/flowsk_webhook_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/adapter/updatecheck"
 	"github.com/mindmain/flowsk/internal/adapter/volume"
@@ -38,6 +39,7 @@ import (
 	"github.com/mindmain/flowsk/internal/cli"
 	"github.com/mindmain/flowsk/internal/config"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/transport/connectrpc"
 	"github.com/mindmain/flowsk/internal/version"
 )
@@ -57,6 +59,7 @@ var allConnectServicePrefixes = []string{
 	flowsk_audit_pbconnect.AuditServiceName,
 	flowsk_sync_pbconnect.SyncServiceName,
 	flowsk_tracker_pbconnect.TrackerServiceName,
+	flowsk_webhook_pbconnect.WebhookServiceName,
 }
 
 // uiProfileSummary represents a single sanitized profile descriptor returned by
@@ -1059,6 +1062,7 @@ func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Reques
 				ProjectSlug:   local.bootCfg.ProjectSlug,
 				ActorID:       local.bootCfg.ActorID,
 				ActorHandle:   local.bootCfg.ActorHandle,
+				GitBranch:     gitref.EffectiveFilter(local.bootCfg.GitBranch),
 				AuthRequired:  r.inboundToken != "",
 				Authenticated: true,
 			})
@@ -1091,6 +1095,7 @@ func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Reques
 		WorkspaceSlug: wsSlug,
 		ProjectSlug:   firstNonEmpty(active.Project, r.cfg.UIProject, r.opts.Project),
 		ActorHandle:   sanitizeActorHandle(firstNonEmpty(active.Actor, r.cfg.UIActor, r.opts.Actor, "web-operator")),
+		GitBranch:     gitref.EffectiveFilter(r.cfg.UIBranch),
 		AuthRequired:  r.inboundToken != "",
 		Authenticated: true,
 	}
@@ -1111,6 +1116,9 @@ func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Reques
 			resp.WorkspaceSlug = active.Workspace
 		}
 		resp.ProjectSlug = firstNonEmpty(active.Project, r.cfg.UIProject, remoteCfg.ProjectSlug)
+		if resp.GitBranch == "" {
+			resp.GitBranch = gitref.EffectiveFilter(remoteCfg.GitBranch)
+		}
 		if remoteCfg.ActorHandle != "" && active.Actor == "" {
 			resp.ActorHandle = sanitizeActorHandle(remoteCfg.ActorHandle)
 			resp.ActorID = remoteCfg.ActorID
@@ -1126,6 +1134,7 @@ func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Reques
 				resp.ProjectSlug = ""
 				resp.WorkspaceID = ""
 				resp.ActorID = ""
+				resp.GitBranch = ""
 				if usedToken != "" {
 					r.mu.Lock()
 					if r.sessionTokens[active.Name] == usedToken {
@@ -1143,6 +1152,7 @@ func (r *uiProfileRouter) HandleUIConfig(w http.ResponseWriter, req *http.Reques
 		resp.ProjectSlug = ""
 		resp.WorkspaceID = ""
 		resp.ActorID = ""
+		resp.GitBranch = ""
 		if usedToken != "" {
 			r.mu.Lock()
 			if r.sessionTokens[active.Name] == usedToken {

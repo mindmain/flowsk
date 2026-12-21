@@ -62,6 +62,9 @@ type ServeConfig struct {
 	// UIProject seeds the initial focused project key/slug/UUID for the Web UI bootstrap endpoint.
 	UIProject string `json:"ui_project,omitempty"`
 
+	// UIBranch seeds the initial active feature Git branch for the Web UI bootstrap endpoint.
+	UIBranch string `json:"ui_branch,omitempty"`
+
 	// UIActor seeds the default operator handle for the Web UI bootstrap endpoint.
 	UIActor string `json:"ui_actor,omitempty"`
 
@@ -479,6 +482,9 @@ type CreateObjectiveInput struct {
 	// Owner identifies the responsible actor handle.
 	Owner string `json:"owner,omitempty"`
 
+	// GitBranch optionally associates this objective with a logical Git branch.
+	GitBranch string `json:"git_branch,omitempty"`
+
 	// Actor identifies the principal creating the objective.
 	Actor string `json:"actor,omitempty"`
 }
@@ -499,6 +505,15 @@ type ListObjectivesInput struct {
 
 	// Owner filters by responsible actor handle when non-empty.
 	Owner string `json:"owner,omitempty"`
+
+	// GitBranch optionally restricts results to objectives matching a logical feature branch.
+	GitBranch string `json:"git_branch,omitempty"`
+
+	// AllBranches disables default feature-branch isolation when true.
+	AllBranches bool `json:"all_branches,omitempty"`
+
+	// UnbranchedOnly restricts results to objectives with no assigned Git branch when true.
+	UnbranchedOnly bool `json:"unbranched_only,omitempty"`
 
 	// Limit bounds the maximum objectives returned.
 	Limit int `json:"limit"`
@@ -538,6 +553,12 @@ type UpdateObjectiveInput struct {
 
 	// Owner updates the responsible actor handle when non-nil.
 	Owner *string `json:"owner,omitempty"`
+
+	// GitBranch updates the associated logical Git branch when non-nil (empty string clears it).
+	GitBranch *string `json:"git_branch,omitempty"`
+
+	// ClearGitBranch explicitly clears the associated logical Git branch when true.
+	ClearGitBranch bool `json:"clear_git_branch,omitempty"`
 
 	// Actor identifies the principal performing the update.
 	Actor string `json:"actor,omitempty"`
@@ -602,6 +623,9 @@ type ObjectiveView struct {
 
 	// Owner identifies the responsible actor handle.
 	Owner string `json:"owner,omitempty"`
+
+	// GitBranch holds the optional logical Git branch name associated with this objective.
+	GitBranch string `json:"git_branch,omitempty"`
 
 	// Resolution records closure resolution when closed.
 	Resolution string `json:"resolution,omitempty"`
@@ -678,6 +702,9 @@ type CreateTaskInput struct {
 	// Acceptance defines deterministic verification criteria.
 	Acceptance string `json:"acceptance,omitempty"`
 
+	// GitBranch optionally associates this task with a logical Git branch.
+	GitBranch string `json:"git_branch,omitempty"`
+
 	// Actor identifies the principal creating the task.
 	Actor string `json:"actor,omitempty"`
 }
@@ -724,6 +751,15 @@ type ListTasksInput struct {
 	// (e.g., `state:done #storage "sqlite wal"`).
 	Query string `json:"query,omitempty"`
 
+	// GitBranch optionally restricts results to tasks matching a logical feature branch.
+	GitBranch string `json:"git_branch,omitempty"`
+
+	// AllBranches disables default feature-branch isolation when true.
+	AllBranches bool `json:"all_branches,omitempty"`
+
+	// UnbranchedOnly restricts results to tasks with no assigned or inherited branch when true.
+	UnbranchedOnly bool `json:"unbranched_only,omitempty"`
+
 	// Limit caps maximum tasks returned.
 	Limit int `json:"limit"`
 
@@ -757,6 +793,9 @@ type SearchView struct {
 
 	// Scope identifies the searched domain ("all", "tasks", "goals", "sdk").
 	Scope string `json:"scope"`
+
+	// ActiveBranch holds the active normalized feature Git branch filter (empty when showing all).
+	ActiveBranch string `json:"active_branch,omitempty"`
 
 	// Tasks contains matching task summaries.
 	Tasks []TaskSummaryView `json:"tasks,omitempty"`
@@ -835,6 +874,12 @@ type UpdateTaskInput struct {
 
 	// Acceptance updates verification criteria when non-nil.
 	Acceptance *string `json:"acceptance,omitempty"`
+
+	// GitBranch updates the associated logical Git branch when non-nil (empty string clears it).
+	GitBranch *string `json:"git_branch,omitempty"`
+
+	// ClearGitBranch explicitly clears the associated logical Git branch when true.
+	ClearGitBranch bool `json:"clear_git_branch,omitempty"`
 
 	// Actor identifies the principal updating the task.
 	Actor string `json:"actor,omitempty"`
@@ -998,6 +1043,15 @@ type NextTaskInput struct {
 	// Labels requires all listed capability labels.
 	Labels []string `json:"labels,omitempty"`
 
+	// GitBranch optionally restricts selection to tasks matching a logical feature branch.
+	GitBranch string `json:"git_branch,omitempty"`
+
+	// AllBranches disables default feature-branch isolation when true.
+	AllBranches bool `json:"all_branches,omitempty"`
+
+	// UnbranchedOnly restricts selection to tasks with no assigned or inherited branch when true.
+	UnbranchedOnly bool `json:"unbranched_only,omitempty"`
+
 	// Claim atomically acquires a lease on the selected task when true.
 	Claim bool `json:"claim"`
 
@@ -1018,6 +1072,15 @@ type TaskDigestInput struct {
 
 	// Objective optionally scopes the digest to one objective.
 	Objective string `json:"objective,omitempty"`
+
+	// GitBranch optionally restricts the digest to a logical feature branch.
+	GitBranch string `json:"git_branch,omitempty"`
+
+	// AllBranches disables default feature-branch isolation when true.
+	AllBranches bool `json:"all_branches,omitempty"`
+
+	// UnbranchedOnly restricts the digest to items with no assigned or inherited branch when true.
+	UnbranchedOnly bool `json:"unbranched_only,omitempty"`
 
 	// IncludeBlocked includes blocked tasks in the digest when true.
 	IncludeBlocked bool `json:"include_blocked"`
@@ -1128,6 +1191,9 @@ type TaskSummaryView struct {
 	// HasMarkdownDoc reports whether an extended Markdown document exists for this task.
 	HasMarkdownDoc bool `json:"has_markdown_doc,omitempty"`
 
+	// GitBranch holds the effective logical Git branch name (task or inherited objective branch).
+	GitBranch string `json:"git_branch,omitempty"`
+
 	// LastSignalAt is the optional UTC timestamp of the most recent agent/CLI/MCP signal.
 	LastSignalAt *time.Time `json:"last_signal_at,omitempty"`
 
@@ -1213,6 +1279,9 @@ type TaskView struct {
 	// HasMarkdownDoc reports whether an extended Markdown document exists for this task.
 	HasMarkdownDoc bool `json:"has_markdown_doc,omitempty"`
 
+	// GitBranch holds the optional logical Git branch name associated with this task.
+	GitBranch string `json:"git_branch,omitempty"`
+
 	// LastSignalAt is the optional UTC timestamp of the most recent agent/CLI/MCP signal.
 	LastSignalAt *time.Time `json:"last_signal_at,omitempty"`
 
@@ -1255,6 +1324,9 @@ type ProjectDigestView struct {
 
 	// ProjectName is the human-readable project name.
 	ProjectName string `json:"project_name,omitempty"`
+
+	// GitBranch holds the active normalized feature Git branch filter applied to this digest.
+	GitBranch string `json:"git_branch,omitempty"`
 
 	// GeneratedAt is the UTC snapshot timestamp.
 	GeneratedAt time.Time `json:"generated_at"`
@@ -1441,6 +1513,12 @@ type BoardView struct {
 	// TotalTasks counts all matching tasks across board columns.
 	TotalTasks int `json:"total_tasks"`
 
+	// ActiveBranch holds the active normalized feature Git branch filter (empty when showing all).
+	ActiveBranch string `json:"active_branch,omitempty"`
+
+	// TotalUnfilteredTasks holds the total non-archived task count across all branches when ActiveBranch is active.
+	TotalUnfilteredTasks int `json:"total_unfiltered_tasks,omitempty"`
+
 	// OrphanIssuesCount counts detected orphan `.md` files or broken DB Markdown references.
 	OrphanIssuesCount int `json:"orphan_issues_count,omitempty"`
 }
@@ -1454,6 +1532,12 @@ type ExecuteScriptInput struct {
 
 	// Project optionally provides an ambient default project UUID, slug, or key.
 	Project string `json:"project,omitempty"`
+
+	// GitBranch optionally scopes Code Mode execution to a logical feature Git branch.
+	GitBranch string `json:"git_branch,omitempty"`
+
+	// AllBranches disables default feature-branch isolation during script execution when true.
+	AllBranches bool `json:"all_branches,omitempty"`
 
 	// Actor identifies the executing human or agent handle.
 	Actor string `json:"actor,omitempty"`
@@ -2290,6 +2374,9 @@ type CreateQuestionInput struct {
 	// Force bypasses the soft server-side deduplication check when true.
 	Force bool `json:"force,omitempty"`
 
+	// GitBranch optionally associates this question with a logical Git branch.
+	GitBranch string `json:"git_branch,omitempty"`
+
 	// Actor identifies the human or agent raising the question.
 	Actor string `json:"actor,omitempty"`
 }
@@ -2313,6 +2400,15 @@ type ListQuestionsInput struct {
 
 	// Query optionally matches across identifier, title, context, and answer text.
 	Query string `json:"query,omitempty"`
+
+	// GitBranch optionally restricts results to questions matching a logical feature branch.
+	GitBranch string `json:"git_branch,omitempty"`
+
+	// AllBranches disables default feature-branch isolation when true.
+	AllBranches bool `json:"all_branches,omitempty"`
+
+	// UnbranchedOnly restricts results to questions with no direct or inherited branch when true.
+	UnbranchedOnly bool `json:"unbranched_only,omitempty"`
 
 	// Limit caps the maximum number of questions returned.
 	Limit int `json:"limit"`
@@ -2370,6 +2466,12 @@ type UpdateQuestionInput struct {
 
 	// AllowCustomAnswer updates whether custom answers/notes are permitted when non-nil.
 	AllowCustomAnswer *bool `json:"allow_custom_answer,omitempty"`
+
+	// GitBranch updates the associated logical Git branch when non-nil (empty string clears it).
+	GitBranch *string `json:"git_branch,omitempty"`
+
+	// ClearGitBranch explicitly clears the associated logical Git branch when true.
+	ClearGitBranch bool `json:"clear_git_branch,omitempty"`
 
 	// Actor identifies the principal updating the question.
 	Actor string `json:"actor,omitempty"`
@@ -2583,6 +2685,9 @@ type QuestionView struct {
 
 	// AnsweredAt is the UTC resolution timestamp when answered or dismissed.
 	AnsweredAt *time.Time `json:"answered_at,omitempty"`
+
+	// GitBranch holds the optional logical Git branch name associated with this question.
+	GitBranch string `json:"git_branch,omitempty"`
 
 	// CreatedAt is the UTC creation timestamp.
 	CreatedAt time.Time `json:"created_at"`
@@ -4659,6 +4764,214 @@ type IntegrationClient interface {
 	SyncReplies(ctx context.Context, in IntegrationSyncRepliesInput) (IntegrationSyncRepliesView, error)
 }
 
+// ObjectivePlanCompleter is an optional extension on ObjectiveClient allowing
+// explicit completion of an objective's planning phase (`plan.completed`).
+type ObjectivePlanCompleter interface {
+	// CompletePlan marks planning complete on a draft or active objective.
+	CompletePlan(ctx context.Context, in CompletePlanInput) (ObjectiveView, error)
+}
+
+// CompletePlanInput supplies parameters for `flowsk goal plan-complete`.
+type CompletePlanInput struct {
+	// Workspace is the workspace slug or UUID.
+	Workspace string
+	// Project is the project key, slug, or UUID.
+	Project string
+	// Objective is the objective slug or UUID.
+	Objective string
+	// Actor is the optional caller actor handle.
+	Actor string
+	// Note is an optional completion note attached to the plan.completed event.
+	Note string
+}
+
+// WebhookConfigView holds the redacted-free per-project webhook token configuration.
+type WebhookConfigView struct {
+	// ProjectID is the owning logical project UUID.
+	ProjectID string `json:"projectId"`
+	// WorkspaceID is the owning workspace UUID.
+	WorkspaceID string `json:"workspaceId"`
+	// SigningToken is the shared visible project security token.
+	SigningToken string `json:"signingToken"`
+	// CreatedAt is the creation timestamp.
+	CreatedAt time.Time `json:"createdAt"`
+	// UpdatedAt is the last modification timestamp.
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// WebhookEventView describes one subscribable outbound webhook event type.
+type WebhookEventView struct {
+	// EventType is the canonical event identifier.
+	EventType string `json:"eventType"`
+	// Category groups related events in UI/CLI output.
+	Category string `json:"category"`
+	// Label is the concise display label.
+	Label string `json:"label"`
+	// Description explains when the event fires.
+	Description string `json:"description"`
+	// Featured highlights primary automation triggers.
+	Featured bool `json:"featured"`
+}
+
+// WebhookView represents one project webhook subscription in CLI output.
+type WebhookView struct {
+	// ID is the webhook UUID.
+	ID string `json:"id"`
+	// WorkspaceID is the workspace UUID.
+	WorkspaceID string `json:"workspaceId"`
+	// ProjectID is the project UUID.
+	ProjectID string `json:"projectId"`
+	// Name is the operator label.
+	Name string `json:"name"`
+	// TargetURL is the destination HTTP/HTTPS endpoint URL.
+	TargetURL string `json:"targetUrl"`
+	// Events lists subscribed event types.
+	Events []string `json:"events"`
+	// Enabled toggles active delivery dispatch.
+	Enabled bool `json:"enabled"`
+	// LastDeliveryStatus reports idle, ok, or failed.
+	LastDeliveryStatus string `json:"lastDeliveryStatus"`
+	// LastHTTPStatus reports the latest HTTP response code.
+	LastHTTPStatus int32 `json:"lastHttpStatus"`
+	// LastDeliveredAt reports the latest delivery completion timestamp, if any.
+	LastDeliveredAt *time.Time `json:"lastDeliveredAt,omitempty"`
+	// LastError reports the latest error message, if any.
+	LastError string `json:"lastError,omitempty"`
+	// CreatedAt is the creation timestamp.
+	CreatedAt time.Time `json:"createdAt"`
+	// UpdatedAt is the last update timestamp.
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// WebhookDeliveryView represents one outbound webhook delivery log entry in CLI output.
+type WebhookDeliveryView struct {
+	// ID is the delivery UUID.
+	ID string `json:"id"`
+	// WorkspaceID is the workspace UUID.
+	WorkspaceID string `json:"workspaceId"`
+	// ProjectID is the project UUID.
+	ProjectID string `json:"projectId"`
+	// WebhookID is the parent webhook UUID.
+	WebhookID string `json:"webhookId"`
+	// EventType is the emitted event identifier.
+	EventType string `json:"eventType"`
+	// ResourceType is the affected resource type.
+	ResourceType string `json:"resourceType,omitempty"`
+	// ResourceID is the affected resource identifier.
+	ResourceID string `json:"resourceId,omitempty"`
+	// TargetURL snapshots the destination URL.
+	TargetURL string `json:"targetUrl"`
+	// PayloadJSON holds the canonical serialized JSON payload body.
+	PayloadJSON string `json:"payloadJson"`
+	// Status is pending, delivering, succeeded, or failed.
+	Status string `json:"status"`
+	// AttemptCount is the number of attempts executed.
+	AttemptCount int32 `json:"attemptCount"`
+	// MaxAttempts is the maximum configured retry attempts.
+	MaxAttempts int32 `json:"maxAttempts"`
+	// HTTPStatus is the listener response code (0 if pending or transport error).
+	HTTPStatus int32 `json:"httpStatus"`
+	// ResponseExcerpt holds a truncated response body snippet.
+	ResponseExcerpt string `json:"responseExcerpt,omitempty"`
+	// ErrorMessage holds a truncated failure message.
+	ErrorMessage string `json:"errorMessage,omitempty"`
+	// DurationMS is the round-trip latency in milliseconds.
+	DurationMS int64 `json:"durationMs"`
+	// CreatedAt is the enqueue timestamp.
+	CreatedAt time.Time `json:"createdAt"`
+	// DeliveredAt is the completion timestamp, if completed.
+	DeliveredAt *time.Time `json:"deliveredAt,omitempty"`
+}
+
+// WebhookTestResultView wraps the delivery outcome and updated webhook after Test.
+type WebhookTestResultView struct {
+	// Delivery is the synthetic webhook.test delivery record.
+	Delivery WebhookDeliveryView `json:"delivery"`
+	// Webhook is the updated webhook health snapshot.
+	Webhook WebhookView `json:"webhook"`
+}
+
+// WebhookCreateInput holds CLI parameters for creating a webhook subscription.
+type WebhookCreateInput struct {
+	// Workspace is the workspace slug or UUID.
+	Workspace string
+	// Project is the project key, slug, or UUID.
+	Project string
+	// Actor is the optional actor handle.
+	Actor string
+	// Name is the display label.
+	Name string
+	// TargetURL is the destination HTTP/HTTPS URL.
+	TargetURL string
+	// Events lists subscribed event types (or ["*"]).
+	Events []string
+	// Enabled toggles active delivery dispatch.
+	Enabled bool
+}
+
+// WebhookUpdateInput holds CLI parameters for updating a webhook subscription.
+type WebhookUpdateInput struct {
+	// Workspace is the workspace slug or UUID.
+	Workspace string
+	// Actor is the optional actor handle.
+	Actor string
+	// WebhookID is the target webhook UUID.
+	WebhookID string
+	// Name updates the label when non-nil.
+	Name *string
+	// TargetURL updates the destination URL when non-nil.
+	TargetURL *string
+	// Events replaces subscribed events when ReplaceEvents is true.
+	Events []string
+	// ReplaceEvents controls whether Events overwrites the current subscription list.
+	ReplaceEvents bool
+	// Enabled updates the active flag when non-nil.
+	Enabled *bool
+}
+
+// WebhookListDeliveriesInput holds CLI parameters for listing webhook delivery logs.
+type WebhookListDeliveriesInput struct {
+	// Workspace is the workspace slug or UUID.
+	Workspace string
+	// Project is the project key, slug, or UUID.
+	Project string
+	// Actor is the optional actor handle.
+	Actor string
+	// WebhookID optionally restricts logs to one webhook UUID.
+	WebhookID string
+	// Limit bounds the maximum rows returned (1..100).
+	Limit int32
+}
+
+// WebhookClient defines the local/remote client port for `flowsk webhook`.
+type WebhookClient interface {
+	// GetToken retrieves (creating lazily if missing) the project signing token config.
+	GetToken(ctx context.Context, workspaceRef, projectRef, actorRef string) (WebhookConfigView, error)
+	// RotateToken mints a new project signing token.
+	RotateToken(ctx context.Context, workspaceRef, projectRef, actorRef string) (WebhookConfigView, error)
+	// ListEvents lists supported webhook event descriptors.
+	ListEvents(ctx context.Context, workspaceRef, actorRef string) ([]WebhookEventView, error)
+	// List lists active webhook subscriptions for a workspace or single project.
+	List(ctx context.Context, workspaceRef, projectRef, actorRef string) ([]WebhookView, error)
+	// Create registers a new project webhook subscription.
+	Create(ctx context.Context, in WebhookCreateInput) (WebhookView, WebhookConfigView, error)
+	// Update modifies an existing project webhook subscription.
+	Update(ctx context.Context, in WebhookUpdateInput) (WebhookView, error)
+	// Delete soft-deletes a project webhook subscription.
+	Delete(ctx context.Context, workspaceRef, actorRef, webhookID string) error
+	// Test sends a synthetic webhook.test delivery immediately.
+	Test(ctx context.Context, workspaceRef, actorRef, webhookID string) (WebhookTestResultView, error)
+	// Deliveries lists recent delivery records for a project.
+	Deliveries(ctx context.Context, in WebhookListDeliveriesInput) ([]WebhookDeliveryView, error)
+	// Retry resets a failed delivery back to pending status.
+	Retry(ctx context.Context, workspaceRef, actorRef, deliveryID string) (WebhookDeliveryView, error)
+}
+
+// WebhookDependency optionally provides outbound webhook operations to `flowsk webhook`.
+type WebhookDependency interface {
+	WebhookClient() WebhookClient
+}
+
 // IntegrationDependency optionally provides external tracker operations to `flowsk integration`.
 type IntegrationDependency interface {
 	IntegrationClient() IntegrationClient
@@ -4742,6 +5055,9 @@ func (defaultDependencies) SyncClient() SyncClient { return nil }
 
 // IntegrationClient returns nil until concrete external tracker wiring is active.
 func (defaultDependencies) IntegrationClient() IntegrationClient { return nil }
+
+// WebhookClient returns nil until concrete outbound webhook wiring is active.
+func (defaultDependencies) WebhookClient() WebhookClient { return nil }
 
 // OutputFormatter returns nil so commands fall back to the built-in CLI renderer
 // when no external OutputFormatter adapter is injected.

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/mindmain/flowsk/internal/config"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -113,6 +114,15 @@ type GlobalOptions struct {
 	// ~/.flowsk/local_paths.json registry for the current working folder,
 	// transmitting ONLY the resolved Project ID/Key when talking to a server.
 	Project string
+
+	// Branch overrides automatic Git feature-branch detection with an explicit
+	// logical Git branch name (FLOWSK_BRANCH). Base branches (main, master, dev,
+	// develop, HEAD, detached) display all project items without filtering.
+	Branch string
+
+	// AllBranches disables default feature-branch isolation across CLI list,
+	// search, board, digest, and MCP commands (FLOWSK_ALL_BRANCHES).
+	AllBranches bool
 
 	// Actor identifies the human developer or autonomous agent handle performing
 	// the operation (FLOWSK_ACTOR, e.g., "mario", "claude-architect", "gemini-dev-1").
@@ -221,6 +231,8 @@ func BindGlobalFlags(rootCmd *cobra.Command, v *viper.Viper, opts *GlobalOptions
 	pflags.String("auth-token", "", "Optional bearer token for remote ConnectRPC servers (env FLOWSK_AUTH_TOKEN)")
 	pflags.String("workspace", "default", "Tenant workspace UUID or slug (env FLOWSK_WORKSPACE)")
 	pflags.String("project", "", "Logical project UUID or key; falls back to local ~/.flowsk/local_paths.json cwd binding (env FLOWSK_PROJECT)")
+	pflags.String("branch", "", "Logical Git branch scope overriding CWD auto-detection (env FLOWSK_BRANCH)")
+	pflags.Bool("all-branches", false, "Disable default feature-branch isolation and show items from all branches (env FLOWSK_ALL_BRANCHES)")
 	pflags.String("actor", "", "Human or AI agent actor handle recorded on claims and audit logs (env FLOWSK_ACTOR)")
 	pflags.String("format", string(FormatAuto), "Output format: auto|human|compact|tsv|jsonl|json|md (auto = human on TTY, compact for agents; env FLOWSK_FORMAT)")
 	pflags.Int("max-tokens", 0, "Optional maximum token budget for rendered output (0 = unlimited; env FLOWSK_MAX_TOKENS)")
@@ -228,6 +240,8 @@ func BindGlobalFlags(rootCmd *cobra.Command, v *viper.Viper, opts *GlobalOptions
 	v.SetDefault("db-path", defaultDB)
 	v.SetDefault("server-url", "")
 	v.SetDefault("workspace", "default")
+	v.SetDefault("branch", "")
+	v.SetDefault("all-branches", false)
 	v.SetDefault("format", string(FormatAuto))
 	v.SetDefault("max-tokens", 0)
 
@@ -239,6 +253,8 @@ func BindGlobalFlags(rootCmd *cobra.Command, v *viper.Viper, opts *GlobalOptions
 		"auth-token",
 		"workspace",
 		"project",
+		"branch",
+		"all-branches",
 		"actor",
 		"format",
 		"max-tokens",
@@ -398,6 +414,15 @@ func loadGlobalOptionsInternal(cmd *cobra.Command, v *viper.Viper, opts *GlobalO
 	opts.AuthToken = resolveOptionString(cmd, "auth-token", envPrefix+"_AUTH_TOKEN", fromProfile, profileAuthToken, !fromProfile, legacyAuthToken, "")
 	opts.Workspace = resolveOptionString(cmd, "workspace", envPrefix+"_WORKSPACE", fromProfile, effProfile.Workspace, true, legacyWorkspace, "default")
 	opts.Project = resolveOptionString(cmd, "project", envPrefix+"_PROJECT", fromProfile, effProfile.Project, true, legacyProject, "")
+	opts.Branch = resolveGlobalBranchOption(cmd, envPrefix+"_BRANCH")
+	allBranches, err := resolveOptionBool(cmd, "all-branches", envPrefix+"_ALL_BRANCHES", opts.AllBranches)
+	if err != nil {
+		return err
+	}
+	opts.AllBranches = allBranches
+	if err := validateGlobalBranch(opts.Branch); err != nil {
+		return err
+	}
 	opts.Actor = resolveOptionString(cmd, "actor", envPrefix+"_ACTOR", fromProfile, effProfile.Actor, true, legacyActor, "")
 
 	rawFormat := resolveOptionString(cmd, "format", envPrefix+"_FORMAT", fromProfile, effProfile.Format, true, legacyFormat, string(FormatAuto))
@@ -457,6 +482,62 @@ func resolveOptionString(
 	}
 	// 5. Built-in default.
 	return defaultVal
+}
+
+func resolveGlobalBranchOption(cmd *cobra.Command, envName string) string {
+	// Read strictly from the root persistent/inherited flag so subcommands
+	// defining a local --branch flag (e.g. task create --branch ...) never
+	// accidentally mutate GlobalOptions.Branch.
+	if cmd != nil {
+		if root := cmd.Root(); root != nil {
+			if f := root.PersistentFlags().Lookup("branch"); f != nil && f.Changed {
+				return strings.TrimSpace(f.Value.String())
+			}
+		}
+		if f := cmd.InheritedFlags().Lookup("branch"); f != nil && f.Changed {
+			return strings.TrimSpace(f.Value.String())
+		}
+	}
+	if val, ok := os.LookupEnv(envName); ok && strings.TrimSpace(val) != "" {
+		return strings.TrimSpace(val)
+	}
+	return ""
+}
+
+func resolveOptionBool(cmd *cobra.Command, flagName, envName string, defaultVal bool) (bool, error) {
+	if f := lookupCommandFlag(cmd, flagName); f != nil && f.Changed {
+		parsed, err := strconv.ParseBool(strings.TrimSpace(f.Value.String()))
+		if err != nil {
+			return false, fmt.Errorf("invalid --%s %q: %w", flagName, f.Value.String(), err)
+		}
+		return parsed, nil
+	}
+	if val, ok := os.LookupEnv(envName); ok && strings.TrimSpace(val) != "" {
+		parsed, err := strconv.ParseBool(strings.TrimSpace(val))
+		if err != nil {
+			return false, fmt.Errorf("invalid %s %q: %w", envName, val, err)
+		}
+		return parsed, nil
+	}
+	if cmd != nil {
+		return false, nil
+	}
+	return defaultVal, nil
+}
+
+func validateGlobalBranch(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	switch strings.ToLower(trimmed) {
+	case "all", "*", "none", "unassigned":
+		return nil
+	}
+	if _, violation := gitref.NormalizeBranch(trimmed); violation != nil {
+		return fmt.Errorf("invalid --branch %q: %s", raw, violation.Description)
+	}
+	return nil
 }
 
 func resolveOptionInt(

@@ -90,6 +90,7 @@ Core Capabilities:
 		newConfigCommand(v, opts, deps),
 		newDockerCommand(v, opts, deps),
 		newIntegrationCommand(opts, deps),
+		newWebhookCommand(opts, deps),
 		newSyncCommand(opts, deps),
 	)
 
