@@ -279,6 +279,31 @@ docker compose exec flowsk flowsk db snapshot create --label pre-upgrade
 
 ---
 
+## Git Branch-Scoped Views & Worktree Isolation
+
+When working in Git feature branches or linked worktrees, Flowsk automatically scopes Goals, Tasks, and Questions to your active logical branch name (`git_branch`) — without storing any host filesystem paths:
+
+- **Base Branches Show All**: On `main`, `master`, `dev`, `develop`, detached `HEAD`, or unassigned directories, Flowsk shows every item in the project and creates new items with `git_branch = ""` (unassigned).
+- **Feature Branches Isolate by Default**: On any other branch (e.g. `feat/payments`), CLI commands, MCP tools (including live stdio CWD detection), Code Mode scripts (`flowsk.branch()`), and the embedded Web UI (when launched from that worktree via `/api/ui-config` `gitBranch`) automatically filter to `feat/payments` and auto-tag newly created items with `feat/payments`.
+- **N:1 Goals & Inheritance**: Multiple Goals may share one branch (never 1:1). Unassigned Goals stay hidden on feature branches until assigned. Tasks inherit their parent Goal's branch unless explicitly overridden; Questions match when tagged with the branch or linked to a Goal/Task resolving to that branch.
+- **Escape Hatches & Unassigned Items**: Pass `--all-branches` (CLI) / `all_branches: true` (MCP) / `{ allBranches: true }` (Code Mode) / `branch:all` or `branch:*` (search) to inspect everything across the project. Use `branch:none` or `is:unbranched` to view unassigned items, `--no-branch` to create an unassigned item while on a feature branch, and `--clear-branch` on updates to unassign an item. Point lookups (`get`, `goals.bundle(slug)`) and Search-Before-Ask question deduplication always span the full project.
+
+```sh
+# Inspect only items on the current feature worktree branch (automatic)
+flowsk board
+flowsk task list
+flowsk search "auth"
+
+# Override branch scope or inspect everything across the project
+flowsk board --all-branches
+flowsk task list --branch feat/payments
+flowsk search "branch:none"
+flowsk task create --title "Shared chore" --no-branch
+flowsk task update CORE-12 --clear-branch
+```
+
+---
+
 ## External Tracker Integrations & Support Status
 
 Flowsk separates human project-management trackers from agent-owned engineering execution: imported tickets retain their upstream link (`externalId`, `externalProvider`, `externalUrl`, `externalStatus`) without overwriting local Flowsk descriptions or extended `.md` specifications edited by your agents.
@@ -320,6 +345,38 @@ flowsk integration clickup sync --project CORE
 
 ---
 
+## Per-Project Outbound Webhooks & Plan Completion
+
+Flowsk supports per-project outbound HTTP POST webhooks configured inside **Settings -> Webhooks** (modular `ClickUp` | `Webhooks` tabs in the Web UI) or via `flowsk webhook` (aliases: `webhooks`, `wh`).
+
+- **Visible Shared Project Security Token**: Because Flowsk is an internal tool, each project has one shared `signing_token` (`flw_whsec_...`) displayed visibly in **Settings -> Webhooks** and `flowsk webhook token`, copyable in one click, and rotatable via **Regenerate Token** / `flowsk webhook token-rotate`.
+- **Outbound HTTP Headers**: Every delivery sends `POST <target_url>` with `Content-Type: application/json`, `X-Flowsk-Token: <project_signing_token>`, `X-Flowsk-Signature-256: sha256=<hmac_sha256_hex>`, `X-Flowsk-Event`, `X-Flowsk-Delivery`, `X-Flowsk-Timestamp`, and `X-Flowsk-Project`.
+- **Key Automation Events**:
+  - `plan.completed` — emitted by **Mark Plan Ready** in **Goals & Roadmap**, `flowsk goal plan-complete <goal>`, `flowsk.goals.markPlanCompleted(slug)` in Code Mode, and `draft -> active` transitions (also pairs with `goal.achieved`).
+  - `question.all_answered` — emitted when answering/resolving a question drops the project's unresolved (`open` + `submitted`) count from `> 0` to `0`.
+  - `objective.questions_resolved` — emitted when a Goal/Objective's unresolved questions (direct or linked via tasks) drop to `0`.
+  - `question.created`, `question.answered`, `question.external_reply_received`, `task.*`, `goal.*`, `project.*`, and wildcard `*` (all application events).
+- **Transactional Outbox & Local-Only Scope**: Events are enqueued atomically inside the domain transaction via `tx.TxCommitHook`, retried with backoff on network/5xx/408/429 failures, inspectable and manually retryable in Settings or CLI. Webhook configuration and delivery tables are excluded from `flowsk sync`, and Code Mode `flowsk.webhooks.{events,list,deliveries}` stays strictly read-only without exposing `signing_token` or issuing outbound HTTP requests.
+
+```sh
+# Inspect or rotate the active project's visible webhook token
+flowsk webhook token
+flowsk webhook token-rotate
+
+# List available event triggers and register a webhook subscription
+flowsk webhook events
+flowsk webhook create --name "Automation" --url "https://n8n.internal/webhook/flowsk" \
+  --events "plan.completed,question.all_answered,objective.questions_resolved"
+
+# Test, inspect recent deliveries, retry failures, and trigger plan completion
+flowsk webhook test <webhook-id>
+flowsk webhook deliveries --limit 25
+flowsk webhook retry <delivery-id>
+flowsk goal plan-complete <goal-slug> --note "Plan approved and ready for execution"
+```
+
+---
+
 ## Developer Workflow, CI & Releases (`Taskfile.yml`, GoReleaser v2)
 
 | Command | Description |
@@ -351,6 +408,6 @@ flowsk integration clickup sync --project CORE
 - [internal/AGENTS.md](./internal/AGENTS.md) — Strict 3-layer internal package boundaries, English comment mandate, and dependency direction.
 - [internal/domain/AGENTS.md](./internal/domain/AGENTS.md) — Pure domain models, outbound `ToProto()` mappers, `tx`, and `authctx` invariants.
 - [internal/language/AGENTS.md](./internal/language/AGENTS.md) — GitHub/Linear search query parser and Cloudflare Code Mode JS SDK catalog/guide invariants.
-- [internal/adapter/AGENTS.md](./internal/adapter/AGENTS.md) — SQLite (WAL + FTS5/BM25) / PostgreSQL (GIN), `goja` Code Mode sandbox, `mdstore`, `webui`, `volume`, client-only `localpath`, `formatter`, RPC `client`, `registry`, `dockerctl`, `updatecheck`, `selfupdate`, and `clickup` adapters.
-- [internal/transport/AGENTS.md](./internal/transport/AGENTS.md) — ConnectRPC handlers (`workspace`..`tracker`)/interceptors/SSE and Cloudflare Code Mode MCP (`stdio`/`http`) server boundaries.
+- [internal/adapter/AGENTS.md](./internal/adapter/AGENTS.md) — SQLite (WAL + FTS5/BM25) / PostgreSQL (GIN), `goja` Code Mode sandbox, `mdstore`, `webui`, `volume`, client-only `localpath`, `formatter`, RPC `client`, `registry`, `dockerctl`, `updatecheck`, `selfupdate`, `clickup`, and `webhookhttp` adapters.
+- [internal/transport/AGENTS.md](./internal/transport/AGENTS.md) — ConnectRPC handlers (`workspace`..`webhook`)/interceptors/SSE and Cloudflare Code Mode MCP (`stdio`/`http`) server boundaries.
 - [internal/cli/AGENTS.md](./internal/cli/AGENTS.md) — Cobra + Viper + Charm TUI dual-mode CLI tree, profile management (`config`), `docker`, `sync`, `integration`, `update`, `status`/`board --watch`/`search`/`code`/`question`/`db snapshot`, and client-local path bindings.
