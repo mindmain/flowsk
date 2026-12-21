@@ -552,7 +552,7 @@ type QuestionRow struct {
 	Title string
 	// Context is the Markdown background context.
 	Context string
-	// Status is `open`, `answered`, or `dismissed`.
+	// Status is `open`, `submitted`, `answered`, or `dismissed`.
 	Status string
 	// PriorityRank is urgency rank (0..4).
 	PriorityRank int32
@@ -572,6 +572,10 @@ type QuestionRow struct {
 	AnsweredByActorID *uuid.UUID
 	// AnsweredAt is the optional UTC resolution timestamp.
 	AnsweredAt *time.Time
+	// SubmittedAt is the optional UTC timestamp when marked externally submitted.
+	SubmittedAt *time.Time
+	// SubmittedNote holds the optional external tracking reference note.
+	SubmittedNote string
 	// CreatedAt is the UTC creation timestamp.
 	CreatedAt time.Time
 	// UpdatedAt is the UTC modification timestamp.
@@ -1215,6 +1219,8 @@ type canonicalQuestion struct {
 	AskedByActorID        *string `json:"asked_by_actor_id"`
 	AnsweredByActorID *string `json:"answered_by_actor_id"`
 	AnsweredAt        *string `json:"answered_at"`
+	SubmittedAt       *string `json:"submitted_at"`
+	SubmittedNote     string  `json:"submitted_note"`
 	CreatedAt         string  `json:"created_at"`
 	UpdatedAt         string  `json:"updated_at"`
 	DeletedAt         *string `json:"deleted_at"`
@@ -1502,6 +1508,8 @@ func toCanonicalQuestion(r QuestionRow) canonicalQuestion {
 		AskedByActorID:        formatUUIDPtr(r.AskedByActorID),
 		AnsweredByActorID:     formatUUIDPtr(r.AnsweredByActorID),
 		AnsweredAt:            FormatCanonicalTimePtr(r.AnsweredAt),
+		SubmittedAt:           FormatCanonicalTimePtr(r.SubmittedAt),
+		SubmittedNote:         r.SubmittedNote,
 		CreatedAt:             FormatCanonicalTime(r.CreatedAt),
 		UpdatedAt:             FormatCanonicalTime(r.UpdatedAt),
 		DeletedAt:             FormatCanonicalTimePtr(r.DeletedAt),

@@ -24,6 +24,10 @@ const (
 	// StatusOpen indicates the question is awaiting an answer or decision.
 	StatusOpen Status = "open"
 
+	// StatusSubmitted indicates the question was sent externally (for example on ClickUp)
+	// and is awaiting a client reply.
+	StatusSubmitted Status = "submitted"
+
 	// StatusAnswered indicates the question has received an authoritative answer.
 	StatusAnswered Status = "answered"
 
@@ -34,7 +38,7 @@ const (
 // Valid reports whether s is a valid Question Status constant.
 func (s Status) Valid() bool {
 	switch s {
-	case StatusOpen, StatusAnswered, StatusDismissed:
+	case StatusOpen, StatusSubmitted, StatusAnswered, StatusDismissed:
 		return true
 	default:
 		return false
@@ -97,7 +101,7 @@ type SimilarQuestion struct {
 	// Title is the headline of the existing similar Question.
 	Title string
 
-	// Status is the lifecycle status ("open" or "answered").
+	// Status is the lifecycle status ("open", "submitted", or "answered").
 	Status Status
 
 	// Score measures normalized title similarity in [0, 1].
@@ -137,7 +141,7 @@ type Question struct {
 	// Context provides detailed Markdown background, candidate options, and impact notes.
 	Context string
 
-	// Status tracks whether the question is open, answered, or dismissed.
+	// Status tracks whether the question is open, submitted, answered, or dismissed.
 	Status Status
 
 	// PriorityRank orders urgency within the project (0=none, 1=P1/urgent .. 4=P4/low).
@@ -164,8 +168,14 @@ type Question struct {
 	// AnsweredByActorID optionally identifies the actor that answered or dismissed the question.
 	AnsweredByActorID *uuid.UUID
 
-	// AnsweredAt records the UTC timestamp when the question was resolved, or nil while open.
+	// AnsweredAt records the UTC timestamp when the question was resolved, or nil while open or submitted.
 	AnsweredAt *time.Time
+
+	// SubmittedAt records the UTC timestamp when the question was marked externally submitted, or nil otherwise.
+	SubmittedAt *time.Time
+
+	// SubmittedNote holds an optional external tracking reference (for example, a ClickUp comment or ticket ID).
+	SubmittedNote string
 
 	// CreatedAt is the UTC creation timestamp.
 	CreatedAt time.Time
@@ -204,6 +214,10 @@ func (q Question) Clone() Question {
 	if q.AnsweredAt != nil {
 		v := *q.AnsweredAt
 		out.AnsweredAt = &v
+	}
+	if q.SubmittedAt != nil {
+		v := *q.SubmittedAt
+		out.SubmittedAt = &v
 	}
 	if q.DeletedAt != nil {
 		v := *q.DeletedAt
@@ -320,7 +334,19 @@ type AnswerQuestionInput struct {
 	SelectedOptionIDs []string
 }
 
-// ReopenQuestionInput carries parameters for returning a resolved Question to StatusOpen.
+// SubmitQuestionInput carries parameters for marking a Question as externally submitted.
+type SubmitQuestionInput struct {
+	// WorkspaceID is the mandatory tenant scope.
+	WorkspaceID uuid.UUID
+
+	// QuestionID identifies the Question being marked submitted.
+	QuestionID uuid.UUID
+
+	// Note holds an optional external reference (for example, a ClickUp comment or task link).
+	Note string
+}
+
+// ReopenQuestionInput carries parameters for returning a submitted, resolved, or dismissed Question to StatusOpen.
 type ReopenQuestionInput struct {
 	// WorkspaceID is the mandatory tenant scope.
 	WorkspaceID uuid.UUID

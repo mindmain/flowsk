@@ -215,7 +215,7 @@ func (r *memQuestionRepo) List(_ context.Context, filter question.ListQuestionsF
 				continue
 			}
 			if sq := strings.ToLower(strings.TrimSpace(filter.SearchQuery)); sq != "" {
-				hay := strings.ToLower(q.Identifier + " " + q.Title + " " + q.Context + " " + q.Answer)
+				hay := strings.ToLower(q.Identifier + " " + q.Title + " " + q.Context + " " + q.SubmittedNote + " " + q.Answer)
 				if !strings.Contains(hay, sq) {
 					continue
 				}
@@ -231,10 +231,12 @@ func (r *memQuestionRepo) List(_ context.Context, filter question.ListQuestionsF
 		switch s {
 		case question.StatusOpen:
 			return 0
-		case question.StatusAnswered:
+		case question.StatusSubmitted:
 			return 1
-		default:
+		case question.StatusAnswered:
 			return 2
+		default:
+			return 3
 		}
 	}
 	prioRank := func(p int32) int32 {
@@ -298,6 +300,26 @@ func (r *memQuestionRepo) Answer(_ context.Context, workspaceID, questionID, act
 	return out, err
 }
 
+func (r *memQuestionRepo) Submit(_ context.Context, workspaceID, questionID uuid.UUID, note string, submittedAt time.Time) (question.Question, error) {
+	const op = "mem.QuestionRepo.Submit"
+	var out question.Question
+	err := r.writeState(op, func(s *memScope) error {
+		cur, ok := s.questions[questionID]
+		if !ok || cur.WorkspaceID != workspaceID || cur.DeletedAt != nil {
+			return errs.New(errs.ErrNotFound, op, "question not found")
+		}
+		cur.Status = question.StatusSubmitted
+		cur.SubmittedNote = note
+		ts := submittedAt.UTC()
+		cur.SubmittedAt = &ts
+		cur.UpdatedAt = time.Now().UTC()
+		s.questions[questionID] = cur
+		out = cur.Clone()
+		return nil
+	})
+	return out, err
+}
+
 func (r *memQuestionRepo) Reopen(_ context.Context, workspaceID, questionID uuid.UUID, ctxBody *string) (question.Question, error) {
 	const op = "mem.QuestionRepo.Reopen"
 	var out question.Question
@@ -308,6 +330,9 @@ func (r *memQuestionRepo) Reopen(_ context.Context, workspaceID, questionID uuid
 		}
 		cur.Status = question.StatusOpen
 		cur.Answer = ""
+		cur.SelectedOptionIDs = nil
+		cur.SubmittedAt = nil
+		cur.SubmittedNote = ""
 		if ctxBody != nil {
 			cur.Context = *ctxBody
 		}
@@ -714,5 +739,157 @@ func TestQuestionModesMultiTaskAndDeduplication(t *testing.T) {
 		Title:       "Should we migrate legacy archive cache format",
 	}); err != nil {
 		t.Fatalf("expected dismissed question not to block re-asking, got %v", err)
+	}
+}
+
+func TestQuestionSubmittedStatusLifecycleAndDedup(t *testing.T) {
+	env := newMemQuestionEnv()
+	wsID := uuid.New()
+	otherWS := uuid.New()
+	projID := uuid.New()
+	objID := uuid.New()
+	actorID := uuid.New()
+	env.prefixes[projID] = "FLW"
+	ctx := authCtx(wsID, actorID)
+
+	svc := question.NewService(newMemQuestionRepo(env), env)
+
+	created, err := svc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		ObjectiveID: &objID,
+		Title:       "Confirm invoice VAT rounding mode",
+		Context:     "Needs client sign-off on ClickUp.",
+	})
+	if err != nil {
+		t.Fatalf("CreateQuestion failed: %v", err)
+	}
+
+	// Cross-tenant submit must be denied.
+	if _, err := svc.SubmitQuestion(authCtx(otherWS, actorID), question.SubmitQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  created.ID,
+		Note:        "foreign",
+	}); !errors.Is(err, errs.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied, got %v", err)
+	}
+
+	// open -> submitted records timestamp and note.
+	sub1, err := svc.SubmitQuestion(ctx, question.SubmitQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  created.ID,
+		Note:        "Posted on ClickUp #CU-881",
+	})
+	if err != nil {
+		t.Fatalf("SubmitQuestion failed: %v", err)
+	}
+	if sub1.Status != question.StatusSubmitted || sub1.SubmittedAt == nil || sub1.SubmittedNote != "Posted on ClickUp #CU-881" {
+		t.Fatalf("unexpected submitted question: %+v", sub1)
+	}
+	origSubmittedAt := *sub1.SubmittedAt
+
+	// Updating note while already submitted preserves original SubmittedAt.
+	time.Sleep(5 * time.Millisecond)
+	sub2, err := svc.SubmitQuestion(ctx, question.SubmitQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  created.ID,
+		Note:        "Escalated on ClickUp #CU-881 comment #2",
+	})
+	if err != nil {
+		t.Fatalf("second SubmitQuestion failed: %v", err)
+	}
+	if sub2.SubmittedAt == nil || !sub2.SubmittedAt.Equal(origSubmittedAt) || sub2.SubmittedNote != "Escalated on ClickUp #CU-881 comment #2" {
+		t.Fatalf("expected original SubmittedAt %v preserved with updated note, got %+v", origSubmittedAt, sub2)
+	}
+	if pb := sub2.ToProto(); pb == nil || pb.GetSubmittedNote() != sub2.SubmittedNote || pb.GetSubmittedAt() == nil || pb.GetStatus().String() != "QUESTION_STATUS_SUBMITTED" {
+		t.Fatalf("unexpected ToProto for submitted question: %+v", pb)
+	}
+
+	// Submitted questions must count in FindSimilarQuestions and block duplicates unless Force=true.
+	similar, err := svc.FindSimilarQuestions(ctx, wsID, projID, "Confirm invoice VAT rounding mode", "", &objID, 5)
+	if err != nil || len(similar) != 1 || similar[0].Status != question.StatusSubmitted {
+		t.Fatalf("expected submitted question in FindSimilarQuestions, got %+v (err=%v)", similar, err)
+	}
+	if _, err := svc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		ObjectiveID: &objID,
+		Title:       "Confirm invoice VAT rounding mode",
+	}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("expected ErrConflict against submitted question, got %v", err)
+	}
+
+	// CountOpenByProject excludes submitted questions.
+	if cnt, err := svc.CountOpenByProject(ctx, wsID, projID); err != nil || cnt != 0 {
+		t.Fatalf("expected 0 open questions while submitted, got %d (err=%v)", cnt, err)
+	}
+
+	// submitted -> reopen -> open clears SubmittedAt and SubmittedNote.
+	reopened, err := svc.ReopenQuestion(ctx, question.ReopenQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  created.ID,
+		Note:        "Client asked to clarify.",
+	})
+	if err != nil {
+		t.Fatalf("ReopenQuestion from submitted failed: %v", err)
+	}
+	if reopened.Status != question.StatusOpen || reopened.SubmittedAt != nil || reopened.SubmittedNote != "" {
+		t.Fatalf("expected reopened question to clear submitted fields, got %+v", reopened)
+	}
+
+	// open -> submitted -> answered succeeds; submitting answered fails precondition.
+	if _, err := svc.SubmitQuestion(ctx, question.SubmitQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  created.ID,
+		Note:        "Re-posted to ClickUp #CU-881",
+	}); err != nil {
+		t.Fatalf("SubmitQuestion before answer failed: %v", err)
+	}
+	answered, err := svc.AnswerQuestion(ctx, question.AnswerQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  created.ID,
+		Answer:      "Round half-up per line item.",
+	})
+	if err != nil {
+		t.Fatalf("AnswerQuestion from submitted failed: %v", err)
+	}
+	if answered.Status != question.StatusAnswered {
+		t.Fatalf("expected answered status, got %s", answered.Status)
+	}
+	if _, err := svc.SubmitQuestion(ctx, question.SubmitQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  created.ID,
+		Note:        "too late",
+	}); !errors.Is(err, errs.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed submitting answered question, got %v", err)
+	}
+
+	// Submitting a dismissed question also fails precondition.
+	d, err := svc.CreateQuestion(ctx, question.CreateQuestionInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Title:       "Obsolete tax question",
+	})
+	if err != nil {
+		t.Fatalf("CreateQuestion obsolete failed: %v", err)
+	}
+	if _, err := svc.DismissQuestion(ctx, question.DismissQuestionInput{WorkspaceID: wsID, QuestionID: d.ID, Reason: "n/a"}); err != nil {
+		t.Fatalf("DismissQuestion failed: %v", err)
+	}
+	if _, err := svc.SubmitQuestion(ctx, question.SubmitQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  d.ID,
+		Note:        "should fail",
+	}); !errors.Is(err, errs.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed submitting dismissed question, got %v", err)
+	}
+
+	// Note length validation (>1000 runes).
+	if _, err := svc.SubmitQuestion(ctx, question.SubmitQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  created.ID,
+		Note:        strings.Repeat("x", 1001),
+	}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("expected ErrValidation for oversized note, got %v", err)
 	}
 }

@@ -16,6 +16,8 @@ func (s Status) ToProto() flowsk_question_pb.QuestionStatus {
 	switch s {
 	case StatusOpen:
 		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN
+	case StatusSubmitted:
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_SUBMITTED
 	case StatusAnswered:
 		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_ANSWERED
 	case StatusDismissed:
@@ -101,6 +103,8 @@ func (q *Question) ToProto() *flowsk_question_pb.Question {
 		AskedByActorId:    uuidToString(q.AskedByActorID),
 		AnsweredByActorId: uuidPtrToStringPtr(q.AnsweredByActorID),
 		AnsweredAt:        timePtrToProto(q.AnsweredAt),
+		SubmittedAt:       timePtrToProto(q.SubmittedAt),
+		SubmittedNote:     q.SubmittedNote,
 		CreatedAt:         timeToProto(q.CreatedAt),
 		UpdatedAt:         timeToProto(q.UpdatedAt),
 	}

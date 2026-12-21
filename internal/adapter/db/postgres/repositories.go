@@ -2974,6 +2974,11 @@ func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Ac
 		t := row.AnsweredAt.UTC()
 		answeredAt = &t
 	}
+	var submittedAt *time.Time
+	if row.SubmittedAt != nil {
+		t := row.SubmittedAt.UTC()
+		submittedAt = &t
+	}
 	var deletedAt *time.Time
 	if row.DeletedAt != nil {
 		t := row.DeletedAt.UTC()
@@ -3009,6 +3014,8 @@ func mapPostgresQuestion(row sqlcgen.Question, actorMap map[uuid.UUID]sqlcgen.Ac
 		AskedByActorID:    askedBy,
 		AnsweredByActorID: answeredBy,
 		AnsweredAt:        answeredAt,
+		SubmittedAt:       submittedAt,
+		SubmittedNote:     row.SubmittedNote,
 		CreatedAt:         row.CreatedAt.UTC(),
 		UpdatedAt:         row.UpdatedAt.UTC(),
 		DeletedAt:         deletedAt,
@@ -3315,6 +3322,11 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		utc := qst.AnsweredAt.UTC()
 		answeredAtPtr = &utc
 	}
+	var submittedAtPtr *time.Time
+	if qst.SubmittedAt != nil && !qst.SubmittedAt.IsZero() {
+		utc := qst.SubmittedAt.UTC()
+		submittedAtPtr = &utc
+	}
 
 	_, err = q.CreateQuestion(ctx, sqlcgen.CreateQuestionParams{
 		ID:                    qID,
@@ -3336,6 +3348,8 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		AskedByActorID:        askedByPtr,
 		AnsweredByActorID:     answeredByPtr,
 		AnsweredAt:            answeredAtPtr,
+		SubmittedAt:           submittedAtPtr,
+		SubmittedNote:         qst.SubmittedNote,
 	})
 	if err != nil {
 		return db.MapSQLDriverError(op, err)
@@ -3570,8 +3584,42 @@ func (r *QuestionRepository) Answer(
 	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID), links), nil
 }
 
+// Submit transitions an active Question to StatusSubmitted and persists the
+// optional external tracking note and submission timestamp.
+func (r *QuestionRepository) Submit(
+	ctx context.Context,
+	workspaceID, questionID uuid.UUID,
+	note string,
+	submittedAt time.Time,
+) (question.Question, error) {
+	const op = "postgres.QuestionRepository.Submit"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+	var submittedAtPtr *time.Time
+	if !submittedAt.IsZero() {
+		utc := submittedAt.UTC()
+		submittedAtPtr = &utc
+	}
+	row, err := q.SubmitQuestion(ctx, sqlcgen.SubmitQuestionParams{
+		SubmittedAt:   submittedAtPtr,
+		SubmittedNote: note,
+		WorkspaceID:   workspaceID,
+		ID:            questionID,
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	links := loadPostgresQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapPostgresQuestion(row, buildPostgresActorLookup(ctx, q, workspaceID), links), nil
+}
+
 // Reopen transitions an active Question back to StatusOpen, clears resolution
-// metadata, and optionally replaces Context when ctxBody is non-nil.
+// and external submission metadata, and optionally replaces Context when ctxBody is non-nil.
 func (r *QuestionRepository) Reopen(ctx context.Context, workspaceID, questionID uuid.UUID, ctxBody *string) (question.Question, error) {
 	const op = "postgres.QuestionRepository.Reopen"
 	if err := ctx.Err(); err != nil {

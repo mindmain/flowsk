@@ -136,6 +136,8 @@ type Question struct {
 	OptionsJson           string     `json:"options_json"`
 	AllowCustomAnswer     bool       `json:"allow_custom_answer"`
 	SelectedOptionIdsJson string     `json:"selected_option_ids_json"`
+	SubmittedAt           *time.Time `json:"submitted_at"`
+	SubmittedNote         string     `json:"submitted_note"`
 }
 
 type QuestionTask struct {

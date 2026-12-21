@@ -1515,6 +1515,8 @@ func protoSnapshotToDomain(op string, pb *flowsk_sync_pb.InstanceSnapshot) (doma
 			AskedByActorID:        askedBy,
 			AnsweredByActorID:     answeredBy,
 			AnsweredAt:            syncProtoToTimePtr(q.GetAnsweredAt()),
+			SubmittedAt:           syncProtoToTimePtr(q.GetSubmittedAt()),
+			SubmittedNote:         q.GetSubmittedNote(),
 			CreatedAt:             syncProtoToTime(q.GetCreatedAt()),
 			UpdatedAt:             syncProtoToTime(q.GetUpdatedAt()),
 			DeletedAt:             syncProtoToTimePtr(q.GetDeletedAt()),

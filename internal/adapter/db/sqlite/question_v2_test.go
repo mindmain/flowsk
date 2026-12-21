@@ -204,3 +204,181 @@ func TestSQLiteQuestionV2ModesMultiTaskAndFTS5(t *testing.T) {
 		t.Fatalf("expected restored question in FTS5, got %+v (err=%v)", afterRestore, err)
 	}
 }
+
+func TestSQLiteQuestionSubmittedMigrationAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "questions_submitted.db")
+	adapter, err := sqlite.NewAdapter(sqlite.Config{
+		FilePath:               dbPath,
+		EnableWAL:              true,
+		ForeignKeys:            true,
+		BusyTimeout:            10 * time.Second,
+		Synchronous:            sqlite.SynchronousNormal,
+		WALAutoCheckpointPages: 1000,
+		MaxReadOpenConns:       4,
+	})
+	if err != nil {
+		t.Fatalf("NewAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+	if _, err := adapter.Migrations().Up(ctx); err != nil {
+		t.Fatalf("Migrations().Up: %v", err)
+	}
+	// Step back across 20261221100000 so we can verify migrating existing rows + child tables.
+	if ver, err := adapter.Migrations().Down(ctx); err != nil {
+		t.Fatalf("initial Down(20261221100000): %v (ver=%d)", err, ver)
+	}
+
+	wsID := uuid.New()
+	projID := uuid.New()
+	actorID := uuid.New()
+	t1ID := uuid.New()
+	qExistingID := uuid.New()
+	nowStr := db.FormatSQLiteTime(time.Now().UTC())
+	ctx = authctx.WithIdentity(ctx, authctx.Identity{
+		WorkspaceID: wsID,
+		ActorID:     actorID,
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "test-agent",
+	})
+
+	if err := adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		if err := adapter.WorkspaceRepository().WithScope(scope).Create(txCtx, workspace.Workspace{
+			ID: wsID, Slug: "ws-sub", Name: "WS Sub",
+		}); err != nil {
+			return err
+		}
+		if err := adapter.ProjectRepository().WithScope(scope).Create(txCtx, project.Project{
+			ID: projID, WorkspaceID: wsID, KeyPrefix: "SUB", Slug: "sub", Name: "Sub Proj", Status: project.StatusActive,
+		}); err != nil {
+			return err
+		}
+		return adapter.TaskRepository().WithScope(scope).Create(txCtx, task.Task{
+			ID: t1ID, WorkspaceID: wsID, ProjectID: projID, Key: "SUB-1", Title: "Task 1", Status: task.StatusReady,
+		})
+	}); err != nil {
+		t.Fatalf("seed workspace/project/task: %v", err)
+	}
+
+	// Insert a question directly under the pre-20261221100000 schema plus a question_tasks link.
+	writeDB := adapter.SQLCBridge().WriteDBTX()
+	if _, err := writeDB.ExecContext(ctx, `
+		INSERT INTO questions (
+			id, workspace_id, project_id, task_id, sequence_number, identifier,
+			title, context, status, priority_rank, answer, created_at, updated_at,
+			answer_mode, options_json, allow_custom_answer, selected_option_ids_json
+		) VALUES (?, ?, ?, ?, 1, 'SUB-Q1', 'Confirm billing cutoff', 'External ClickUp topic', 'open', 2, '', ?, ?, 'text', '[]', 1, '[]')
+	`, qExistingID.String(), wsID.String(), projID.String(), t1ID.String(), nowStr, nowStr); err != nil {
+		t.Fatalf("seed pre-migration question: %v", err)
+	}
+	if _, err := writeDB.ExecContext(ctx, `
+		INSERT INTO question_tasks (workspace_id, question_id, task_id, created_at)
+		VALUES (?, ?, ?, ?)
+	`, wsID.String(), qExistingID.String(), t1ID.String(), nowStr); err != nil {
+		t.Fatalf("seed pre-migration question_tasks: %v", err)
+	}
+
+	// Apply 20261221100000 Up over existing rows.
+	if _, err := adapter.Migrations().Up(ctx); err != nil {
+		t.Fatalf("re-apply Migrations().Up: %v", err)
+	}
+
+	checkFKs := func(stage string) {
+		t.Helper()
+		rows, err := writeDB.QueryContext(ctx, `PRAGMA foreign_key_check`)
+		if err != nil {
+			t.Fatalf("%s PRAGMA foreign_key_check: %v", stage, err)
+		}
+		defer func() { _ = rows.Close() }()
+		if rows.Next() {
+			t.Fatalf("%s reported foreign key violations after migration", stage)
+		}
+	}
+	checkFKs("after Up")
+
+	qRepo := adapter.QuestionRepository()
+	qSvc := question.NewService(qRepo, adapter.TxManager())
+
+	// Existing row, question_tasks link, and FTS5 entry must survive the table rebuild.
+	got, err := qSvc.GetQuestion(ctx, wsID, qExistingID)
+	if err != nil {
+		t.Fatalf("GetQuestion after Up: %v", err)
+	}
+	if got.Identifier != "SUB-Q1" || len(got.TaskIDs) != 1 || got.TaskIDs[0] != t1ID {
+		t.Fatalf("existing question/task link lost after Up: %+v", got)
+	}
+	ftsHits, err := qRepo.(db.QuestionFullTextSearcher).SearchQuestionsFullText(ctx, wsID, &projID, []string{"billing", "cutoff"}, 10)
+	if err != nil || len(ftsHits) != 1 || ftsHits[0].QuestionID != qExistingID {
+		t.Fatalf("FTS5 index lost after Up: %+v (err=%v)", ftsHits, err)
+	}
+
+	// Submit -> filter by submitted -> search by submitted_note -> Answer -> Reopen clears fields.
+	sub, err := qSvc.SubmitQuestion(ctx, question.SubmitQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  qExistingID,
+		Note:        "Asked in ClickUp #CU-42",
+	})
+	if err != nil {
+		t.Fatalf("SubmitQuestion: %v", err)
+	}
+	if sub.Status != question.StatusSubmitted || sub.SubmittedAt == nil || sub.SubmittedNote != "Asked in ClickUp #CU-42" {
+		t.Fatalf("unexpected submitted question: %+v", sub)
+	}
+	statusSub := question.StatusSubmitted
+	subList, err := qSvc.ListQuestions(ctx, question.ListQuestionsFilter{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Status:      &statusSub,
+	})
+	if err != nil || len(subList) != 1 || subList[0].ID != qExistingID {
+		t.Fatalf("ListQuestions(StatusSubmitted) = %+v (err=%v)", subList, err)
+	}
+
+	ans, err := qSvc.AnswerQuestion(ctx, question.AnswerQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  qExistingID,
+		Answer:      "End of calendar month UTC.",
+	})
+	if err != nil || ans.Status != question.StatusAnswered {
+		t.Fatalf("AnswerQuestion from submitted: %+v (err=%v)", ans, err)
+	}
+
+	reopened, err := qSvc.ReopenQuestion(ctx, question.ReopenQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  qExistingID,
+	})
+	if err != nil {
+		t.Fatalf("ReopenQuestion: %v", err)
+	}
+	if reopened.Status != question.StatusOpen || reopened.SubmittedAt != nil || reopened.SubmittedNote != "" || reopened.Answer != "" {
+		t.Fatalf("expected reopen to clear submitted and answer metadata, got %+v", reopened)
+	}
+
+	// Re-submit, run Down, verify status mapped back to 'open' cleanly, then re-run Up.
+	if _, err := qSvc.SubmitQuestion(ctx, question.SubmitQuestionInput{
+		WorkspaceID: wsID,
+		QuestionID:  qExistingID,
+		Note:        "Re-posted before Down",
+	}); err != nil {
+		t.Fatalf("re-SubmitQuestion: %v", err)
+	}
+	if _, err := adapter.Migrations().Down(ctx); err != nil {
+		t.Fatalf("round-trip Down(20261221100000): %v", err)
+	}
+	checkFKs("after Down")
+	var statusAfterDown string
+	if err := writeDB.QueryRowContext(ctx, `SELECT status FROM questions WHERE id = ?`, qExistingID.String()).Scan(&statusAfterDown); err != nil {
+		t.Fatalf("scan status after Down: %v", err)
+	}
+	if statusAfterDown != "open" {
+		t.Fatalf("expected Down to map submitted -> open, got %q", statusAfterDown)
+	}
+	var linkCount int
+	if err := writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM question_tasks WHERE question_id = ?`, qExistingID.String()).Scan(&linkCount); err != nil || linkCount != 1 {
+		t.Fatalf("expected question_tasks link preserved after Down, got count=%d err=%v", linkCount, err)
+	}
+	if _, err := adapter.Migrations().Up(ctx); err != nil {
+		t.Fatalf("round-trip Up(20261221100000): %v", err)
+	}
+	checkFKs("after round-trip Up")
+}

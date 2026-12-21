@@ -769,11 +769,11 @@ func validateRelationalRows(op string, s InstanceSnapshot) error {
 			})
 		}
 		switch r.Status {
-		case "open", "answered", "dismissed":
+		case "open", "submitted", "answered", "dismissed":
 		default:
 			return errs.Validation(op, "invalid question status in snapshot", errs.FieldViolation{
 				Field:       fmt.Sprintf("questions[%d].status", i),
-				Description: "status must be open, answered, or dismissed",
+				Description: "status must be open, submitted, answered, or dismissed",
 			})
 		}
 	}

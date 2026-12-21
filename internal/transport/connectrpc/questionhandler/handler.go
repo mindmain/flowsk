@@ -515,7 +515,46 @@ func (h *Handler) AnswerQuestion(
 	}), nil
 }
 
-// ReopenQuestion transitions an answered or dismissed Question back to QUESTION_STATUS_OPEN.
+// SubmitQuestion marks an open or submitted Question as QUESTION_STATUS_SUBMITTED.
+func (h *Handler) SubmitQuestion(
+	ctx context.Context,
+	req *connect.Request[flowsk_question_pb.SubmitQuestionRequest],
+) (*connect.Response[flowsk_question_pb.SubmitQuestionResponse], error) {
+	const op = "questionhandler.SubmitQuestion"
+	if err := checkRequestReady(ctx, op, h, req == nil || req.Msg == nil); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+
+	workspaceID, err := connectrpc.ParseRequiredUUID(op, "workspace_id", req.Msg.GetWorkspaceId())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if _, err := connectrpc.ParseRequiredUUID(op, "actor_id", req.Msg.GetActorId()); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	questionID, err := connectrpc.ParseRequiredUUID(op, "question_id", req.Msg.GetQuestionId())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+
+	submitted, err := h.svc.SubmitQuestion(ctx, question.SubmitQuestionInput{
+		WorkspaceID: workspaceID,
+		QuestionID:  questionID,
+		Note:        strings.TrimSpace(req.Msg.GetNote()),
+	})
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+
+	return connect.NewResponse(&flowsk_question_pb.SubmitQuestionResponse{
+		Question: submitted.ToProto(),
+	}), nil
+}
+
+// ReopenQuestion transitions a submitted, answered, or dismissed Question back to QUESTION_STATUS_OPEN.
 func (h *Handler) ReopenQuestion(
 	ctx context.Context,
 	req *connect.Request[flowsk_question_pb.ReopenQuestionRequest],
@@ -649,10 +688,13 @@ func parseQuestionStatus(op string, s flowsk_question_pb.QuestionStatus, allowUn
 		}
 		return nil, errs.Validation(op, "question status is required", errs.FieldViolation{
 			Field:       "status",
-			Description: "status must be OPEN, ANSWERED, or DISMISSED",
+			Description: "status must be OPEN, SUBMITTED, ANSWERED, or DISMISSED",
 		})
 	case flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN:
 		st := question.StatusOpen
+		return &st, nil
+	case flowsk_question_pb.QuestionStatus_QUESTION_STATUS_SUBMITTED:
+		st := question.StatusSubmitted
 		return &st, nil
 	case flowsk_question_pb.QuestionStatus_QUESTION_STATUS_ANSWERED:
 		st := question.StatusAnswered

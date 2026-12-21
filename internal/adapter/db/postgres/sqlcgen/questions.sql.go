@@ -24,7 +24,7 @@ SET
 WHERE workspace_id = $5
   AND id = $6
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
 `
 
 type AnswerQuestionParams struct {
@@ -70,6 +70,8 @@ func (q *Queries) AnswerQuestion(ctx context.Context, arg AnswerQuestionParams) 
 		&i.OptionsJson,
 		&i.AllowCustomAnswer,
 		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
 	)
 	return i, err
 }
@@ -116,7 +118,9 @@ INSERT INTO questions (
     selected_option_ids_json,
     asked_by_actor_id,
     answered_by_actor_id,
-    answered_at
+    answered_at,
+    submitted_at,
+    submitted_note
 ) VALUES (
     $1,
     $2,
@@ -136,9 +140,11 @@ INSERT INTO questions (
     $16,
     $17,
     $18,
-    $19
+    $19,
+    $20,
+    $21
 )
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
 `
 
 type CreateQuestionParams struct {
@@ -161,6 +167,8 @@ type CreateQuestionParams struct {
 	AskedByActorID        *uuid.UUID `json:"asked_by_actor_id"`
 	AnsweredByActorID     *uuid.UUID `json:"answered_by_actor_id"`
 	AnsweredAt            *time.Time `json:"answered_at"`
+	SubmittedAt           *time.Time `json:"submitted_at"`
+	SubmittedNote         string     `json:"submitted_note"`
 }
 
 // CreateQuestion inserts a new question record within a project and returns the persisted row.
@@ -185,6 +193,8 @@ func (q *Queries) CreateQuestion(ctx context.Context, arg CreateQuestionParams) 
 		arg.AskedByActorID,
 		arg.AnsweredByActorID,
 		arg.AnsweredAt,
+		arg.SubmittedAt,
+		arg.SubmittedNote,
 	)
 	var i Question
 	err := row.Scan(
@@ -210,6 +220,8 @@ func (q *Queries) CreateQuestion(ctx context.Context, arg CreateQuestionParams) 
 		&i.OptionsJson,
 		&i.AllowCustomAnswer,
 		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
 	)
 	return i, err
 }
@@ -243,7 +255,7 @@ SET
 WHERE workspace_id = $4
   AND id = $5
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
 `
 
 type DismissQuestionParams struct {
@@ -287,12 +299,14 @@ func (q *Queries) DismissQuestion(ctx context.Context, arg DismissQuestionParams
 		&i.OptionsJson,
 		&i.AllowCustomAnswer,
 		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
 	)
 	return i, err
 }
 
 const getQuestionByID = `-- name: GetQuestionByID :one
-SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note
 FROM questions q
 WHERE q.workspace_id = $1
   AND q.id = $2
@@ -338,12 +352,14 @@ func (q *Queries) GetQuestionByID(ctx context.Context, arg GetQuestionByIDParams
 		&i.OptionsJson,
 		&i.AllowCustomAnswer,
 		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
 	)
 	return i, err
 }
 
 const getQuestionByIdentifier = `-- name: GetQuestionByIdentifier :one
-SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note
 FROM questions q
 WHERE q.workspace_id = $1
   AND q.identifier = $2
@@ -389,6 +405,8 @@ func (q *Queries) GetQuestionByIdentifier(ctx context.Context, arg GetQuestionBy
 		&i.OptionsJson,
 		&i.AllowCustomAnswer,
 		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
 	)
 	return i, err
 }
@@ -499,7 +517,7 @@ func (q *Queries) ListQuestionTaskLinksByWorkspace(ctx context.Context, workspac
 }
 
 const listQuestions = `-- name: ListQuestions :many
-SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json
+SELECT q.id, q.workspace_id, q.project_id, q.objective_id, q.task_id, q.sequence_number, q.identifier, q.title, q.context, q.status, q.priority_rank, q.answer, q.asked_by_actor_id, q.answered_by_actor_id, q.answered_at, q.created_at, q.updated_at, q.deleted_at, q.answer_mode, q.options_json, q.allow_custom_answer, q.selected_option_ids_json, q.submitted_at, q.submitted_note
 FROM questions q
 JOIN projects p
     ON p.id = q.project_id
@@ -528,12 +546,14 @@ WHERE q.workspace_id = $1
       OR strpos(lower(q.context), lower($6::text)) > 0
       OR strpos(lower(q.options_json), lower($6::text)) > 0
       OR strpos(lower(q.answer), lower($6::text)) > 0
+      OR strpos(lower(q.submitted_note), lower($6::text)) > 0
   )
 ORDER BY
     CASE q.status
         WHEN 'open' THEN 0
-        WHEN 'answered' THEN 1
-        ELSE 2
+        WHEN 'submitted' THEN 1
+        WHEN 'answered' THEN 2
+        ELSE 3
     END ASC,
     CASE WHEN q.priority_rank = 0 THEN 5 ELSE q.priority_rank END ASC,
     q.sequence_number ASC,
@@ -590,6 +610,8 @@ func (q *Queries) ListQuestions(ctx context.Context, arg ListQuestionsParams) ([
 			&i.OptionsJson,
 			&i.AllowCustomAnswer,
 			&i.SelectedOptionIdsJson,
+			&i.SubmittedAt,
+			&i.SubmittedNote,
 		); err != nil {
 			return nil, err
 		}
@@ -631,6 +653,8 @@ SET
     status = 'open',
     answer = '',
     selected_option_ids_json = '[]',
+    submitted_at = NULL,
+    submitted_note = '',
     context = COALESCE($1, context),
     answered_by_actor_id = NULL,
     answered_at = NULL,
@@ -638,7 +662,7 @@ SET
 WHERE workspace_id = $2
   AND id = $3
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
 `
 
 type ReopenQuestionParams struct {
@@ -647,7 +671,7 @@ type ReopenQuestionParams struct {
 	ID          uuid.UUID `json:"id"`
 }
 
-// ReopenQuestion transitions an active question back to 'open', clears answer resolution metadata, and optionally updates context.
+// ReopenQuestion transitions an active question back to 'open', clears answer and submission metadata, and optionally updates context.
 func (q *Queries) ReopenQuestion(ctx context.Context, arg ReopenQuestionParams) (Question, error) {
 	row := q.db.QueryRow(ctx, reopenQuestion, arg.Context, arg.WorkspaceID, arg.ID)
 	var i Question
@@ -674,6 +698,8 @@ func (q *Queries) ReopenQuestion(ctx context.Context, arg ReopenQuestionParams) 
 		&i.OptionsJson,
 		&i.AllowCustomAnswer,
 		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
 	)
 	return i, err
 }
@@ -723,6 +749,64 @@ func (q *Queries) SoftDeleteQuestionsByProject(ctx context.Context, arg SoftDele
 	return err
 }
 
+const submitQuestion = `-- name: SubmitQuestion :one
+UPDATE questions
+SET
+    status = 'submitted',
+    submitted_at = COALESCE($1, submitted_at, NOW()),
+    submitted_note = $2,
+    updated_at = NOW()
+WHERE workspace_id = $3
+  AND id = $4
+  AND deleted_at IS NULL
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
+`
+
+type SubmitQuestionParams struct {
+	SubmittedAt   *time.Time `json:"submitted_at"`
+	SubmittedNote string     `json:"submitted_note"`
+	WorkspaceID   uuid.UUID  `json:"workspace_id"`
+	ID            uuid.UUID  `json:"id"`
+}
+
+// SubmitQuestion transitions an active question to 'submitted' and records external submission metadata.
+func (q *Queries) SubmitQuestion(ctx context.Context, arg SubmitQuestionParams) (Question, error) {
+	row := q.db.QueryRow(ctx, submitQuestion,
+		arg.SubmittedAt,
+		arg.SubmittedNote,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	var i Question
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.ProjectID,
+		&i.ObjectiveID,
+		&i.TaskID,
+		&i.SequenceNumber,
+		&i.Identifier,
+		&i.Title,
+		&i.Context,
+		&i.Status,
+		&i.PriorityRank,
+		&i.Answer,
+		&i.AskedByActorID,
+		&i.AnsweredByActorID,
+		&i.AnsweredAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+		&i.AnswerMode,
+		&i.OptionsJson,
+		&i.AllowCustomAnswer,
+		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
+	)
+	return i, err
+}
+
 const updateQuestion = `-- name: UpdateQuestion :one
 UPDATE questions
 SET
@@ -738,7 +822,7 @@ SET
 WHERE workspace_id = $9
   AND id = $10
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json
+RETURNING id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, asked_by_actor_id, answered_by_actor_id, answered_at, created_at, updated_at, deleted_at, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, submitted_at, submitted_note
 `
 
 type UpdateQuestionParams struct {
@@ -792,6 +876,8 @@ func (q *Queries) UpdateQuestion(ctx context.Context, arg UpdateQuestionParams) 
 		&i.OptionsJson,
 		&i.AllowCustomAnswer,
 		&i.SelectedOptionIdsJson,
+		&i.SubmittedAt,
+		&i.SubmittedNote,
 	)
 	return i, err
 }

@@ -53,8 +53,12 @@ type Repository interface {
 	// authoritative answer, selected option IDs, resolver actor UUID, and resolution timestamp.
 	Answer(ctx context.Context, workspaceID, questionID, actorID uuid.UUID, answer string, selectedOptionIDs []string, answeredAt time.Time) (Question, error)
 
+	// Submit transitions an active Question to StatusSubmitted and persists the
+	// optional external tracking note and submission timestamp.
+	Submit(ctx context.Context, workspaceID, questionID uuid.UUID, note string, submittedAt time.Time) (Question, error)
+
 	// Reopen transitions an active Question back to StatusOpen, clears resolution
-	// metadata, and optionally replaces Context when non-nil.
+	// and external submission metadata, and optionally replaces Context when non-nil.
 	Reopen(ctx context.Context, workspaceID, questionID uuid.UUID, context *string) (Question, error)
 
 	// Dismiss transitions an active Question to StatusDismissed and persists the

@@ -207,7 +207,7 @@ type Querier interface {
 	NextQuestionSequenceNumber(ctx context.Context, arg NextQuestionSequenceNumberParams) (int64, error)
 	// ReleaseTaskLease clears the active execution lease on a task when matching optional actor_id/claim_token guards.
 	ReleaseTaskLease(ctx context.Context, arg ReleaseTaskLeaseParams) (int64, error)
-	// ReopenQuestion transitions an active question back to 'open', clears answer resolution metadata, and optionally updates context.
+	// ReopenQuestion transitions an active question back to 'open', clears answer and submission metadata, and optionally updates context.
 	ReopenQuestion(ctx context.Context, arg ReopenQuestionParams) (Question, error)
 	// SetProjectMarkdownDoc toggles the has_markdown_doc indicator on an active project within a workspace.
 	SetProjectMarkdownDoc(ctx context.Context, arg SetProjectMarkdownDocParams) (Project, error)
@@ -247,6 +247,8 @@ type Querier interface {
 	SoftDeleteWorkflowState(ctx context.Context, arg SoftDeleteWorkflowStateParams) (int64, error)
 	// SoftDeleteWorkspace marks an active workspace as soft-deleted and returns the affected row count.
 	SoftDeleteWorkspace(ctx context.Context, id string) (int64, error)
+	// SubmitQuestion transitions an active question to 'submitted' and records external submission metadata.
+	SubmitQuestion(ctx context.Context, arg SubmitQuestionParams) (Question, error)
 	// TouchTaskLastSignal updates last_signal_at on an active task within a workspace without mutating updated_at.
 	TouchTaskLastSignal(ctx context.Context, arg TouchTaskLastSignalParams) (Task, error)
 	// TransitionTaskState atomically moves an active task to a target workflow state and updates completed_at.

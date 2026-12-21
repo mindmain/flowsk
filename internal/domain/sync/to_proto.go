@@ -342,6 +342,8 @@ func (s *InstanceSnapshot) ToProto() *flowsk_sync_pb.InstanceSnapshot {
 			AskedByActorId:        uuidPtrToStringPtr(r.AskedByActorID),
 			AnsweredByActorId:     uuidPtrToStringPtr(r.AnsweredByActorID),
 			AnsweredAt:            timePtrToProto(r.AnsweredAt),
+			SubmittedAt:           timePtrToProto(r.SubmittedAt),
+			SubmittedNote:         r.SubmittedNote,
 			CreatedAt:             timeToProto(r.CreatedAt),
 			UpdatedAt:             timeToProto(r.UpdatedAt),
 			DeletedAt:             timePtrToProto(r.DeletedAt),

@@ -3506,6 +3506,13 @@ func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor, 
 			answeredAt = &parsed
 		}
 	}
+	var submittedAt *time.Time
+	if row.SubmittedAt != nil && *row.SubmittedAt != "" {
+		parsed := db.ParseSQLiteTime(*row.SubmittedAt)
+		if !parsed.IsZero() {
+			submittedAt = &parsed
+		}
+	}
 	var deletedAt *time.Time
 	if row.DeletedAt != nil && *row.DeletedAt != "" {
 		parsed := db.ParseSQLiteTime(*row.DeletedAt)
@@ -3543,6 +3550,8 @@ func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor, 
 		AskedByActorID:    askedBy,
 		AnsweredByActorID: answeredBy,
 		AnsweredAt:        answeredAt,
+		SubmittedAt:       submittedAt,
+		SubmittedNote:     row.SubmittedNote,
 		CreatedAt:         db.ParseSQLiteTime(row.CreatedAt),
 		UpdatedAt:         db.ParseSQLiteTime(row.UpdatedAt),
 		DeletedAt:         deletedAt,
@@ -3752,6 +3761,11 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		s := db.FormatSQLiteTime(qst.AnsweredAt.UTC())
 		answeredAtPtr = &s
 	}
+	var submittedAtPtr *string
+	if qst.SubmittedAt != nil && !qst.SubmittedAt.IsZero() {
+		s := db.FormatSQLiteTime(qst.SubmittedAt.UTC())
+		submittedAtPtr = &s
+	}
 
 	_, err = q.CreateQuestion(ctx, sqlcgen.CreateQuestionParams{
 		ID:                    qID.String(),
@@ -3773,6 +3787,8 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		AskedByActorID:        askedByPtr,
 		AnsweredByActorID:     answeredByPtr,
 		AnsweredAt:            answeredAtPtr,
+		SubmittedAt:           submittedAtPtr,
+		SubmittedNote:         qst.SubmittedNote,
 	})
 	if err != nil {
 		return db.MapSQLDriverError(op, err)
@@ -4019,8 +4035,44 @@ func (r *QuestionRepository) Answer(
 	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID), links)
 }
 
+// Submit transitions an active Question to StatusSubmitted and persists the
+// optional external tracking note and submission timestamp.
+func (r *QuestionRepository) Submit(
+	ctx context.Context,
+	workspaceID, questionID uuid.UUID,
+	note string,
+	submittedAt time.Time,
+) (question.Question, error) {
+	const op = "sqlite.QuestionRepository.Submit"
+	if err := ctx.Err(); err != nil {
+		return question.Question{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, release, err := resolveWriteQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return question.Question{}, err
+	}
+	defer release()
+
+	var submittedAtPtr *string
+	if !submittedAt.IsZero() {
+		s := db.FormatSQLiteTime(submittedAt.UTC())
+		submittedAtPtr = &s
+	}
+	row, err := q.SubmitQuestion(ctx, sqlcgen.SubmitQuestionParams{
+		SubmittedAt:   submittedAtPtr,
+		SubmittedNote: note,
+		WorkspaceID:   workspaceID.String(),
+		ID:            questionID.String(),
+	})
+	if err != nil {
+		return question.Question{}, db.MapSQLDriverError(op, err)
+	}
+	links := loadSQLiteQuestionTaskLinksByQuestion(ctx, q, workspaceID, questionID)
+	return mapSQLiteQuestion(row, buildSQLiteActorLookup(ctx, q, workspaceID), links)
+}
+
 // Reopen transitions an active Question back to StatusOpen, clears resolution
-// metadata, and optionally replaces Context when ctxBody is non-nil.
+// and external submission metadata, and optionally replaces Context when ctxBody is non-nil.
 func (r *QuestionRepository) Reopen(ctx context.Context, workspaceID, questionID uuid.UUID, ctxBody *string) (question.Question, error) {
 	const op = "sqlite.QuestionRepository.Reopen"
 	if err := ctx.Err(); err != nil {

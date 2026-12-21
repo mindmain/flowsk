@@ -27,6 +27,7 @@ const (
 	maxQuestionContextRunes         = 16000
 	maxQuestionAnswerRunes          = 16000
 	maxQuestionNoteRunes            = 4000
+	maxQuestionSubmittedNoteRunes   = 1000
 	maxSearchQueryRunes             = 256
 	minQuestionOptions              = 2
 	maxQuestionOptions              = 12
@@ -60,7 +61,11 @@ type Service interface {
 	// inside an atomic audited transaction.
 	AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (Question, error)
 
-	// ReopenQuestion transitions an answered or dismissed Question back to StatusOpen
+	// SubmitQuestion marks an open or already-submitted Question as StatusSubmitted
+	// (posted externally, awaiting client reply) inside an atomic audited transaction.
+	SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (Question, error)
+
+	// ReopenQuestion transitions a submitted, answered, or dismissed Question back to StatusOpen
 	// inside an atomic audited transaction.
 	ReopenQuestion(ctx context.Context, in ReopenQuestionInput) (Question, error)
 
@@ -670,7 +675,90 @@ func (s *ServiceSkeleton) AnswerQuestion(ctx context.Context, in AnswerQuestionI
 	return updated.Clone(), nil
 }
 
-// ReopenQuestion transitions an answered or dismissed Question back to StatusOpen.
+// SubmitQuestion marks an open or submitted Question as externally submitted
+// (for example, posted on ClickUp) and awaiting a client reply.
+func (s *ServiceSkeleton) SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (Question, error) {
+	const op = "question.Service.SubmitQuestion"
+	if err := checkContext(ctx, op); err != nil {
+		return Question{}, err
+	}
+	caller, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID)
+	if err != nil {
+		return Question{}, err
+	}
+	if err := s.ensureWriteReady(op); err != nil {
+		return Question{}, err
+	}
+
+	note := strings.TrimSpace(in.Note)
+	var violations []errs.FieldViolation
+	if in.QuestionID == uuid.Nil {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "question_id",
+			Description: "question_id must be a non-nil UUID",
+		})
+	}
+	if utf8.RuneCountInString(note) > maxQuestionSubmittedNoteRunes {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "note",
+			Description: "note must not exceed 1000 characters",
+		})
+	}
+	if len(violations) > 0 {
+		return Question{}, errs.Validation(op, "invalid question submit parameters", violations...)
+	}
+
+	now := time.Now().UTC()
+	var updated Question
+	if err := s.txMgr.WithTransaction(ctx, func(ctx context.Context, scope tx.Scope) error {
+		scopedRepo := s.repo.WithScope(scope)
+		current, err := scopedRepo.GetByID(ctx, in.WorkspaceID, in.QuestionID)
+		if err != nil {
+			return err
+		}
+		if current.Status == StatusAnswered || current.Status == StatusDismissed {
+			return errs.New(errs.ErrPreconditionFailed, op, "answered or dismissed question must be reopened before marking submitted")
+		}
+		oldSnapshot, err := marshalSnapshot(op, current)
+		if err != nil {
+			return err
+		}
+		submittedAt := now
+		if current.Status == StatusSubmitted && current.SubmittedAt != nil && !current.SubmittedAt.IsZero() {
+			submittedAt = current.SubmittedAt.UTC()
+		}
+
+		persisted, err := scopedRepo.Submit(ctx, in.WorkspaceID, in.QuestionID, note, submittedAt)
+		if err != nil {
+			return err
+		}
+		newSnapshot, err := marshalSnapshot(op, persisted)
+		if err != nil {
+			return err
+		}
+		if err := scope.Audit().Record(ctx, tx.AuditEntry{
+			ID:           newUUID(),
+			WorkspaceID:  in.WorkspaceID,
+			ActorID:      caller.ActorID,
+			Action:       tx.AuditActionTransition,
+			ResourceType: "question",
+			ResourceID:   in.QuestionID.String(),
+			OldValues:    oldSnapshot,
+			NewValues:    newSnapshot,
+			OccurredAt:   now,
+		}); err != nil {
+			return err
+		}
+		updated = persisted
+		return nil
+	}); err != nil {
+		return Question{}, err
+	}
+
+	return updated.Clone(), nil
+}
+
+// ReopenQuestion transitions a submitted, answered, or dismissed Question back to StatusOpen.
 func (s *ServiceSkeleton) ReopenQuestion(ctx context.Context, in ReopenQuestionInput) (Question, error) {
 	const op = "question.Service.ReopenQuestion"
 	if err := checkContext(ctx, op); err != nil {
@@ -1372,7 +1460,7 @@ func findSimilarInRepo(
 		return nil, nil
 	}
 	var matches []SimilarQuestion
-	for _, st := range []Status{StatusOpen, StatusAnswered} {
+	for _, st := range []Status{StatusOpen, StatusSubmitted, StatusAnswered} {
 		status := st
 		offset := int32(0)
 		for {

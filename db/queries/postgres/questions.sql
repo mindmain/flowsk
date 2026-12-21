@@ -30,7 +30,9 @@ INSERT INTO questions (
     selected_option_ids_json,
     asked_by_actor_id,
     answered_by_actor_id,
-    answered_at
+    answered_at,
+    submitted_at,
+    submitted_note
 ) VALUES (
     sqlc.arg('id'),
     sqlc.arg('workspace_id'),
@@ -50,7 +52,9 @@ INSERT INTO questions (
     sqlc.arg('selected_option_ids_json'),
     sqlc.narg('asked_by_actor_id'),
     sqlc.narg('answered_by_actor_id'),
-    sqlc.narg('answered_at')
+    sqlc.narg('answered_at'),
+    sqlc.narg('submitted_at'),
+    sqlc.arg('submitted_note')
 )
 RETURNING *;
 
@@ -116,12 +120,14 @@ WHERE q.workspace_id = sqlc.arg('workspace_id')
       OR strpos(lower(q.context), lower(sqlc.narg('search_query')::text)) > 0
       OR strpos(lower(q.options_json), lower(sqlc.narg('search_query')::text)) > 0
       OR strpos(lower(q.answer), lower(sqlc.narg('search_query')::text)) > 0
+      OR strpos(lower(q.submitted_note), lower(sqlc.narg('search_query')::text)) > 0
   )
 ORDER BY
     CASE q.status
         WHEN 'open' THEN 0
-        WHEN 'answered' THEN 1
-        ELSE 2
+        WHEN 'submitted' THEN 1
+        WHEN 'answered' THEN 2
+        ELSE 3
     END ASC,
     CASE WHEN q.priority_rank = 0 THEN 5 ELSE q.priority_rank END ASC,
     q.sequence_number ASC,
@@ -160,13 +166,28 @@ WHERE workspace_id = sqlc.arg('workspace_id')
   AND deleted_at IS NULL
 RETURNING *;
 
--- ReopenQuestion transitions an active question back to 'open', clears answer resolution metadata, and optionally updates context.
+-- SubmitQuestion transitions an active question to 'submitted' and records external submission metadata.
+-- name: SubmitQuestion :one
+UPDATE questions
+SET
+    status = 'submitted',
+    submitted_at = COALESCE(sqlc.narg('submitted_at'), submitted_at, NOW()),
+    submitted_note = sqlc.arg('submitted_note'),
+    updated_at = NOW()
+WHERE workspace_id = sqlc.arg('workspace_id')
+  AND id = sqlc.arg('id')
+  AND deleted_at IS NULL
+RETURNING *;
+
+-- ReopenQuestion transitions an active question back to 'open', clears answer and submission metadata, and optionally updates context.
 -- name: ReopenQuestion :one
 UPDATE questions
 SET
     status = 'open',
     answer = '',
     selected_option_ids_json = '[]',
+    submitted_at = NULL,
+    submitted_note = '',
     context = COALESCE(sqlc.narg('context'), context),
     answered_by_actor_id = NULL,
     answered_at = NULL,

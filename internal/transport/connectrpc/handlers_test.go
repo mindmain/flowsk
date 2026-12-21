@@ -1366,18 +1366,28 @@ func (s *fakeQuestionService) ListQuestions(ctx context.Context, filter question
 			continue
 		}
 		if search != "" {
-			hay := strings.ToLower(q.Identifier + " " + q.Title + " " + q.Context + " " + q.Answer)
+			hay := strings.ToLower(q.Identifier + " " + q.Title + " " + q.Context + " " + q.SubmittedNote + " " + q.Answer)
 			if !strings.Contains(hay, search) {
 				continue
 			}
 		}
 		out = append(out, q.Clone())
 	}
+	statusRank := func(st question.Status) int {
+		switch st {
+		case question.StatusOpen:
+			return 0
+		case question.StatusSubmitted:
+			return 1
+		case question.StatusAnswered:
+			return 2
+		default:
+			return 3
+		}
+	}
 	sort.Slice(out, func(i, j int) bool {
-		openI := out[i].Status == question.StatusOpen
-		openJ := out[j].Status == question.StatusOpen
-		if openI != openJ {
-			return openI
+		if statusRank(out[i].Status) != statusRank(out[j].Status) {
+			return statusRank(out[i].Status) < statusRank(out[j].Status)
 		}
 		if out[i].PriorityRank != out[j].PriorityRank {
 			return out[i].PriorityRank < out[j].PriorityRank
@@ -1507,6 +1517,30 @@ func (s *fakeQuestionService) AnswerQuestion(ctx context.Context, in question.An
 	return q.Clone(), nil
 }
 
+func (s *fakeQuestionService) SubmitQuestion(ctx context.Context, in question.SubmitQuestionInput) (question.Question, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
+		return question.Question{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.questions[in.QuestionID]
+	if !ok || q.WorkspaceID != in.WorkspaceID || q.DeletedAt != nil {
+		return question.Question{}, errs.New(errs.ErrNotFound, "fakeQuestionService.SubmitQuestion", "question not found")
+	}
+	if q.Status == question.StatusAnswered || q.Status == question.StatusDismissed {
+		return question.Question{}, errs.New(errs.ErrPreconditionFailed, "fakeQuestionService.SubmitQuestion", "answered or dismissed question must be reopened before marking submitted")
+	}
+	now := time.Now().UTC()
+	if q.SubmittedAt == nil {
+		q.SubmittedAt = &now
+	}
+	q.Status = question.StatusSubmitted
+	q.SubmittedNote = strings.TrimSpace(in.Note)
+	q.UpdatedAt = now
+	s.questions[q.ID] = q
+	return q.Clone(), nil
+}
+
 func (s *fakeQuestionService) ReopenQuestion(ctx context.Context, in question.ReopenQuestionInput) (question.Question, error) {
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
 		return question.Question{}, err
@@ -1529,6 +1563,9 @@ func (s *fakeQuestionService) ReopenQuestion(ctx context.Context, in question.Re
 	}
 	q.Status = question.StatusOpen
 	q.Answer = ""
+	q.SelectedOptionIDs = nil
+	q.SubmittedAt = nil
+	q.SubmittedNote = ""
 	q.AnsweredByActorID = nil
 	q.AnsweredAt = nil
 	q.UpdatedAt = time.Now().UTC()
@@ -2745,6 +2782,15 @@ func TestQuestionServiceHandler_AllRPCsPreconditionsAndOwnership(t *testing.T) {
 			}), wsID, actorID, "q-agent"))
 			return e
 		},
+		"SubmitQuestion": func() error {
+			_, e := qClient.SubmitQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.SubmitQuestionRequest{
+				WorkspaceId: foreignWSID.String(),
+				ActorId:     actorID.String(),
+				QuestionId:  q1.GetId(),
+				Note:        "ClickUp #1",
+			}), wsID, actorID, "q-agent"))
+			return e
+		},
 		"ReopenQuestion": func() error {
 			_, e := qClient.ReopenQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ReopenQuestionRequest{
 				WorkspaceId: foreignWSID.String(),
@@ -3122,5 +3168,55 @@ func TestQuestionServiceHandler_V2ModesMultiTaskAndDedup(t *testing.T) {
 	}
 	if len(updResp.Msg.GetQuestion().GetTaskIds()) != 2 || updResp.Msg.GetQuestion().GetTaskIds()[1] != t3.String() {
 		t.Fatalf("unexpected task_ids after update: %+v", updResp.Msg.GetQuestion().GetTaskIds())
+	}
+
+	// Submit lifecycle on a fresh question: open -> submitted -> filter -> reopen -> submitted -> answer -> reject submit.
+	subQResp, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Confirm external ClickUp SLA window",
+	}), wsID, actorID, "rpc-agent"))
+	if err != nil {
+		t.Fatalf("CreateQuestion for submit lifecycle: %v", err)
+	}
+	subQID := subQResp.Msg.GetQuestion().GetId()
+	submitted, err := qClient.SubmitQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.SubmitQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  subQID,
+		Note:        "Posted in ClickUp #CU-99",
+	}), wsID, actorID, "rpc-agent"))
+	if err != nil {
+		t.Fatalf("SubmitQuestion RPC failed: %v", err)
+	}
+	if submitted.Msg.GetQuestion().GetStatus() != flowsk_question_pb.QuestionStatus_QUESTION_STATUS_SUBMITTED ||
+		submitted.Msg.GetQuestion().GetSubmittedNote() != "Posted in ClickUp #CU-99" ||
+		submitted.Msg.GetQuestion().GetSubmittedAt() == nil {
+		t.Fatalf("unexpected SubmitQuestion response: %+v", submitted.Msg.GetQuestion())
+	}
+	filteredSub, err := qClient.ListQuestions(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		StatusFilter: flowsk_question_pb.QuestionStatus_QUESTION_STATUS_SUBMITTED,
+	}), wsID, actorID, "rpc-agent"))
+	if err != nil || len(filteredSub.Msg.GetQuestions()) != 1 || filteredSub.Msg.GetQuestions()[0].GetId() != subQID {
+		t.Fatalf("ListQuestions(SUBMITTED): err=%v resp=%+v", err, filteredSub)
+	}
+	reopenedSub, err := qClient.ReopenQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ReopenQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  subQID,
+	}), wsID, actorID, "rpc-agent"))
+	if err != nil || reopenedSub.Msg.GetQuestion().GetSubmittedAt() != nil || reopenedSub.Msg.GetQuestion().GetSubmittedNote() != "" {
+		t.Fatalf("ReopenQuestion should clear submitted metadata: err=%v q=%+v", err, reopenedSub.Msg.GetQuestion())
+	}
+	if _, err := qClient.SubmitQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.SubmitQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		QuestionId:  q.GetId(),
+		Note:        "already answered",
+	}), wsID, actorID, "rpc-agent")); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("SubmitQuestion on ANSWERED code = %v, want FailedPrecondition", connect.CodeOf(err))
 	}
 }
