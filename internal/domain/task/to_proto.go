@@ -183,6 +183,7 @@ func (t *Task) ToProto() *flowsk_task_pb.Task {
 		LastSyncedAt:            timePtrToProto(t.LastSyncedAt),
 		ExternalContentHash:     t.ExternalContentHash,
 		ExternalUpstreamDrifted: t.ExternalUpstreamDrifted,
+		GitBranch:               t.GitBranch,
 	}
 }
 
@@ -246,6 +247,7 @@ func (c *CompactTaskSummary) ToProto() *flowsk_task_pb.CompactTaskSummary {
 		HasMarkdownDoc:   c.HasMarkdownDoc,
 		ExternalId:       c.ExternalID,
 		LastSignalAt:     timePtrToProto(c.LastSignalAt),
+		GitBranch:        c.GitBranch,
 	}
 }
 

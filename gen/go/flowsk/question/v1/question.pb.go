@@ -374,8 +374,10 @@ type Question struct {
 	ExternalReplies []*QuestionExternalReply `protobuf:"bytes,29,rep,name=external_replies,json=externalReplies,proto3" json:"external_replies,omitempty"`
 	// Optional UTC timestamp when replies for this external comment were last synchronized.
 	ExternalLastSyncedAt *timestamppb.Timestamp `protobuf:"bytes,30,opt,name=external_last_synced_at,json=externalLastSyncedAt,proto3" json:"external_last_synced_at,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Optional logical Git branch name associated with this question (empty inherits linked objective/task branch).
+	GitBranch     string `protobuf:"bytes,31,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Question) Reset() {
@@ -618,6 +620,13 @@ func (x *Question) GetExternalLastSyncedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Question) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
+}
+
 // CreateQuestionRequest carries fields required to open a new Question in a Project.
 type CreateQuestionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -646,7 +655,9 @@ type CreateQuestionRequest struct {
 	// Optional override controlling whether free-form notes/custom answers are allowed (defaults to true).
 	AllowCustomAnswer *bool `protobuf:"varint,12,opt,name=allow_custom_answer,json=allowCustomAnswer,proto3,oneof" json:"allow_custom_answer,omitempty"`
 	// When true, bypasses the soft server-side deduplication check against similar open/answered questions.
-	Force         bool `protobuf:"varint,13,opt,name=force,proto3" json:"force,omitempty"`
+	Force bool `protobuf:"varint,13,opt,name=force,proto3" json:"force,omitempty"`
+	// Optional logical Git branch name associating this question with a branch or worktree.
+	GitBranch     string `protobuf:"bytes,14,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -770,6 +781,13 @@ func (x *CreateQuestionRequest) GetForce() bool {
 		return x.Force
 	}
 	return false
+}
+
+func (x *CreateQuestionRequest) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
 }
 
 // CreateQuestionResponse wraps the newly opened Question.
@@ -948,9 +966,11 @@ type ListQuestionsRequest struct {
 	// Maximum number of questions to return (0 uses server default, max 200).
 	PageSize int32 `protobuf:"varint,8,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	// Opaque pagination cursor from a previous ListQuestionsResponse.
-	PageToken     string `protobuf:"bytes,9,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	PageToken string `protobuf:"bytes,9,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	// Optional logical Git branch filter matching direct or objective/task-inherited branch ("none" returns unassigned).
+	GitBranchFilter *string `protobuf:"bytes,10,opt,name=git_branch_filter,json=gitBranchFilter,proto3,oneof" json:"git_branch_filter,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ListQuestionsRequest) Reset() {
@@ -1042,6 +1062,13 @@ func (x *ListQuestionsRequest) GetPageSize() int32 {
 func (x *ListQuestionsRequest) GetPageToken() string {
 	if x != nil {
 		return x.PageToken
+	}
+	return ""
+}
+
+func (x *ListQuestionsRequest) GetGitBranchFilter() string {
+	if x != nil && x.GitBranchFilter != nil {
+		return *x.GitBranchFilter
 	}
 	return ""
 }
@@ -1140,8 +1167,12 @@ type UpdateQuestionRequest struct {
 	ReplaceOptions bool `protobuf:"varint,17,opt,name=replace_options,json=replaceOptions,proto3" json:"replace_options,omitempty"`
 	// Optional updated flag controlling whether custom notes/answers are permitted.
 	AllowCustomAnswer *bool `protobuf:"varint,18,opt,name=allow_custom_answer,json=allowCustomAnswer,proto3,oneof" json:"allow_custom_answer,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Optional updated logical Git branch name.
+	GitBranch *string `protobuf:"bytes,19,opt,name=git_branch,json=gitBranch,proto3,oneof" json:"git_branch,omitempty"`
+	// When true, clears git_branch back to empty (inheriting linked objective/task branch or unassigned).
+	ClearGitBranch bool `protobuf:"varint,20,opt,name=clear_git_branch,json=clearGitBranch,proto3" json:"clear_git_branch,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *UpdateQuestionRequest) Reset() {
@@ -1296,6 +1327,20 @@ func (x *UpdateQuestionRequest) GetReplaceOptions() bool {
 func (x *UpdateQuestionRequest) GetAllowCustomAnswer() bool {
 	if x != nil && x.AllowCustomAnswer != nil {
 		return *x.AllowCustomAnswer
+	}
+	return false
+}
+
+func (x *UpdateQuestionRequest) GetGitBranch() string {
+	if x != nil && x.GitBranch != nil {
+		return *x.GitBranch
+	}
+	return ""
+}
+
+func (x *UpdateQuestionRequest) GetClearGitBranch() bool {
+	if x != nil {
+		return x.ClearGitBranch
 	}
 	return false
 }
@@ -1969,7 +2014,7 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"\x04body\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\x80}R\x04body\x129\n" +
 	"\n" +
 	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12\x17\n" +
-	"\ais_self\x18\x06 \x01(\bR\x06isSelf\"\xc5\r\n" +
+	"\ais_self\x18\x06 \x01(\bR\x06isSelf\"\xee\r\n" +
 	"\bQuestion\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -2011,11 +2056,13 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"\x13external_comment_id\x18\x1b \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x11externalCommentId\x12:\n" +
 	"\x14external_comment_url\x18\x1c \x01(\tB\b\xbaH\x05r\x03\x18\x80\bR\x12externalCommentUrl\x12_\n" +
 	"\x10external_replies\x18\x1d \x03(\v2).flowsk.question.v1.QuestionExternalReplyB\t\xbaH\x06\x92\x01\x03\x10\xc8\x01R\x0fexternalReplies\x12Q\n" +
-	"\x17external_last_synced_at\x18\x1e \x01(\v2\x1a.google.protobuf.TimestampR\x14externalLastSyncedAtB\x0f\n" +
+	"\x17external_last_synced_at\x18\x1e \x01(\v2\x1a.google.protobuf.TimestampR\x14externalLastSyncedAt\x12'\n" +
+	"\n" +
+	"git_branch\x18\x1f \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x0f\n" +
 	"\r_objective_idB\n" +
 	"\n" +
 	"\b_task_idB\x17\n" +
-	"\x15_answered_by_actor_id\"\xbe\x05\n" +
+	"\x15_answered_by_actor_id\"\xe7\x05\n" +
 	"\x15CreateQuestionRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12'\n" +
@@ -2034,7 +2081,9 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"answerMode\x12F\n" +
 	"\aoptions\x18\v \x03(\v2\".flowsk.question.v1.QuestionOptionB\b\xbaH\x05\x92\x01\x02\x10\fR\aoptions\x123\n" +
 	"\x13allow_custom_answer\x18\f \x01(\bH\x03R\x11allowCustomAnswer\x88\x01\x01\x12\x14\n" +
-	"\x05force\x18\r \x01(\bR\x05forceB\x0f\n" +
+	"\x05force\x18\r \x01(\bR\x05force\x12'\n" +
+	"\n" +
+	"git_branch\x18\x0e \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x0f\n" +
 	"\r_objective_idB\n" +
 	"\n" +
 	"\b_task_idB\x10\n" +
@@ -2048,7 +2097,7 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"\vquestion_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\n" +
 	"questionId\"O\n" +
 	"\x13GetQuestionResponse\x128\n" +
-	"\bquestion\x18\x01 \x01(\v2\x1c.flowsk.question.v1.QuestionR\bquestion\"\xee\x03\n" +
+	"\bquestion\x18\x01 \x01(\v2\x1c.flowsk.question.v1.QuestionR\bquestion\"\xbf\x04\n" +
 	"\x14ListQuestionsRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12,\n" +
@@ -2061,14 +2110,17 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"\tpage_size\x18\b \x01(\x05B\n" +
 	"\xbaH\a\x1a\x05\x18\xc8\x01(\x00R\bpageSize\x12'\n" +
 	"\n" +
-	"page_token\x18\t \x01(\tB\b\xbaH\x05r\x03\x18\x80\x04R\tpageTokenB\r\n" +
+	"page_token\x18\t \x01(\tB\b\xbaH\x05r\x03\x18\x80\x04R\tpageToken\x129\n" +
+	"\x11git_branch_filter\x18\n" +
+	" \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\x03R\x0fgitBranchFilter\x88\x01\x01B\r\n" +
 	"\v_project_idB\x0f\n" +
 	"\r_objective_idB\n" +
 	"\n" +
-	"\b_task_id\"{\n" +
+	"\b_task_idB\x14\n" +
+	"\x12_git_branch_filter\"{\n" +
 	"\x15ListQuestionsResponse\x12:\n" +
 	"\tquestions\x18\x01 \x03(\v2\x1c.flowsk.question.v1.QuestionR\tquestions\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xcd\a\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xb4\b\n" +
 	"\x15UpdateQuestionRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12)\n" +
@@ -2096,7 +2148,10 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"answerMode\x12F\n" +
 	"\aoptions\x18\x10 \x03(\v2\".flowsk.question.v1.QuestionOptionB\b\xbaH\x05\x92\x01\x02\x10\fR\aoptions\x12'\n" +
 	"\x0freplace_options\x18\x11 \x01(\bR\x0ereplaceOptions\x123\n" +
-	"\x13allow_custom_answer\x18\x12 \x01(\bH\x05R\x11allowCustomAnswer\x88\x01\x01B\b\n" +
+	"\x13allow_custom_answer\x18\x12 \x01(\bH\x05R\x11allowCustomAnswer\x88\x01\x01\x12,\n" +
+	"\n" +
+	"git_branch\x18\x13 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\x06R\tgitBranch\x88\x01\x01\x12(\n" +
+	"\x10clear_git_branch\x18\x14 \x01(\bR\x0eclearGitBranchB\b\n" +
 	"\x06_titleB\n" +
 	"\n" +
 	"\b_contextB\x10\n" +
@@ -2104,7 +2159,8 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"\r_objective_idB\n" +
 	"\n" +
 	"\b_task_idB\x16\n" +
-	"\x14_allow_custom_answer\"R\n" +
+	"\x14_allow_custom_answerB\r\n" +
+	"\v_git_branch\"R\n" +
 	"\x16UpdateQuestionResponse\x128\n" +
 	"\bquestion\x18\x01 \x01(\v2\x1c.flowsk.question.v1.QuestionR\bquestion\"\xf0\x01\n" +
 	"\x15AnswerQuestionRequest\x12+\n" +

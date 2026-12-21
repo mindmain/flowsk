@@ -175,6 +175,7 @@ func (h *Handler) CreateObjective(
 		Status:          initialStatus,
 		PriorityRank:    priorityRank,
 		TargetDate:      protoTimestampToTimePtr(req.Msg.GetTargetDate()),
+		GitBranch:       req.Msg.GetGitBranch(),
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -266,6 +267,7 @@ func (h *Handler) ListObjectives(
 	if projectIDPtr != nil {
 		projectID = *projectIDPtr
 	}
+	branchFilter, unbranchedOnly := parseGitBranchFilter(req.Msg.GetGitBranchFilter())
 
 	var (
 		items         []objective.Objective
@@ -273,12 +275,14 @@ func (h *Handler) ListObjectives(
 	)
 	if limit > 0 {
 		items, err = h.svc.ListObjectives(ctx, objective.ListObjectivesFilter{
-			WorkspaceID: workspaceID,
-			ProjectID:   projectID,
-			Kind:        kindPtr,
-			Status:      statusPtr,
-			Limit:       limit + 1,
-			Offset:      offset,
+			WorkspaceID:    workspaceID,
+			ProjectID:      projectID,
+			Kind:           kindPtr,
+			Status:         statusPtr,
+			GitBranch:      branchFilter,
+			UnbranchedOnly: unbranchedOnly,
+			Limit:          limit + 1,
+			Offset:         offset,
 		})
 		if err != nil {
 			return nil, connectrpc.MapDomainError(err)
@@ -289,10 +293,12 @@ func (h *Handler) ListObjectives(
 		}
 	} else {
 		allItems, listErr := h.svc.ListObjectives(ctx, objective.ListObjectivesFilter{
-			WorkspaceID: workspaceID,
-			ProjectID:   projectID,
-			Kind:        kindPtr,
-			Status:      statusPtr,
+			WorkspaceID:    workspaceID,
+			ProjectID:      projectID,
+			Kind:           kindPtr,
+			Status:         statusPtr,
+			GitBranch:      branchFilter,
+			UnbranchedOnly: unbranchedOnly,
 		})
 		if listErr != nil {
 			return nil, connectrpc.MapDomainError(listErr)
@@ -345,6 +351,10 @@ func (h *Handler) UpdateObjective(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
+	gitBranchPtr, err := parseUpdateGitBranch(op, req.Msg.GitBranch, req.Msg.GetClearGitBranch())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
@@ -373,6 +383,7 @@ func (h *Handler) UpdateObjective(
 		Status:          statusPtr,
 		PriorityRank:    req.Msg.PriorityRank,
 		TargetDate:      targetDate,
+		GitBranch:       gitBranchPtr,
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -471,6 +482,48 @@ func (h *Handler) DeleteObjective(
 	return connect.NewResponse(&flowsk_objective_pb.DeleteObjectiveResponse{
 		DeletedObjectiveId: objectiveID.String(),
 		DeletedAt:          timestamppb.New(time.Now().UTC()),
+	}), nil
+}
+
+// CompletePlan marks planning complete on a draft or active objective, promoting
+// draft objectives to active and emitting a `plan.completed` audit/webhook event.
+func (h *Handler) CompletePlan(
+	ctx context.Context,
+	req *connect.Request[flowsk_objective_pb.CompletePlanRequest],
+) (*connect.Response[flowsk_objective_pb.CompletePlanResponse], error) {
+	const op = "objectivehandler.CompletePlan"
+	if err := ctx.Err(); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if req == nil || req.Msg == nil {
+		return nil, connectrpc.MapDomainError(errs.Validation(op, "request message is required"))
+	}
+
+	workspaceID, err := connectrpc.ParseRequiredUUID(op, "workspace_id", req.Msg.GetWorkspaceId())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if _, err := connectrpc.ParseRequiredUUID(op, "actor_id", req.Msg.GetActorId()); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	objectiveID, err := connectrpc.ParseRequiredUUID(op, "objective_id", req.Msg.GetObjectiveId())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+
+	updated, err := h.svc.CompletePlan(ctx, objective.CompletePlanInput{
+		WorkspaceID: workspaceID,
+		ObjectiveID: objectiveID,
+		Note:        req.Msg.GetNote(),
+	})
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+	return connect.NewResponse(&flowsk_objective_pb.CompletePlanResponse{
+		Objective: updated.ToProto(),
 	}), nil
 }
 
@@ -580,4 +633,34 @@ func protoTimestampToTimePtr(ts *timestamppb.Timestamp) *time.Time {
 	}
 	t := ts.AsTime().UTC()
 	return &t
+}
+
+func parseGitBranchFilter(raw string) (branch string, unbranchedOnly bool) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "all", "*":
+		return "", false
+	case "none", "unassigned", "empty", "unbranched":
+		return "", true
+	default:
+		return trimmed, false
+	}
+}
+
+func parseUpdateGitBranch(op string, raw *string, clear bool) (*string, error) {
+	if clear {
+		if raw != nil && strings.TrimSpace(*raw) != "" {
+			return nil, errs.Validation(op, "conflicting git_branch update", errs.FieldViolation{
+				Field:       "git_branch",
+				Description: "cannot both set git_branch and clear_git_branch",
+			})
+		}
+		empty := ""
+		return &empty, nil
+	}
+	if raw != nil {
+		trimmed := strings.TrimSpace(*raw)
+		return &trimmed, nil
+	}
+	return nil, nil
 }

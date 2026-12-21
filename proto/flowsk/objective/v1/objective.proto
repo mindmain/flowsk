@@ -90,6 +90,8 @@ message Objective {
     gte: 0
     lte: 4
   }];
+  // Optional logical Git branch name associated with this objective (empty means unassigned/base views).
+  string git_branch = 20 [(buf.validate.field).string.max_len = 255];
 }
 
 // ObjectiveService manages project milestones, timeboxed cycles, and goals
@@ -127,6 +129,13 @@ service ObjectiveService {
   // Authorization: requires authenticated actor_id belonging to workspace_id.
   // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
   rpc DeleteObjective(DeleteObjectiveRequest) returns (DeleteObjectiveResponse);
+
+  // CompletePlan marks planning complete for an active or draft objective,
+  // promoting draft objectives to active and emitting a `plan.completed` audit
+  // and webhook event.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already achieved or dropped).
+  rpc CompletePlan(CompletePlanRequest) returns (CompletePlanResponse);
 }
 
 // CreateObjectiveRequest contains fields to create a new Objective.
@@ -166,6 +175,8 @@ message CreateObjectiveRequest {
     gte: 0
     lte: 4
   }];
+  // Optional logical Git branch name associating this objective with a branch or worktree.
+  string git_branch = 14 [(buf.validate.field).string.max_len = 255];
 }
 
 // CreateObjectiveResponse wraps the newly created objective.
@@ -209,6 +220,8 @@ message ListObjectivesRequest {
   }];
   // Opaque pagination cursor from a previous ListObjectivesResponse.
   string page_token = 7 [(buf.validate.field).string.max_len = 512];
+  // Optional logical Git branch filter (empty or base branch returns all; "none" returns unassigned).
+  optional string git_branch_filter = 8 [(buf.validate.field).string.max_len = 255];
 }
 
 // ListObjectivesResponse returns a page of matching objectives.
@@ -255,6 +268,10 @@ message UpdateObjectiveRequest {
   }];
   // Optional updated objective classification (UNSPECIFIED leaves kind unchanged).
   ObjectiveKind kind = 14 [(buf.validate.field).enum.defined_only = true];
+  // Optional updated logical Git branch name.
+  optional string git_branch = 15 [(buf.validate.field).string.max_len = 255];
+  // When true, clears git_branch back to unassigned (empty string).
+  bool clear_git_branch = 16;
 }
 
 // UpdateObjectiveResponse wraps the updated objective entity.
@@ -305,4 +322,22 @@ message DeleteObjectiveResponse {
   string deleted_objective_id = 1 [(buf.validate.field).string.uuid = true];
   // UTC timestamp when the deletion completed.
   google.protobuf.Timestamp deleted_at = 2;
+}
+
+// CompletePlanRequest explicitly marks planning complete for an objective.
+message CompletePlanRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated actor UUID marking the plan complete.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target objective UUID whose plan is ready.
+  string objective_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional handoff or summary note attached to the plan completion event.
+  string note = 4 [(buf.validate.field).string.max_len = 4000];
+}
+
+// CompletePlanResponse returns the objective after recording plan completion.
+message CompletePlanResponse {
+  // Objective reflecting any draft-to-active promotion.
+  Objective objective = 1;
 }

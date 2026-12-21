@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 )
 
@@ -185,6 +186,10 @@ func (s *ServiceSkeleton) CreateQuestion(ctx context.Context, in CreateQuestionI
 	}
 	mode, normOptions, allowCustom, optViolations := normalizeAndValidateOptions(in.AnswerMode, in.Options, in.AllowCustomAnswer)
 	violations = append(violations, optViolations...)
+	gitBranch, branchViolation := gitref.NormalizeBranch(in.GitBranch)
+	if branchViolation != nil {
+		violations = append(violations, *branchViolation)
+	}
 	if len(violations) > 0 {
 		return Question{}, errs.Validation(op, "invalid question creation parameters", violations...)
 	}
@@ -238,6 +243,7 @@ func (s *ServiceSkeleton) CreateQuestion(ctx context.Context, in CreateQuestionI
 			AnswerMode:        mode,
 			Options:           normOptions,
 			AllowCustomAnswer: allowCustom,
+			GitBranch:         gitBranch,
 			AskedByActorID:    caller.ActorID,
 			CreatedAt:         now,
 			UpdatedAt:         now,
@@ -359,11 +365,16 @@ func (s *ServiceSkeleton) ListQuestions(ctx context.Context, filter ListQuestion
 			Description: "offset must be >= 0",
 		})
 	}
+	normBranch, branchViolation := gitref.NormalizeBranch(filter.GitBranch)
+	if branchViolation != nil {
+		violations = append(violations, *branchViolation)
+	}
 	if len(violations) > 0 {
 		return nil, errs.Validation(op, "invalid question list filter", violations...)
 	}
 
 	normalized := filter
+	normalized.GitBranch = gitref.EffectiveFilter(normBranch)
 	normalized.ObjectiveID = copyUUIDPtr(filter.ObjectiveID)
 	normalized.TaskID = copyUUIDPtr(filter.TaskID)
 	normalized.SearchQuery = strings.TrimSpace(filter.SearchQuery)
@@ -487,6 +498,14 @@ func (s *ServiceSkeleton) UpdateQuestion(ctx context.Context, in UpdateQuestionI
 			Description: "answer_mode must be text, single_select, or multi_select",
 		})
 	}
+	var nextBranch string
+	if in.GitBranch != nil {
+		var branchViolation *errs.FieldViolation
+		nextBranch, branchViolation = gitref.NormalizeBranch(*in.GitBranch)
+		if branchViolation != nil {
+			violations = append(violations, *branchViolation)
+		}
+	}
 	if len(violations) > 0 {
 		return Question{}, errs.Validation(op, "invalid question update parameters", violations...)
 	}
@@ -557,6 +576,9 @@ func (s *ServiceSkeleton) UpdateQuestion(ctx context.Context, in UpdateQuestionI
 			next.AnswerMode = normMode
 			next.Options = normOpts
 			next.AllowCustomAnswer = normCustom
+		}
+		if in.GitBranch != nil {
+			next.GitBranch = nextBranch
 		}
 		next.UpdatedAt = now
 

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/task"
 )
 
@@ -70,6 +71,15 @@ type SearchQuery struct {
 
 	// ExternalID filters tasks by exact project-scoped external tracker ID (e.g., "CU-869abc").
 	ExternalID string
+
+	// Branch filters tasks, goals, or questions by normalized logical Git branch name.
+	Branch string
+
+	// AllBranches disables default feature-branch isolation (`branch:all` / `branch:*`).
+	AllBranches bool
+
+	// UnbranchedOnly restricts results to items with no assigned or inherited branch (`branch:none` / `is:unbranched`).
+	UnbranchedOnly bool
 
 	// Priority optionally filters tasks by canonical urgency rank.
 	Priority *task.Priority
@@ -224,8 +234,9 @@ func NormalizePriorityToken(raw string) (task.Priority, bool) {
 func CodeModeTypeScriptSpec() string {
 	return `// Flowsk Code Mode SDK (ES6 JavaScript — runs inside a single ACID transaction)
 declare const flowsk: {
+  branch(): string;
   search(query: string): { tasks: Task[]; goals: Goal[]; questions?: Question[] };
-  board(opts?: { includeCompleted?: boolean; objective?: string; project?: string }): Board;
+  board(opts?: { includeCompleted?: boolean; objective?: string; project?: string; branch?: string; allBranches?: boolean }): Board;
   projects: {
     list(): Project[];
     get(slugOrKey?: string): Project;
@@ -240,24 +251,24 @@ declare const flowsk: {
     bundle(slugOrKeyOrOpts?: string | { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }, opts?: { includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): ProjectBundle;
   };
   goals: { // alias: flowsk.objectives
-    list(filter?: string): Goal[];
+    list(filter?: string | { status?: string; kind?: string; branch?: string; allBranches?: boolean }): Goal[];
     get(slugOrId: string, opts?: { project?: string }): Goal;
     bundle(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): GoalBundle;
     getDoc(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): GoalBundle;
-    create(in: { title: string; project?: string; kind?: "goal" | "milestone" | "cycle"; status?: "planned" | "active" | "at_risk"; slug?: string; summary?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; targetDate?: string; successCriteria?: string[] }): Goal;
-    update(slugOrId: string, patch: { title?: string; kind?: "goal" | "milestone" | "cycle"; status?: "planned" | "active" | "at_risk" | "achieved" | "dropped"; summary?: string; priority?: number | string; targetDate?: string | null; successCriteria?: string[] }): Goal;
+    create(in: { title: string; project?: string; kind?: "goal" | "milestone" | "cycle"; status?: "planned" | "active" | "at_risk"; slug?: string; summary?: string; branch?: string | null; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; targetDate?: string; successCriteria?: string[] }): Goal;
+    update(slugOrId: string, patch: { title?: string; kind?: "goal" | "milestone" | "cycle"; status?: "planned" | "active" | "at_risk" | "achieved" | "dropped"; summary?: string; branch?: string | null; priority?: number | string; targetDate?: string | null; successCriteria?: string[] }): Goal;
     close(slugOrId: string, note?: string): Goal;
   };
   tasks: {
-    list(filter?: string | { state?: string; tag?: string; objective?: string; externalId?: string; actor?: string; blocked?: boolean; limit?: number }): Task[];
-    search(query: string): Task[]; // e.g. "state:done #storage ext:CU-123" or "is:open is:unclaimed is:md"
-    ready(limit?: number): Task[];
-    next(opts?: { claim?: boolean; ttlSeconds?: number }): TaskDetail | null;
+    list(filter?: string | { state?: string; tag?: string; objective?: string; externalId?: string; actor?: string; blocked?: boolean; branch?: string; allBranches?: boolean; limit?: number }): Task[];
+    search(query: string): Task[]; // e.g. "state:done #storage ext:CU-123 branch:feat/ui" or "is:open is:unclaimed is:md"
+    ready(limitOrOpts?: number | { limit?: number; branch?: string; allBranches?: boolean }): Task[];
+    next(opts?: { claim?: boolean; ttlSeconds?: number; branch?: string; allBranches?: boolean }): TaskDetail | null;
     get(keyOrId: string): TaskDetail;
     getByExternal(externalId: string, project?: string): TaskDetail | null;
-    create(in: { title: string; project?: string; kind?: "epic" | "feature" | "bug" | "chore" | "research"; externalId?: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; description?: string; markdown?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; state?: string; objective?: string; parent?: string; tags?: string[]; dependsOn?: string[]; acceptance?: string | string[] }): TaskDetail;
-    upsertExternal(in: { externalId: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; acknowledgeExternalDrift?: boolean; project?: string; kind?: "epic" | "feature" | "bug" | "chore" | "research"; title: string; description?: string; markdown?: string; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; state?: string; objective?: string; parent?: string; tags?: string[]; dependsOn?: string[]; acceptance?: string | string[] }): TaskDetail;
-    update(keyOrId: string, patch: { title?: string; kind?: string; externalId?: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; acknowledgeExternalDrift?: boolean; description?: string; markdown?: string; priority?: number | string; tags?: string[]; acceptance?: string | string[]; objective?: string; parent?: string }): TaskDetail;
+    create(in: { title: string; project?: string; kind?: "epic" | "feature" | "bug" | "chore" | "research"; externalId?: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; description?: string; markdown?: string; branch?: string | null; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; state?: string; objective?: string; parent?: string; tags?: string[]; dependsOn?: string[]; acceptance?: string | string[] }): TaskDetail;
+    upsertExternal(in: { externalId: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; acknowledgeExternalDrift?: boolean; project?: string; kind?: "epic" | "feature" | "bug" | "chore" | "research"; title: string; description?: string; markdown?: string; branch?: string | null; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; state?: string; objective?: string; parent?: string; tags?: string[]; dependsOn?: string[]; acceptance?: string | string[] }): TaskDetail;
+    update(keyOrId: string, patch: { title?: string; kind?: string; externalId?: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; acknowledgeExternalDrift?: boolean; description?: string; markdown?: string; branch?: string | null; priority?: number | string; tags?: string[]; acceptance?: string | string[]; objective?: string; parent?: string }): TaskDetail;
     claim(keyOrId: string, ttlSeconds?: number): TaskDetail;
     release(keyOrId: string, opts?: { state?: string; note?: string }): TaskDetail;
     move(keyOrId: string, state: string, note?: string): TaskDetail;
@@ -270,12 +281,12 @@ declare const flowsk: {
     deleteDoc(keyOrId: string): TaskDetail;
   };
   questions: {
-    ask(in: { title: string; context?: string; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string; tasks?: string[]; force?: boolean }): Question;
-    create(in: { title: string; context?: string; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string; tasks?: string[]; force?: boolean }): Question;
-    search(query: string, opts?: { project?: string; objective?: string; task?: string; status?: "open" | "submitted" | "answered" | "dismissed"; limit?: number }): Question[];
+    ask(in: { title: string; context?: string; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string; tasks?: string[]; branch?: string | null; force?: boolean }): Question;
+    create(in: { title: string; context?: string; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string; tasks?: string[]; branch?: string | null; force?: boolean }): Question;
+    search(query: string, opts?: { project?: string; objective?: string; task?: string; status?: "open" | "submitted" | "answered" | "dismissed"; branch?: string; allBranches?: boolean; limit?: number }): Question[];
     get(idOrKey: string): Question;
-    list(filter?: { project?: string; objective?: string; task?: string; status?: "open" | "submitted" | "answered" | "dismissed"; query?: string; limit?: number }): Question[];
-    update(idOrKey: string, patch: { title?: string; context?: string; priority?: number | string; objective?: string | null; task?: string | null; tasks?: string[]; addTasks?: string[]; removeTasks?: string[]; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean }): Question;
+    list(filter?: { project?: string; objective?: string; task?: string; status?: "open" | "submitted" | "answered" | "dismissed"; branch?: string; allBranches?: boolean; query?: string; limit?: number }): Question[];
+    update(idOrKey: string, patch: { title?: string; context?: string; priority?: number | string; objective?: string | null; task?: string | null; tasks?: string[]; addTasks?: string[]; removeTasks?: string[]; branch?: string | null; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean }): Question;
     linkTask(idOrKey: string, taskOrTasks: string | string[]): Question;
     unlinkTask(idOrKey: string, taskOrTasks: string | string[]): Question;
     answer(idOrKey: string, answerOrInput: string | { selected?: string | string[]; selectedOptionIds?: string[]; answer?: string; note?: string }): Question;
@@ -296,8 +307,8 @@ declare const flowsk: {
     prune(keepLatest?: number): { kept: number; removed: number; dryRun: boolean };
   };
 };
-// Task & TaskDetail expose externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, externalUpstreamDrifted, markdown (when hasMarkdownDoc is true), and questions (linked non-dismissed Question[] on TaskDetail).
-// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "submitted" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, submittedAt, submittedNote, externalProvider, externalTaskId, externalCommentId, externalCommentUrl, externalReplies (read-only synced thread replies: {id, authorId, authorName, body, createdAt, isSelf}[]), externalLastSyncedAt, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
+// Task & TaskDetail expose gitBranch, externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, externalUpstreamDrifted, markdown (when hasMarkdownDoc is true), and questions (linked non-dismissed Question[] on TaskDetail).
+// Goal exposes gitBranch; Question exposes gitBranch alongside id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "submitted" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, submittedAt, submittedNote, externalProvider, externalTaskId, externalCommentId, externalCommentUrl, externalReplies (read-only synced thread replies: {id, authorId, authorName, body, createdAt, isSelf}[]), externalLastSyncedAt, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
 // Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).`
 }
 
@@ -306,18 +317,25 @@ declare const flowsk: {
 func CodeModeSDKCatalog() []SDKMethodDoc {
 	return []SDKMethodDoc{
 		{
+			Name:      "flowsk.branch",
+			Category:  "board",
+			Signature: "flowsk.branch(): string",
+			Summary:   "Returns the active normalized feature Git branch scoping this Code Mode execution, or empty string when on a base branch (main/master/dev/develop) or unscoped.",
+			Example:   `return flowsk.branch();`,
+		},
+		{
 			Name:      "flowsk.search",
 			Category:  "search",
 			Signature: "flowsk.search(query: string): { tasks: Task[], goals: Goal[], questions?: Question[] }",
-			Summary:   "Searches tasks, strategic goals, and clarification questions using GitHub-style filters (state:done, #tag, @actor, is:blocked) and free text.",
-			Example:   `return flowsk.search("state:done #storage sqlite");`,
+			Summary:   "Searches tasks, strategic goals, and clarification questions using GitHub-style filters (state:done, #tag, @actor, is:blocked, branch:<name>|all|none) and free text.",
+			Example:   `return flowsk.search("state:done #storage branch:all sqlite");`,
 		},
 		{
 			Name:      "flowsk.board",
 			Category:  "board",
-			Signature: "flowsk.board(opts?: { includeCompleted?: boolean, objective?: string, project?: string }): Board",
-			Summary:   "Returns the active project board snapshot with goals, completion progress, and filtered open/completed tasks.",
-			Example:   `return flowsk.board({ includeCompleted: false, objective: "launch-v1" });`,
+			Signature: "flowsk.board(opts?: { includeCompleted?: boolean, objective?: string, project?: string, branch?: string, allBranches?: boolean }): Board",
+			Summary:   "Returns the active project board snapshot with goals, completion progress, and filtered open/completed tasks (scoped to the active feature branch unless allBranches is true).",
+			Example:   `return flowsk.board({ includeCompleted: false, allBranches: true });`,
 		},
 		{
 			Name:      "flowsk.projects.list",
@@ -437,6 +455,13 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Signature: "flowsk.goals.close(slugOrId: string, note?: string): Goal",
 			Summary:   "Transitions a goal/objective to achieved status and optionally records a completion note.",
 			Example:   `flowsk.goals.close("launch-v1", "All release milestones verified");`,
+		},
+		{
+			Name:      "flowsk.goals.markPlanCompleted",
+			Category:  "goals",
+			Signature: "flowsk.goals.markPlanCompleted(slugOrId: string, note?: string | { note?, project? }): Goal",
+			Summary:   "Marks planning complete on a draft or active goal (promoting draft -> active) and emits a plan.completed webhook event. Alias: completePlan.",
+			Example:   `flowsk.goals.markPlanCompleted("launch-v1", "All tasks specified and verified");`,
 		},
 		{
 			Name:      "flowsk.tasks.list",
@@ -677,6 +702,27 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Example:   `return flowsk.integrations.sync({ project: "CORE", dryRun: true });`,
 		},
 		{
+			Name:      "flowsk.webhooks.events",
+			Category:  "webhooks",
+			Signature: "flowsk.webhooks.events(): WebhookEventDescriptor[]",
+			Summary:   "Lists all supported outbound webhook event types (read-only; zero network egress).",
+			Example:   `return flowsk.webhooks.events();`,
+		},
+		{
+			Name:      "flowsk.webhooks.list",
+			Category:  "webhooks",
+			Signature: "flowsk.webhooks.list(opts?: string | { project? }): ProjectWebhook[]",
+			Summary:   "Lists active outbound webhook subscriptions without exposing signing tokens (read-only).",
+			Example:   `return flowsk.webhooks.list({ project: "CORE" });`,
+		},
+		{
+			Name:      "flowsk.webhooks.deliveries",
+			Category:  "webhooks",
+			Signature: "flowsk.webhooks.deliveries(opts?: { project?, webhookId?, limit? }): WebhookDelivery[]",
+			Summary:   "Lists recent outbound webhook deliveries for a project (read-only; zero signing token exposure).",
+			Example:   `return flowsk.webhooks.deliveries({ project: "CORE", limit: 20 });`,
+		},
+		{
 			Name:      "flowsk.snapshots.create",
 			Category:  "snapshots",
 			Signature: "flowsk.snapshots.create(label?: string): Snapshot",
@@ -835,6 +881,14 @@ func applyQualifier(q *SearchQuery, key, val string) bool {
 			case "md", "doc", "markdown":
 				md := true
 				q.HasMarkdownDoc = &md
+			case "unbranched", "no_branch", "nobranch":
+				q.UnbranchedOnly = true
+				q.Branch = ""
+				q.AllBranches = false
+			case "all_branches", "allbranches":
+				q.AllBranches = true
+				q.Branch = ""
+				q.UnbranchedOnly = false
 			}
 		}
 		return true
@@ -868,6 +922,27 @@ func applyQualifier(q *SearchQuery, key, val string) bool {
 	case "ext", "external", "external_id", "externalid":
 		q.ExternalID = strings.TrimSpace(val)
 		return true
+	case "branch", "git_branch", "gitbranch":
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "all", "*":
+			q.AllBranches = true
+			q.Branch = ""
+			q.UnbranchedOnly = false
+			return true
+		case "none", "unassigned", "empty", "unbranched":
+			q.UnbranchedOnly = true
+			q.Branch = ""
+			q.AllBranches = false
+			return true
+		default:
+			if norm, violation := gitref.NormalizeBranch(val); violation == nil && norm != "" {
+				q.Branch = norm
+				q.AllBranches = false
+				q.UnbranchedOnly = false
+				return true
+			}
+			return false
+		}
 	case "prio", "priority":
 		if p, ok := NormalizePriorityToken(val); ok {
 			q.Priority = &p

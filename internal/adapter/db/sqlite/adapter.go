@@ -42,6 +42,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
+	"github.com/mindmain/flowsk/internal/domain/webhook"
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite"
 )
@@ -121,8 +122,12 @@ type Adapter struct {
 	taskRepo      task.Repository
 	questionRepo  question.Repository
 	trackerRepo   tracker.Repository
+	webhookRepo   webhook.Repository
 	auditRepo     audit.Repository
 	instanceRepo  db.InstanceRepository
+
+	hookMu     sync.RWMutex
+	commitHook tx.TxCommitHook
 }
 
 // Compile-time check ensuring *Adapter satisfies db.DatabaseAdapter.
@@ -254,6 +259,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 	a.taskRepo = &TaskRepository{adapter: a}
 	a.questionRepo = &QuestionRepository{adapter: a}
 	a.trackerRepo = &TrackerRepository{adapter: a}
+	a.webhookRepo = &WebhookRepository{adapter: a}
 	a.auditRepo = &AuditRepository{adapter: a}
 	a.instanceRepo = &InstanceRepository{adapter: a}
 	return a, nil
@@ -369,6 +375,26 @@ func (a *Adapter) TrackerRepository() tracker.Repository {
 	return a.trackerRepo
 }
 
+// WebhookRepository returns the SQLite webhook.Repository implementation.
+func (a *Adapter) WebhookRepository() webhook.Repository {
+	return a.webhookRepo
+}
+
+// SetCommitHook registers or clears the transactional tx.TxCommitHook invoked
+// for audited transactions on this SQLite adapter.
+func (a *Adapter) SetCommitHook(hook tx.TxCommitHook) {
+	a.hookMu.Lock()
+	a.commitHook = hook
+	a.hookMu.Unlock()
+}
+
+func (a *Adapter) getCommitHook() tx.TxCommitHook {
+	a.hookMu.RLock()
+	hook := a.commitHook
+	a.hookMu.RUnlock()
+	return hook
+}
+
 // AuditRepository returns the SQLite audit.Repository implementation.
 func (a *Adapter) AuditRepository() audit.Repository {
 	return a.auditRepo
@@ -410,7 +436,14 @@ func (m *sqliteTxManager) runTx(ctx context.Context, op string, auditEnabled boo
 	if err != nil {
 		return err
 	}
-	defer release()
+	released := false
+	releaseOnce := func() {
+		if !released {
+			released = true
+			release()
+		}
+	}
+	defer releaseOnce()
 
 	sqlTx, err := m.adapter.writeDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -429,23 +462,44 @@ func (m *sqliteTxManager) runTx(ctx context.Context, op string, auditEnabled boo
 	}()
 
 	queries := m.adapter.bridge.QueriesForTx(sqlTx)
+	recorder := &sqliteAuditRecorder{
+		queries:      queries,
+		auditEnabled: auditEnabled,
+	}
 	scope := &sqliteTxScope{
 		sqlTx:        sqlTx,
 		auditEnabled: auditEnabled,
-		recorder: &sqliteAuditRecorder{
-			queries:      queries,
-			auditEnabled: auditEnabled,
-		},
+		recorder:     recorder,
 	}
 
 	if err := fn(ctx, scope); err != nil {
 		return err
 	}
 
+	var (
+		hook     tx.TxCommitHook
+		enqueued int
+	)
+	if auditEnabled && len(recorder.entries) > 0 {
+		hook = m.adapter.getCommitHook()
+		if hook != nil {
+			enqueued, err = hook.BeforeCommit(ctx, scope, recorder.entries)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	if err := sqlTx.Commit(); err != nil {
 		return fmt.Errorf("%s: commit tx: %w", op, db.MapSQLDriverError(op, err))
 	}
 	committed = true
+	// Release SQLite's writer semaphore BEFORE invoking AfterCommit so an inline
+	// CLI/MCP post-commit dispatch cannot deadlock waiting for writeSem.
+	releaseOnce()
+	if hook != nil {
+		hook.AfterCommit(enqueued)
+	}
 	return nil
 }
 
@@ -472,6 +526,7 @@ func (s *sqliteTxScope) TxHandle() tx.DialectTxHandle {
 type sqliteAuditRecorder struct {
 	queries      sqlcgen.Querier
 	auditEnabled bool
+	entries      []tx.AuditEntry
 }
 
 func (r *sqliteAuditRecorder) Record(ctx context.Context, entry tx.AuditEntry) error {
@@ -523,7 +578,12 @@ func (r *sqliteAuditRecorder) Record(ctx context.Context, entry tx.AuditEntry) e
 		OldValuesJson: oldStr,
 		NewValuesJson: newStr,
 	})
-	return db.MapSQLDriverError(op, err)
+	if err != nil {
+		return db.MapSQLDriverError(op, err)
+	}
+	cloned.ID = recordID
+	r.entries = append(r.entries, cloned)
+	return nil
 }
 
 // sqliteMigrationRunner executes embedded Goose SQLite schema migrations without global state.

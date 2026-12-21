@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"path"
 	"strings"
+
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 )
 
 // embeddedDist bundles the production Angular build output compiled into `dist/`
@@ -40,6 +42,11 @@ type RuntimeBootstrap struct {
 
 	// ProjectSlug is the optional initial project slug or key resolved from CWD or `--project`.
 	ProjectSlug string `json:"projectSlug,omitempty"`
+
+	// GitBranch is the optional normalized active feature Git branch resolved from
+	// `--branch` or the local working directory (empty on base branches such as
+	// main/master/dev/develop, or omitted when AuthRequired && !Authenticated).
+	GitBranch string `json:"gitBranch,omitempty"`
 
 	// ActorID is the optional resolved operator actor UUID when running locally.
 	ActorID string `json:"actorId,omitempty"`
@@ -105,6 +112,7 @@ func normalizeBootstrap(cfg RuntimeBootstrap) RuntimeBootstrap {
 		WorkspaceID:   strings.TrimSpace(cfg.WorkspaceID),
 		WorkspaceSlug: ws,
 		ProjectSlug:   strings.TrimSpace(cfg.ProjectSlug),
+		GitBranch:     gitref.EffectiveFilter(cfg.GitBranch),
 		ActorID:       strings.TrimSpace(cfg.ActorID),
 		ActorHandle:   strings.TrimSpace(cfg.ActorHandle),
 		AuthRequired:  cfg.AuthRequired,
@@ -114,6 +122,7 @@ func normalizeBootstrap(cfg RuntimeBootstrap) RuntimeBootstrap {
 		out.InstanceID = ""
 		out.ServerVersion = ""
 		out.WorkspaceID = ""
+		out.GitBranch = ""
 		out.ActorID = ""
 	}
 	return out

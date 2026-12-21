@@ -14,6 +14,7 @@ INSERT INTO objectives (
     status,
     starts_at,
     target_date,
+    git_branch,
     created_by_actor_id
 ) VALUES (
     sqlc.arg('id'),
@@ -26,6 +27,7 @@ INSERT INTO objectives (
     sqlc.arg('status'),
     sqlc.narg('starts_at'),
     sqlc.narg('target_date'),
+    sqlc.arg('git_branch'),
     sqlc.narg('created_by_actor_id')
 )
 RETURNING *;
@@ -72,6 +74,7 @@ SET
     status = COALESCE(sqlc.narg('status'), status),
     starts_at = sqlc.narg('starts_at'),
     target_date = sqlc.narg('target_date'),
+    git_branch = COALESCE(sqlc.narg('git_branch'), git_branch),
     updated_at = NOW()
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND id = sqlc.arg('id')

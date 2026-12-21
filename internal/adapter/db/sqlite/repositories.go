@@ -20,6 +20,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
@@ -1413,6 +1414,7 @@ func mapSQLiteObjective(row sqlcgen.Objective, actorMap map[string]sqlcgen.Actor
 		Status:          objective.Status(row.Status),
 		PriorityRank:    meta.PriorityRank,
 		TargetDate:      targetDate,
+		GitBranch:       row.GitBranch,
 		CreatedBy:       createdBy,
 		CreatedAt:       db.ParseSQLiteTime(row.CreatedAt),
 		UpdatedAt:       db.ParseSQLiteTime(row.UpdatedAt),
@@ -1487,6 +1489,7 @@ func (r *ObjectiveRepository) Create(ctx context.Context, o objective.Objective)
 		Status:           string(status),
 		TargetDate:       targetPtr,
 		CreatedByActorID: createdByPtr,
+		GitBranch:        o.GitBranch,
 	})
 	return db.MapSQLDriverError(op, err)
 }
@@ -1574,6 +1577,7 @@ func (r *ObjectiveRepository) List(ctx context.Context, filter objective.ListObj
 		}
 	}
 
+	effBranch := gitref.EffectiveFilter(filter.GitBranch)
 	actorMap := buildSQLiteActorLookup(ctx, q, filter.WorkspaceID)
 	var collected []objective.Objective
 	for _, pid := range projectIDs {
@@ -1588,6 +1592,12 @@ func (r *ObjectiveRepository) List(ctx context.Context, filter objective.ListObj
 		}
 		for _, row := range rows {
 			if mapped, mErr := mapSQLiteObjective(row, actorMap); mErr == nil {
+				if filter.UnbranchedOnly && mapped.GitBranch != "" {
+					continue
+				}
+				if !filter.UnbranchedOnly && effBranch != "" && mapped.GitBranch != effBranch {
+					continue
+				}
 				collected = append(collected, mapped)
 			}
 		}
@@ -1647,6 +1657,7 @@ func (r *ObjectiveRepository) Update(ctx context.Context, o objective.Objective)
 		targetPtr = &s
 	}
 
+	gitBranch := o.GitBranch
 	_, err = q.UpdateObjective(ctx, sqlcgen.UpdateObjectiveParams{
 		ParentObjectiveID: existing.ParentObjectiveID,
 		Title:             &o.Title,
@@ -1655,6 +1666,7 @@ func (r *ObjectiveRepository) Update(ctx context.Context, o objective.Objective)
 		Status:            &statusStr,
 		StartsAt:          existing.StartsAt,
 		TargetDate:        targetPtr,
+		GitBranch:         &gitBranch,
 		WorkspaceID:       o.WorkspaceID.String(),
 		ID:                o.ID.String(),
 	})
@@ -1960,6 +1972,7 @@ func mapSQLiteTaskRow(
 		LastSyncedAt:            db.ParseSQLiteTimePtr(row.LastSyncedAt),
 		ExternalContentHash:     db.DerefTrimmedString(row.ExternalContentHash),
 		ExternalUpstreamDrifted: row.ExternalUpstreamDrifted != 0,
+		GitBranch:               row.GitBranch,
 		DeletedAt:               deletedAt,
 	}, storedLease, nil
 }
@@ -2153,6 +2166,7 @@ func (r *TaskRepository) Create(ctx context.Context, t task.Task) error {
 		LastSyncedAt:            db.FormatSQLiteTimePtr(t.LastSyncedAt),
 		ExternalContentHash:     db.NullableTrimmedString(t.ExternalContentHash),
 		ExternalUpstreamDrifted: db.BoolToSQLiteInt(t.ExternalUpstreamDrifted),
+		GitBranch:               t.GitBranch,
 	})
 	return db.MapSQLDriverError(op, err)
 }
@@ -2350,6 +2364,7 @@ func (r *TaskRepository) Update(ctx context.Context, t task.Task, expectedVersio
 		lastSignalPtr = &s
 	}
 
+	gitBranch := t.GitBranch
 	if _, err := q.UpdateTask(ctx, sqlcgen.UpdateTaskParams{
 		ObjectiveID:        objPtr,
 		ParentTaskID:       parentPtr,
@@ -2368,6 +2383,7 @@ func (r *TaskRepository) Update(ctx context.Context, t task.Task, expectedVersio
 		LastSyncedAt:            db.FormatSQLiteTimePtr(t.LastSyncedAt),
 		ExternalContentHash:     db.NullableTrimmedString(t.ExternalContentHash),
 		ExternalUpstreamDrifted: db.BoolToSQLiteInt(t.ExternalUpstreamDrifted),
+		GitBranch:               &gitBranch,
 		WorkspaceID:             t.WorkspaceID.String(),
 		ID:                      t.ID.String(),
 	}); err != nil {
@@ -2645,10 +2661,11 @@ func loadSQLiteProjectHydratedTasks(
 	projectIDs []uuid.UUID,
 	actorMap map[string]sqlcgen.Actor,
 	now time.Time,
-) ([]task.Task, map[uuid.UUID]string, map[uuid.UUID]string, map[uuid.UUID]task.ClaimLease, error) {
+) ([]task.Task, map[uuid.UUID]string, map[uuid.UUID]string, map[uuid.UUID]string, map[uuid.UUID]task.ClaimLease, error) {
 	stateCache := make(map[string]map[string]task.Status)
 	var allTasks []task.Task
 	objSlugs := make(map[uuid.UUID]string)
+	objBranches := make(map[uuid.UUID]string)
 	parentKeys := make(map[uuid.UUID]string)
 	leases := make(map[uuid.UUID]task.ClaimLease)
 
@@ -2658,12 +2675,13 @@ func loadSQLiteProjectHydratedTasks(
 			ProjectID:   pid.String(),
 		})
 		if oErr != nil {
-			return nil, nil, nil, nil, oErr
+			return nil, nil, nil, nil, nil, oErr
 		}
 		for _, oRow := range objs {
 			if oUUID, pErr := uuid.Parse(oRow.ID); pErr == nil {
 				_, oMeta := db.DecodeObjectiveDescription(oRow.Description, oRow.TargetDate != nil)
 				objSlugs[oUUID] = oMeta.Slug
+				objBranches[oUUID] = oRow.GitBranch
 			}
 		}
 
@@ -2672,12 +2690,12 @@ func loadSQLiteProjectHydratedTasks(
 			ProjectID:   pid.String(),
 		})
 		if tErr != nil {
-			return nil, nil, nil, nil, tErr
+			return nil, nil, nil, nil, nil, tErr
 		}
 		for _, row := range rows {
 			mapped, storedLease, mErr := mapSQLiteTaskRow(ctx, q, row, actorMap, stateCache, now)
 			if mErr != nil {
-				return nil, nil, nil, nil, mErr
+				return nil, nil, nil, nil, nil, mErr
 			}
 			allTasks = append(allTasks, mapped)
 			parentKeys[mapped.ID] = mapped.Key
@@ -2686,7 +2704,7 @@ func loadSQLiteProjectHydratedTasks(
 			}
 		}
 	}
-	return allTasks, objSlugs, parentKeys, leases, nil
+	return allTasks, objSlugs, objBranches, parentKeys, leases, nil
 }
 
 // QueryCompactQueue returns token-optimized CompactTaskSummary rows matching filter.
@@ -2718,11 +2736,11 @@ func (r *TaskRepository) QueryCompactQueue(ctx context.Context, filter task.Agen
 	}
 
 	actorMap := buildSQLiteActorLookup(ctx, q, filter.WorkspaceID)
-	tasks, objSlugs, parentKeys, leases, err := loadSQLiteProjectHydratedTasks(ctx, q, filter.WorkspaceID, projectIDs, actorMap, now)
+	tasks, objSlugs, objBranches, parentKeys, leases, err := loadSQLiteProjectHydratedTasks(ctx, q, filter.WorkspaceID, projectIDs, actorMap, now)
 	if err != nil {
 		return nil, db.MapSQLDriverError(op, err)
 	}
-	return db.FilterAndSortCompactQueue(tasks, objSlugs, parentKeys, leases, filter, now), nil
+	return db.FilterAndSortCompactQueue(tasks, objSlugs, objBranches, parentKeys, leases, filter, now), nil
 }
 
 // BuildProjectDigest assembles a situational awareness ProjectDigest snapshot for (workspaceID, projectID).
@@ -2763,7 +2781,7 @@ func (r *TaskRepository) BuildProjectDigest(ctx context.Context, workspaceID, pr
 		}
 	}
 
-	tasks, _, _, leases, err := loadSQLiteProjectHydratedTasks(ctx, q, workspaceID, []uuid.UUID{projectID}, actorMap, now)
+	tasks, _, _, _, leases, err := loadSQLiteProjectHydratedTasks(ctx, q, workspaceID, []uuid.UUID{projectID}, actorMap, now)
 	if err != nil {
 		return task.ProjectDigest{}, db.MapSQLDriverError(op, err)
 	}
@@ -3565,6 +3583,7 @@ func mapSQLiteQuestion(row sqlcgen.Question, actorMap map[string]sqlcgen.Actor, 
 		ExternalCommentURL:   row.ExternalCommentUrl,
 		ExternalReplies:      question.DecodeExternalRepliesJSON(row.ExternalRepliesJson),
 		ExternalLastSyncedAt: externalLastSyncedAt,
+		GitBranch:            row.GitBranch,
 		CreatedAt:            db.ParseSQLiteTime(row.CreatedAt),
 		UpdatedAt:         db.ParseSQLiteTime(row.UpdatedAt),
 		DeletedAt:         deletedAt,
@@ -3813,6 +3832,7 @@ func (r *QuestionRepository) Create(ctx context.Context, qst question.Question) 
 		ExternalCommentUrl:    qst.ExternalCommentURL,
 		ExternalRepliesJson:   question.EncodeExternalRepliesJSON(qst.ExternalReplies),
 		ExternalLastSyncedAt:  extLastSyncedPtr,
+		GitBranch:             qst.GitBranch,
 	})
 	if err != nil {
 		return db.MapSQLDriverError(op, err)
@@ -3935,6 +3955,62 @@ func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuest
 		return nil, db.MapSQLDriverError(op, err)
 	}
 
+	effBranch := gitref.EffectiveFilter(filter.GitBranch)
+	var objBranches map[uuid.UUID]string
+	var taskEffBranches map[uuid.UUID]string
+	if effBranch != "" || filter.UnbranchedOnly {
+		objBranches = make(map[uuid.UUID]string)
+		taskEffBranches = make(map[uuid.UUID]string)
+		var scopeProjIDs []string
+		if filter.ProjectID != uuid.Nil {
+			scopeProjIDs = []string{filter.ProjectID.String()}
+		} else {
+			projs, pErr := q.ListProjectsByWorkspace(ctx, sqlcgen.ListProjectsByWorkspaceParams{
+				WorkspaceID: filter.WorkspaceID.String(),
+			})
+			if pErr != nil {
+				return nil, db.MapSQLDriverError(op, pErr)
+			}
+			for _, p := range projs {
+				scopeProjIDs = append(scopeProjIDs, p.ID)
+			}
+		}
+		for _, pid := range scopeProjIDs {
+			oRows, oErr := q.ListObjectivesByProject(ctx, sqlcgen.ListObjectivesByProjectParams{
+				WorkspaceID: filter.WorkspaceID.String(),
+				ProjectID:   pid,
+			})
+			if oErr != nil {
+				return nil, db.MapSQLDriverError(op, oErr)
+			}
+			for _, oRow := range oRows {
+				if oid, uErr := uuid.Parse(oRow.ID); uErr == nil {
+					objBranches[oid] = oRow.GitBranch
+				}
+			}
+			tRows, tErr := q.ListTasksByProject(ctx, sqlcgen.ListTasksByProjectParams{
+				WorkspaceID: filter.WorkspaceID.String(),
+				ProjectID:   pid,
+			})
+			if tErr != nil {
+				return nil, db.MapSQLDriverError(op, tErr)
+			}
+			for _, tRow := range tRows {
+				tid, uErr := uuid.Parse(tRow.ID)
+				if uErr != nil {
+					continue
+				}
+				oBranch := ""
+				if tRow.ObjectiveID != nil {
+					if oid, oErr := uuid.Parse(*tRow.ObjectiveID); oErr == nil {
+						oBranch = objBranches[oid]
+					}
+				}
+				taskEffBranches[tid] = gitref.EffectiveTaskBranch(tRow.GitBranch, oBranch)
+			}
+		}
+	}
+
 	actorMap := buildSQLiteActorLookup(ctx, q, filter.WorkspaceID)
 	linksByQ := loadSQLiteQuestionTaskLinksMap(ctx, q, filter.WorkspaceID)
 	mapped := make([]question.Question, 0, len(rows))
@@ -3942,6 +4018,9 @@ func (r *QuestionRepository) List(ctx context.Context, filter question.ListQuest
 		item, mapErr := mapSQLiteQuestion(row, actorMap, linksByQ[row.ID])
 		if mapErr != nil {
 			return nil, fmt.Errorf("%s: %w", op, mapErr)
+		}
+		if !db.QuestionMatchesBranch(item, effBranch, filter.UnbranchedOnly, objBranches, taskEffBranches) {
+			continue
 		}
 		if len(terms) > 0 {
 			_, inFTS := ftsRank[item.ID]
@@ -4006,6 +4085,7 @@ func (r *QuestionRepository) Update(ctx context.Context, qst question.Question) 
 	if mode != question.AnswerModeText && !qst.AllowCustomAnswer {
 		allowCustomInt = 0
 	}
+	gitBranch := qst.GitBranch
 	_, err = q.UpdateQuestion(ctx, sqlcgen.UpdateQuestionParams{
 		ObjectiveID:       objPtr,
 		TaskID:            taskPtr,
@@ -4015,6 +4095,7 @@ func (r *QuestionRepository) Update(ctx context.Context, qst question.Question) 
 		AnswerMode:        &modeStr,
 		OptionsJson:       &optsJSON,
 		AllowCustomAnswer: &allowCustomInt,
+		GitBranch:         &gitBranch,
 		WorkspaceID:       qst.WorkspaceID.String(),
 		ID:                qst.ID.String(),
 	})

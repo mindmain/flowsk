@@ -25,6 +25,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
+	"github.com/mindmain/flowsk/internal/domain/webhook"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 )
 
@@ -130,6 +131,19 @@ type TrackerRepoProvider interface {
 	TrackerRepository() tracker.Repository
 }
 
+// WebhookRepoProvider is a single-method DI accessor exposing the dialect-backed
+// `webhook.Repository`.
+type WebhookRepoProvider interface {
+	WebhookRepository() webhook.Repository
+}
+
+// CommitHookSetter is an optional adapter capability allowing runtime wiring of
+// a transactional `tx.TxCommitHook` (such as the outbound webhook outbox hook).
+type CommitHookSetter interface {
+	// SetCommitHook registers hook (or clears it when nil) for subsequent audited transactions.
+	SetCommitHook(hook tx.TxCommitHook)
+}
+
 // InstanceMetadata holds the permanent immutable UUID of a Flowsk database node
 // together with optional provenance metadata from the most recent peer sync import.
 type InstanceMetadata struct {
@@ -232,6 +246,7 @@ type DatabaseConnection interface {
 	AuditRepoProvider
 	QuestionRepoProvider
 	TrackerRepoProvider
+	WebhookRepoProvider
 	InstanceRepoProvider
 	MigrationRunnerProvider
 }

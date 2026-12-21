@@ -25,6 +25,7 @@ INSERT INTO objectives (
     status,
     starts_at,
     target_date,
+    git_branch,
     created_by_actor_id
 ) VALUES (
     $1,
@@ -37,9 +38,10 @@ INSERT INTO objectives (
     $8,
     $9,
     $10,
-    $11
+    $11,
+    $12
 )
-RETURNING id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at, git_branch
 `
 
 type CreateObjectiveParams struct {
@@ -53,6 +55,7 @@ type CreateObjectiveParams struct {
 	Status            string     `json:"status"`
 	StartsAt          *time.Time `json:"starts_at"`
 	TargetDate        *time.Time `json:"target_date"`
+	GitBranch         string     `json:"git_branch"`
 	CreatedByActorID  *uuid.UUID `json:"created_by_actor_id"`
 }
 
@@ -71,6 +74,7 @@ func (q *Queries) CreateObjective(ctx context.Context, arg CreateObjectiveParams
 		arg.Status,
 		arg.StartsAt,
 		arg.TargetDate,
+		arg.GitBranch,
 		arg.CreatedByActorID,
 	)
 	var i Objective
@@ -89,12 +93,13 @@ func (q *Queries) CreateObjective(ctx context.Context, arg CreateObjectiveParams
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.GitBranch,
 	)
 	return i, err
 }
 
 const getObjectiveByID = `-- name: GetObjectiveByID :one
-SELECT o.id, o.workspace_id, o.project_id, o.parent_objective_id, o.title, o.description, o.kind, o.status, o.starts_at, o.target_date, o.created_by_actor_id, o.created_at, o.updated_at, o.deleted_at
+SELECT o.id, o.workspace_id, o.project_id, o.parent_objective_id, o.title, o.description, o.kind, o.status, o.starts_at, o.target_date, o.created_by_actor_id, o.created_at, o.updated_at, o.deleted_at, o.git_branch
 FROM objectives o
 WHERE o.workspace_id = $1
   AND o.id = $2
@@ -132,12 +137,13 @@ func (q *Queries) GetObjectiveByID(ctx context.Context, arg GetObjectiveByIDPara
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.GitBranch,
 	)
 	return i, err
 }
 
 const listObjectivesByProject = `-- name: ListObjectivesByProject :many
-SELECT id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at
+SELECT id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at, git_branch
 FROM objectives
 WHERE workspace_id = $1
   AND project_id = $2
@@ -189,6 +195,7 @@ func (q *Queries) ListObjectivesByProject(ctx context.Context, arg ListObjective
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.DeletedAt,
+			&i.GitBranch,
 		); err != nil {
 			return nil, err
 		}
@@ -255,11 +262,12 @@ SET
     status = COALESCE($5, status),
     starts_at = $6,
     target_date = $7,
+    git_branch = COALESCE($8, git_branch),
     updated_at = NOW()
-WHERE workspace_id = $8
-  AND id = $9
+WHERE workspace_id = $9
+  AND id = $10
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at, git_branch
 `
 
 type UpdateObjectiveParams struct {
@@ -270,6 +278,7 @@ type UpdateObjectiveParams struct {
 	Status            *string    `json:"status"`
 	StartsAt          *time.Time `json:"starts_at"`
 	TargetDate        *time.Time `json:"target_date"`
+	GitBranch         *string    `json:"git_branch"`
 	WorkspaceID       uuid.UUID  `json:"workspace_id"`
 	ID                uuid.UUID  `json:"id"`
 }
@@ -284,6 +293,7 @@ func (q *Queries) UpdateObjective(ctx context.Context, arg UpdateObjectiveParams
 		arg.Status,
 		arg.StartsAt,
 		arg.TargetDate,
+		arg.GitBranch,
 		arg.WorkspaceID,
 		arg.ID,
 	)
@@ -303,6 +313,7 @@ func (q *Queries) UpdateObjective(ctx context.Context, arg UpdateObjectiveParams
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.GitBranch,
 	)
 	return i, err
 }

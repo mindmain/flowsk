@@ -54,6 +54,9 @@ const (
 	// ObjectiveServiceDeleteObjectiveProcedure is the fully-qualified name of the ObjectiveService's
 	// DeleteObjective RPC.
 	ObjectiveServiceDeleteObjectiveProcedure = "/flowsk.objective.v1.ObjectiveService/DeleteObjective"
+	// ObjectiveServiceCompletePlanProcedure is the fully-qualified name of the ObjectiveService's
+	// CompletePlan RPC.
+	ObjectiveServiceCompletePlanProcedure = "/flowsk.objective.v1.ObjectiveService/CompletePlan"
 )
 
 // ObjectiveServiceClient is a client for the flowsk.objective.v1.ObjectiveService service.
@@ -85,6 +88,12 @@ type ObjectiveServiceClient interface {
 	// Authorization: requires authenticated actor_id belonging to workspace_id.
 	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	DeleteObjective(context.Context, *connect.Request[v1.DeleteObjectiveRequest]) (*connect.Response[v1.DeleteObjectiveResponse], error)
+	// CompletePlan marks planning complete for an active or draft objective,
+	// promoting draft objectives to active and emitting a `plan.completed` audit
+	// and webhook event.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already achieved or dropped).
+	CompletePlan(context.Context, *connect.Request[v1.CompletePlanRequest]) (*connect.Response[v1.CompletePlanResponse], error)
 }
 
 // NewObjectiveServiceClient constructs a client for the flowsk.objective.v1.ObjectiveService
@@ -134,6 +143,12 @@ func NewObjectiveServiceClient(httpClient connect.HTTPClient, baseURL string, op
 			connect.WithSchema(objectiveServiceMethods.ByName("DeleteObjective")),
 			connect.WithClientOptions(opts...),
 		),
+		completePlan: connect.NewClient[v1.CompletePlanRequest, v1.CompletePlanResponse](
+			httpClient,
+			baseURL+ObjectiveServiceCompletePlanProcedure,
+			connect.WithSchema(objectiveServiceMethods.ByName("CompletePlan")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -145,6 +160,7 @@ type objectiveServiceClient struct {
 	updateObjective *connect.Client[v1.UpdateObjectiveRequest, v1.UpdateObjectiveResponse]
 	closeObjective  *connect.Client[v1.CloseObjectiveRequest, v1.CloseObjectiveResponse]
 	deleteObjective *connect.Client[v1.DeleteObjectiveRequest, v1.DeleteObjectiveResponse]
+	completePlan    *connect.Client[v1.CompletePlanRequest, v1.CompletePlanResponse]
 }
 
 // CreateObjective calls flowsk.objective.v1.ObjectiveService.CreateObjective.
@@ -177,6 +193,11 @@ func (c *objectiveServiceClient) DeleteObjective(ctx context.Context, req *conne
 	return c.deleteObjective.CallUnary(ctx, req)
 }
 
+// CompletePlan calls flowsk.objective.v1.ObjectiveService.CompletePlan.
+func (c *objectiveServiceClient) CompletePlan(ctx context.Context, req *connect.Request[v1.CompletePlanRequest]) (*connect.Response[v1.CompletePlanResponse], error) {
+	return c.completePlan.CallUnary(ctx, req)
+}
+
 // ObjectiveServiceHandler is an implementation of the flowsk.objective.v1.ObjectiveService service.
 type ObjectiveServiceHandler interface {
 	// CreateObjective defines a new milestone, cycle, or goal within a project.
@@ -206,6 +227,12 @@ type ObjectiveServiceHandler interface {
 	// Authorization: requires authenticated actor_id belonging to workspace_id.
 	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
 	DeleteObjective(context.Context, *connect.Request[v1.DeleteObjectiveRequest]) (*connect.Response[v1.DeleteObjectiveResponse], error)
+	// CompletePlan marks planning complete for an active or draft objective,
+	// promoting draft objectives to active and emitting a `plan.completed` audit
+	// and webhook event.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already achieved or dropped).
+	CompletePlan(context.Context, *connect.Request[v1.CompletePlanRequest]) (*connect.Response[v1.CompletePlanResponse], error)
 }
 
 // NewObjectiveServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -251,6 +278,12 @@ func NewObjectiveServiceHandler(svc ObjectiveServiceHandler, opts ...connect.Han
 		connect.WithSchema(objectiveServiceMethods.ByName("DeleteObjective")),
 		connect.WithHandlerOptions(opts...),
 	)
+	objectiveServiceCompletePlanHandler := connect.NewUnaryHandler(
+		ObjectiveServiceCompletePlanProcedure,
+		svc.CompletePlan,
+		connect.WithSchema(objectiveServiceMethods.ByName("CompletePlan")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/flowsk.objective.v1.ObjectiveService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ObjectiveServiceCreateObjectiveProcedure:
@@ -265,6 +298,8 @@ func NewObjectiveServiceHandler(svc ObjectiveServiceHandler, opts ...connect.Han
 			objectiveServiceCloseObjectiveHandler.ServeHTTP(w, r)
 		case ObjectiveServiceDeleteObjectiveProcedure:
 			objectiveServiceDeleteObjectiveHandler.ServeHTTP(w, r)
+		case ObjectiveServiceCompletePlanProcedure:
+			objectiveServiceCompletePlanHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -296,4 +331,8 @@ func (UnimplementedObjectiveServiceHandler) CloseObjective(context.Context, *con
 
 func (UnimplementedObjectiveServiceHandler) DeleteObjective(context.Context, *connect.Request[v1.DeleteObjectiveRequest]) (*connect.Response[v1.DeleteObjectiveResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("flowsk.objective.v1.ObjectiveService.DeleteObjective is not implemented"))
+}
+
+func (UnimplementedObjectiveServiceHandler) CompletePlan(context.Context, *connect.Request[v1.CompletePlanRequest]) (*connect.Response[v1.CompletePlanResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("flowsk.objective.v1.ObjectiveService.CompletePlan is not implemented"))
 }

@@ -1871,7 +1871,9 @@ type SyncObjective struct {
 	// UTC last modification timestamp.
 	UpdatedAt *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	// Optional UTC soft-deletion timestamp (unset when active).
-	DeletedAt     *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=deleted_at,json=deletedAt,proto3" json:"deleted_at,omitempty"`
+	DeletedAt *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=deleted_at,json=deletedAt,proto3" json:"deleted_at,omitempty"`
+	// Optional logical Git branch name associated with this objective.
+	GitBranch     string `protobuf:"bytes,15,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2004,6 +2006,13 @@ func (x *SyncObjective) GetDeletedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *SyncObjective) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
+}
+
 // SyncTask represents one row from the `tasks` table.
 type SyncTask struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2073,8 +2082,10 @@ type SyncTask struct {
 	ExternalContentHash *string `protobuf:"bytes,32,opt,name=external_content_hash,json=externalContentHash,proto3,oneof" json:"external_content_hash,omitempty"`
 	// Indicates whether upstream external content drifted relative to local specs.
 	ExternalUpstreamDrifted bool `protobuf:"varint,33,opt,name=external_upstream_drifted,json=externalUpstreamDrifted,proto3" json:"external_upstream_drifted,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Optional logical Git branch name associated with this task.
+	GitBranch     string `protobuf:"bytes,34,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SyncTask) Reset() {
@@ -2336,6 +2347,13 @@ func (x *SyncTask) GetExternalUpstreamDrifted() bool {
 		return x.ExternalUpstreamDrifted
 	}
 	return false
+}
+
+func (x *SyncTask) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
 }
 
 // SyncTaskLabel represents one row from the `task_labels` join table.
@@ -2701,8 +2719,10 @@ type SyncQuestion struct {
 	ExternalRepliesJson string `protobuf:"bytes,29,opt,name=external_replies_json,json=externalRepliesJson,proto3" json:"external_replies_json,omitempty"`
 	// Optional UTC timestamp when external discussion replies were last fetched.
 	ExternalLastSyncedAt *timestamppb.Timestamp `protobuf:"bytes,30,opt,name=external_last_synced_at,json=externalLastSyncedAt,proto3" json:"external_last_synced_at,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Optional logical Git branch name associated with this question.
+	GitBranch     string `protobuf:"bytes,31,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SyncQuestion) Reset() {
@@ -2943,6 +2963,13 @@ func (x *SyncQuestion) GetExternalLastSyncedAt() *timestamppb.Timestamp {
 		return x.ExternalLastSyncedAt
 	}
 	return nil
+}
+
+func (x *SyncQuestion) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
 }
 
 // SyncQuestionTask represents one row from the `question_tasks` join table.
@@ -3431,7 +3458,7 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"updated_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x129\n" +
 	"\n" +
 	"deleted_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAtB\r\n" +
-	"\v_project_id\"\xd2\x05\n" +
+	"\v_project_id\"\xfb\x05\n" +
 	"\rSyncObjective\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -3452,9 +3479,11 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"\n" +
 	"updated_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x129\n" +
 	"\n" +
-	"deleted_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAtB\x16\n" +
+	"deleted_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt\x12'\n" +
+	"\n" +
+	"git_branch\x18\x0f \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x16\n" +
 	"\x14_parent_objective_idB\x16\n" +
-	"\x14_created_by_actor_id\"\x93\x0f\n" +
+	"\x14_created_by_actor_id\"\xbc\x0f\n" +
 	"\bSyncTask\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -3498,7 +3527,9 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"\x13external_updated_at\x18\x1e \x01(\v2\x1a.google.protobuf.TimestampR\x11externalUpdatedAt\x12@\n" +
 	"\x0elast_synced_at\x18\x1f \x01(\v2\x1a.google.protobuf.TimestampR\flastSyncedAt\x12A\n" +
 	"\x15external_content_hash\x18  \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01H\vR\x13externalContentHash\x88\x01\x01\x12:\n" +
-	"\x19external_upstream_drifted\x18! \x01(\bR\x17externalUpstreamDriftedB\x0f\n" +
+	"\x19external_upstream_drifted\x18! \x01(\bR\x17externalUpstreamDrifted\x12'\n" +
+	"\n" +
+	"git_branch\x18\" \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x0f\n" +
 	"\r_objective_idB\x11\n" +
 	"\x0f_parent_task_idB\x12\n" +
 	"\x10_estimate_pointsB\x14\n" +
@@ -3541,7 +3572,7 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"updated_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x129\n" +
 	"\n" +
 	"deleted_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt\"\xdc\v\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt\"\x85\f\n" +
 	"\fSyncQuestion\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -3581,7 +3612,9 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"\x13external_comment_id\x18\x1b \x01(\tR\x11externalCommentId\x120\n" +
 	"\x14external_comment_url\x18\x1c \x01(\tR\x12externalCommentUrl\x122\n" +
 	"\x15external_replies_json\x18\x1d \x01(\tR\x13externalRepliesJson\x12Q\n" +
-	"\x17external_last_synced_at\x18\x1e \x01(\v2\x1a.google.protobuf.TimestampR\x14externalLastSyncedAtB\x0f\n" +
+	"\x17external_last_synced_at\x18\x1e \x01(\v2\x1a.google.protobuf.TimestampR\x14externalLastSyncedAt\x12'\n" +
+	"\n" +
+	"git_branch\x18\x1f \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x0f\n" +
 	"\r_objective_idB\n" +
 	"\n" +
 	"\b_task_idB\x14\n" +

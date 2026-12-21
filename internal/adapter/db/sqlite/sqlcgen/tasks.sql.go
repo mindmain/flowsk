@@ -85,7 +85,7 @@ WHERE workspace_id = ?5
       OR claim_expires_at IS NULL
       OR julianday(claim_expires_at) <= julianday('now')
   )
-RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 `
 
 type ClaimTaskLeaseParams struct {
@@ -144,6 +144,7 @@ func (q *Queries) ClaimTaskLease(ctx context.Context, arg ClaimTaskLeaseParams) 
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
@@ -179,7 +180,8 @@ INSERT INTO tasks (
     external_updated_at,
     last_synced_at,
     external_content_hash,
-    external_upstream_drifted
+    external_upstream_drifted,
+    git_branch
 ) VALUES (
     ?1,
     ?2,
@@ -209,9 +211,10 @@ INSERT INTO tasks (
     ?26,
     ?27,
     ?28,
-    ?29
+    ?29,
+    ?30
 )
-RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 `
 
 type CreateTaskParams struct {
@@ -244,6 +247,7 @@ type CreateTaskParams struct {
 	LastSyncedAt            *string `json:"last_synced_at"`
 	ExternalContentHash     *string `json:"external_content_hash"`
 	ExternalUpstreamDrifted int64   `json:"external_upstream_drifted"`
+	GitBranch               string  `json:"git_branch"`
 }
 
 // SQLite queries for tasks, optimistic agent leases, task labels, directed task relations, and task comments.
@@ -281,6 +285,7 @@ func (q *Queries) CreateTask(ctx context.Context, arg CreateTaskParams) (Task, e
 		arg.LastSyncedAt,
 		arg.ExternalContentHash,
 		arg.ExternalUpstreamDrifted,
+		arg.GitBranch,
 	)
 	var i Task
 	err := row.Scan(
@@ -317,6 +322,7 @@ func (q *Queries) CreateTask(ctx context.Context, arg CreateTaskParams) (Task, e
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
@@ -493,7 +499,7 @@ func (q *Queries) DetachTaskLabel(ctx context.Context, arg DetachTaskLabelParams
 }
 
 const getTaskByExternalID = `-- name: GetTaskByExternalID :one
-SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted
+SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted, t.git_branch
 FROM tasks t
 WHERE t.workspace_id = ?1
   AND t.project_id = ?2
@@ -552,12 +558,13 @@ func (q *Queries) GetTaskByExternalID(ctx context.Context, arg GetTaskByExternal
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
 
 const getTaskByID = `-- name: GetTaskByID :one
-SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted
+SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted, t.git_branch
 FROM tasks t
 WHERE t.workspace_id = ?1
   AND t.id = ?2
@@ -614,12 +621,13 @@ func (q *Queries) GetTaskByID(ctx context.Context, arg GetTaskByIDParams) (Task,
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
 
 const getTaskByIdentifier = `-- name: GetTaskByIdentifier :one
-SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted
+SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted, t.git_branch
 FROM tasks t
 WHERE t.workspace_id = ?1
   AND t.identifier = ?2
@@ -676,6 +684,7 @@ func (q *Queries) GetTaskByIdentifier(ctx context.Context, arg GetTaskByIdentifi
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
@@ -702,7 +711,7 @@ func (q *Queries) HardDeleteTask(ctx context.Context, arg HardDeleteTaskParams) 
 }
 
 const listAgentClaimableTasks = `-- name: ListAgentClaimableTasks :many
-SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted
+SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted, t.git_branch
 FROM tasks t
 JOIN projects p
     ON p.id = t.project_id
@@ -817,6 +826,7 @@ func (q *Queries) ListAgentClaimableTasks(ctx context.Context, arg ListAgentClai
 			&i.LastSyncedAt,
 			&i.ExternalContentHash,
 			&i.ExternalUpstreamDrifted,
+			&i.GitBranch,
 		); err != nil {
 			return nil, err
 		}
@@ -987,7 +997,7 @@ func (q *Queries) ListTaskRelations(ctx context.Context, arg ListTaskRelationsPa
 }
 
 const listTasksByExternalProvider = `-- name: ListTasksByExternalProvider :many
-SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 FROM tasks
 WHERE workspace_id = ?1
   AND project_id = ?2
@@ -1046,6 +1056,7 @@ func (q *Queries) ListTasksByExternalProvider(ctx context.Context, arg ListTasks
 			&i.LastSyncedAt,
 			&i.ExternalContentHash,
 			&i.ExternalUpstreamDrifted,
+			&i.GitBranch,
 		); err != nil {
 			return nil, err
 		}
@@ -1061,7 +1072,7 @@ func (q *Queries) ListTasksByExternalProvider(ctx context.Context, arg ListTasks
 }
 
 const listTasksByProject = `-- name: ListTasksByProject :many
-SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 FROM tasks
 WHERE workspace_id = ?1
   AND project_id = ?2
@@ -1143,6 +1154,7 @@ func (q *Queries) ListTasksByProject(ctx context.Context, arg ListTasksByProject
 			&i.LastSyncedAt,
 			&i.ExternalContentHash,
 			&i.ExternalUpstreamDrifted,
+			&i.GitBranch,
 		); err != nil {
 			return nil, err
 		}
@@ -1158,7 +1170,7 @@ func (q *Queries) ListTasksByProject(ctx context.Context, arg ListTasksByProject
 }
 
 const listTasksByWorkspace = `-- name: ListTasksByWorkspace :many
-SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted
+SELECT t.id, t.workspace_id, t.project_id, t.objective_id, t.parent_task_id, t.state_id, t.sequence_number, t.identifier, t.kind, t.priority, t.title, t.description, t.acceptance_criteria, t.estimate_points, t.reporter_actor_id, t.assignee_actor_id, t.claimed_by_actor_id, t.claim_token, t.claim_expires_at, t.completed_at, t.created_at, t.updated_at, t.deleted_at, t.has_markdown_doc, t.external_id, t.last_signal_at, t.external_provider, t.external_url, t.external_status, t.external_updated_at, t.last_synced_at, t.external_content_hash, t.external_upstream_drifted, t.git_branch
 FROM tasks t
 JOIN projects p
     ON p.id = t.project_id
@@ -1216,6 +1228,7 @@ func (q *Queries) ListTasksByWorkspace(ctx context.Context, workspaceID string) 
 			&i.LastSyncedAt,
 			&i.ExternalContentHash,
 			&i.ExternalUpstreamDrifted,
+			&i.GitBranch,
 		); err != nil {
 			return nil, err
 		}
@@ -1273,7 +1286,7 @@ SET
 WHERE workspace_id = ?2
   AND id = ?3
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 `
 
 type SetTaskExternalIDParams struct {
@@ -1320,6 +1333,7 @@ func (q *Queries) SetTaskExternalID(ctx context.Context, arg SetTaskExternalIDPa
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
@@ -1332,7 +1346,7 @@ SET
 WHERE workspace_id = ?2
   AND id = ?3
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 `
 
 type SetTaskMarkdownDocParams struct {
@@ -1379,6 +1393,7 @@ func (q *Queries) SetTaskMarkdownDoc(ctx context.Context, arg SetTaskMarkdownDoc
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
@@ -1465,7 +1480,7 @@ SET
 WHERE workspace_id = ?2
   AND id = ?3
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 `
 
 type TouchTaskLastSignalParams struct {
@@ -1512,6 +1527,7 @@ func (q *Queries) TouchTaskLastSignal(ctx context.Context, arg TouchTaskLastSign
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
@@ -1525,7 +1541,7 @@ SET
 WHERE workspace_id = ?3
   AND id = ?4
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 `
 
 type TransitionTaskStateParams struct {
@@ -1578,6 +1594,7 @@ func (q *Queries) TransitionTaskState(ctx context.Context, arg TransitionTaskSta
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
@@ -1602,11 +1619,12 @@ SET
     last_synced_at = ?15,
     external_content_hash = ?16,
     external_upstream_drifted = ?17,
+    git_branch = COALESCE(?18, git_branch),
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-WHERE workspace_id = ?18
-  AND id = ?19
+WHERE workspace_id = ?19
+  AND id = ?20
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 `
 
 type UpdateTaskParams struct {
@@ -1627,6 +1645,7 @@ type UpdateTaskParams struct {
 	LastSyncedAt            *string `json:"last_synced_at"`
 	ExternalContentHash     *string `json:"external_content_hash"`
 	ExternalUpstreamDrifted int64   `json:"external_upstream_drifted"`
+	GitBranch               *string `json:"git_branch"`
 	WorkspaceID             string  `json:"workspace_id"`
 	ID                      string  `json:"id"`
 }
@@ -1651,6 +1670,7 @@ func (q *Queries) UpdateTask(ctx context.Context, arg UpdateTaskParams) (Task, e
 		arg.LastSyncedAt,
 		arg.ExternalContentHash,
 		arg.ExternalUpstreamDrifted,
+		arg.GitBranch,
 		arg.WorkspaceID,
 		arg.ID,
 	)
@@ -1689,6 +1709,7 @@ func (q *Queries) UpdateTask(ctx context.Context, arg UpdateTaskParams) (Task, e
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }
@@ -1706,7 +1727,7 @@ SET
 WHERE workspace_id = ?8
   AND id = ?9
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted
+RETURNING id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch
 `
 
 type UpdateTaskExternalSyncMetadataParams struct {
@@ -1769,6 +1790,7 @@ func (q *Queries) UpdateTaskExternalSyncMetadata(ctx context.Context, arg Update
 		&i.LastSyncedAt,
 		&i.ExternalContentHash,
 		&i.ExternalUpstreamDrifted,
+		&i.GitBranch,
 	)
 	return i, err
 }

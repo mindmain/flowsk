@@ -95,6 +95,7 @@ func TestCodeModeSDKCatalogAndSpecCompleteness(t *testing.T) {
 	t.Parallel()
 
 	wantMethods := []string{
+		"flowsk.branch",
 		"flowsk.search",
 		"flowsk.board",
 		"flowsk.projects.list",
@@ -174,6 +175,9 @@ func TestCodeModeSDKCatalogAndSpecCompleteness(t *testing.T) {
 		"lastSyncedAt",
 		"externalUpstreamDrifted",
 		"acknowledgeExternalDrift",
+		"allBranches?: boolean",
+		"branch?: string | null",
+		"branch(): string",
 	} {
 		if !strings.Contains(tsSpec, token) {
 			t.Errorf("CodeModeTypeScriptSpec() missing token %q", token)
@@ -282,6 +286,37 @@ func TestSearchCodeModeSDK_SnapshotsDiscovery(t *testing.T) {
 		if !hitNames[want] {
 			t.Errorf("SearchCodeModeSDK(\"snapshot\") missing %q", want)
 		}
+	}
+}
+
+// TestParseSearchQuery_BranchQualifiers verifies branch:<name>, branch:all,
+// branch:*, branch:none, is:unbranched, and host-path rejection fallback.
+func TestParseSearchQuery_BranchQualifiers(t *testing.T) {
+	t.Parallel()
+
+	qFeat := language.ParseSearchQuery("branch:feat/branch-views state:open")
+	if qFeat.Branch != "feat/branch-views" || qFeat.AllBranches || qFeat.UnbranchedOnly {
+		t.Fatalf("unexpected branch qualifier parse: %+v", qFeat)
+	}
+	qAll := language.ParseSearchQuery("branch:all")
+	if !qAll.AllBranches || qAll.Branch != "" || qAll.UnbranchedOnly {
+		t.Fatalf("expected AllBranches=true for branch:all, got %+v", qAll)
+	}
+	qStar := language.ParseSearchQuery("branch:*")
+	if !qStar.AllBranches {
+		t.Fatalf("expected AllBranches=true for branch:*, got %+v", qStar)
+	}
+	qNone := language.ParseSearchQuery("branch:none")
+	if !qNone.UnbranchedOnly || qNone.AllBranches || qNone.Branch != "" {
+		t.Fatalf("expected UnbranchedOnly=true for branch:none, got %+v", qNone)
+	}
+	qIsUn := language.ParseSearchQuery("is:unbranched")
+	if !qIsUn.UnbranchedOnly {
+		t.Fatalf("expected UnbranchedOnly=true for is:unbranched, got %+v", qIsUn)
+	}
+	qBad := language.ParseSearchQuery("branch:/Users/alice/repo")
+	if qBad.Branch != "" || !slices.Contains(qBad.Terms, "branch:/users/alice/repo") {
+		t.Fatalf("expected host path branch value to fall back to literal term, got %+v", qBad)
 	}
 }
 

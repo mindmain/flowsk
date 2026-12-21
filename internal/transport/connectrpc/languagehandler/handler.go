@@ -238,6 +238,7 @@ func (h *Handler) ExecuteScript(
 	jsOut, jsErr := h.executor.Execute(ctx, codemode.ExecuteInput{
 		WorkspaceID:      workspaceID,
 		DefaultProjectID: defaultProjectID,
+		DefaultBranch:    req.Msg.GetDefaultGitBranch(),
 		Script:           req.Msg.GetScript(),
 		DryRun:           dryRun,
 	})

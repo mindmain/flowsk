@@ -23,8 +23,17 @@ type Querier interface {
 	// using optimistic concurrency: succeeds only if unclaimed, already held by actor_id, or expired.
 	// Optionally transitions state_id (e.g. into a 'started' workflow state) and defaults assignee_actor_id.
 	ClaimTaskLease(ctx context.Context, arg ClaimTaskLeaseParams) (Task, error)
+	// ClaimWebhookDelivery atomically transitions one due pending delivery into delivering status.
+	ClaimWebhookDelivery(ctx context.Context, arg ClaimWebhookDeliveryParams) (int64, error)
+	// CountEnabledProjectWebhooks returns the number of enabled active webhooks configured on a project.
+	CountEnabledProjectWebhooks(ctx context.Context, arg CountEnabledProjectWebhooksParams) (int64, error)
 	// CountOpenQuestionsByProject returns the number of active open questions inside a workspace project.
 	CountOpenQuestionsByProject(ctx context.Context, arg CountOpenQuestionsByProjectParams) (int64, error)
+	// CountUnresolvedQuestionsByObjective counts distinct active open or submitted questions
+	// linked directly to an objective or indirectly via question_tasks -> tasks.objective_id.
+	CountUnresolvedQuestionsByObjective(ctx context.Context, arg CountUnresolvedQuestionsByObjectiveParams) (int64, error)
+	// CountUnresolvedQuestionsByProject counts active open or submitted questions in a project.
+	CountUnresolvedQuestionsByProject(ctx context.Context, arg CountUnresolvedQuestionsByProjectParams) (int64, error)
 	// PostgreSQL queries for workspace-scoped human and autonomous agent actors.
 	// All queries enforce workspace_id tenant isolation and soft-delete safety (deleted_at IS NULL).
 	// CreateActor registers a new human or agent actor inside a workspace and returns the created row.
@@ -44,6 +53,8 @@ type Querier interface {
 	// Reminder: projects NEVER store local user filesystem paths on the server.
 	// CreateProject inserts a new project into a workspace and returns the persisted row.
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
+	// CreateProjectWebhook inserts a new outbound webhook subscription for a project.
+	CreateProjectWebhook(ctx context.Context, arg CreateProjectWebhookParams) (ProjectWebhook, error)
 	// CreateQuestion inserts a new question record within a project and returns the persisted row.
 	CreateQuestion(ctx context.Context, arg CreateQuestionParams) (Question, error)
 	// PostgreSQL queries for tasks, optimistic agent leases, task labels, directed task relations, and task comments.
@@ -84,10 +95,17 @@ type Querier interface {
 	DetachTaskLabel(ctx context.Context, arg DetachTaskLabelParams) (int64, error)
 	// DismissQuestion transitions an active question to 'dismissed' and records the dismissal rationale and actor metadata.
 	DismissQuestion(ctx context.Context, arg DismissQuestionParams) (Question, error)
+	// PostgreSQL queries for per-project webhook security configurations, subscriptions,
+	// transactional outbox deliveries, and outbox enrichment lookups.
+	// Strictly workspace-scoped with soft-delete guards (deleted_at IS NULL).
+	// EnsureProjectWebhookConfig idempotently inserts a project signing token config if absent.
+	EnsureProjectWebhookConfig(ctx context.Context, arg EnsureProjectWebhookConfigParams) error
 	// GetActorByHandle retrieves an active actor within a workspace by its unique @handle.
 	GetActorByHandle(ctx context.Context, arg GetActorByHandleParams) (Actor, error)
 	// GetActorByID retrieves an active actor within a workspace by its UUID.
 	GetActorByID(ctx context.Context, arg GetActorByIDParams) (Actor, error)
+	// GetActorSummaryForWebhook fetches compact actor metadata for webhook payload attribution.
+	GetActorSummaryForWebhook(ctx context.Context, arg GetActorSummaryForWebhookParams) (GetActorSummaryForWebhookRow, error)
 	// GetAuditLogByID retrieves a single immutable audit event within a workspace.
 	GetAuditLogByID(ctx context.Context, arg GetAuditLogByIDParams) (AuditLog, error)
 	// GetDSLExecutionBatchByIdempotencyKey looks up a previously recorded DSL batch inside a workspace
@@ -101,12 +119,20 @@ type Querier interface {
 	GetLabelByID(ctx context.Context, arg GetLabelByIDParams) (Label, error)
 	// GetObjectiveByID retrieves an active objective within an active project by its UUID.
 	GetObjectiveByID(ctx context.Context, arg GetObjectiveByIDParams) (Objective, error)
+	// GetObjectiveSummaryForWebhook fetches compact objective fields for webhook payloads.
+	GetObjectiveSummaryForWebhook(ctx context.Context, arg GetObjectiveSummaryForWebhookParams) (GetObjectiveSummaryForWebhookRow, error)
 	// GetProjectByID retrieves an active project within a workspace by its UUID.
 	GetProjectByID(ctx context.Context, arg GetProjectByIDParams) (Project, error)
 	// GetProjectByKeyPrefix retrieves an active project within a workspace by its short key prefix (e.g. 'FLW').
 	GetProjectByKeyPrefix(ctx context.Context, arg GetProjectByKeyPrefixParams) (Project, error)
 	// GetProjectBySlug retrieves an active project within a workspace by its URL/CLI slug.
 	GetProjectBySlug(ctx context.Context, arg GetProjectBySlugParams) (Project, error)
+	// GetProjectSummaryForWebhook fetches compact logical project identity fields for webhook payloads.
+	GetProjectSummaryForWebhook(ctx context.Context, arg GetProjectSummaryForWebhookParams) (GetProjectSummaryForWebhookRow, error)
+	// GetProjectWebhookByID fetches an active webhook subscription by workspace and webhook UUID.
+	GetProjectWebhookByID(ctx context.Context, arg GetProjectWebhookByIDParams) (ProjectWebhook, error)
+	// GetProjectWebhookConfig fetches the shared webhook signing token config for an active project.
+	GetProjectWebhookConfig(ctx context.Context, arg GetProjectWebhookConfigParams) (ProjectWebhookConfig, error)
 	// GetQuestionByID retrieves a single active question within an active project by its UUID.
 	GetQuestionByID(ctx context.Context, arg GetQuestionByIDParams) (Question, error)
 	// GetQuestionByIdentifier retrieves a single active question within an active project by its compact key (e.g. "FLW-Q12").
@@ -117,6 +143,8 @@ type Querier interface {
 	GetTaskByID(ctx context.Context, arg GetTaskByIDParams) (Task, error)
 	// GetTaskByIdentifier retrieves a single active task within an active project by its human key (e.g. 'FLW-42').
 	GetTaskByIdentifier(ctx context.Context, arg GetTaskByIdentifierParams) (Task, error)
+	// GetTaskSummaryForWebhook fetches compact task fields and resolved workflow state for webhook payloads.
+	GetTaskSummaryForWebhook(ctx context.Context, arg GetTaskSummaryForWebhookParams) (GetTaskSummaryForWebhookRow, error)
 	// GetTrackerConnectionByID fetches an active external tracker connection by workspace and connection UUID.
 	GetTrackerConnectionByID(ctx context.Context, arg GetTrackerConnectionByIDParams) (TrackerConnection, error)
 	// GetTrackerConnectionByProvider fetches the earliest active external tracker connection for a workspace and provider slug.
@@ -125,6 +153,8 @@ type Querier interface {
 	GetTrackerProjectBindingByID(ctx context.Context, arg GetTrackerProjectBindingByIDParams) (TrackerProjectBinding, error)
 	// GetTrackerProjectBindingByUniqueList fetches an active binding matching (workspace, project, provider, list).
 	GetTrackerProjectBindingByUniqueList(ctx context.Context, arg GetTrackerProjectBindingByUniqueListParams) (TrackerProjectBinding, error)
+	// GetWebhookDeliveryByID fetches a delivery record scoped to workspace_id.
+	GetWebhookDeliveryByID(ctx context.Context, arg GetWebhookDeliveryByIDParams) (WebhookDelivery, error)
 	// GetWorkflowStateByID retrieves an active workflow state scoped to its workspace.
 	GetWorkflowStateByID(ctx context.Context, arg GetWorkflowStateByIDParams) (WorkflowState, error)
 	// GetWorkspaceByID retrieves a single active workspace by its UUID.
@@ -146,6 +176,8 @@ type Querier interface {
 	InsertInstanceMetadataIfAbsent(ctx context.Context, arg InsertInstanceMetadataIfAbsentParams) error
 	// InsertQuestionTask links an active question and active task inside the same workspace idempotently.
 	InsertQuestionTask(ctx context.Context, arg InsertQuestionTaskParams) error
+	// InsertWebhookDelivery inserts a new outbound delivery attempt record into the outbox.
+	InsertWebhookDelivery(ctx context.Context, arg InsertWebhookDeliveryParams) (WebhookDelivery, error)
 	// LinkQuestionExternalComment attaches an external tracker comment ID to a question and marks it submitted.
 	LinkQuestionExternalComment(ctx context.Context, arg LinkQuestionExternalCommentParams) (Question, error)
 	// ListActorsByWorkspace lists active actors in a workspace with optional kind filtering ('human' or 'agent').
@@ -164,11 +196,17 @@ type Querier interface {
 	ListAuditLogsByWorkspace(ctx context.Context, arg ListAuditLogsByWorkspaceParams) ([]AuditLog, error)
 	// ListDSLExecutionBatchesByWorkspace returns recent DSL batch executions for a workspace in reverse chronological order.
 	ListDSLExecutionBatchesByWorkspace(ctx context.Context, arg ListDSLExecutionBatchesByWorkspaceParams) ([]DslExecutionBatch, error)
+	// ListDueWebhookDeliveries returns pending delivery rows whose next_attempt_at has elapsed.
+	ListDueWebhookDeliveries(ctx context.Context, arg ListDueWebhookDeliveriesParams) ([]WebhookDelivery, error)
+	// ListEnabledProjectWebhooks lists active enabled webhook subscriptions for a project.
+	ListEnabledProjectWebhooks(ctx context.Context, arg ListEnabledProjectWebhooksParams) ([]ProjectWebhook, error)
 	// ListEnabledTrackerBindingsByConnection lists all enabled bindings linked to a connection.
 	ListEnabledTrackerBindingsByConnection(ctx context.Context, arg ListEnabledTrackerBindingsByConnectionParams) ([]TrackerProjectBinding, error)
 	// ListLabelsByProject returns active workspace-global labels (project_id IS NULL) together with
 	// active project-specific labels matching the optional project_id argument.
 	ListLabelsByProject(ctx context.Context, arg ListLabelsByProjectParams) ([]Label, error)
+	// ListObjectiveIDsForQuestionTasks returns distinct active objective UUIDs linked via a question's tasks.
+	ListObjectiveIDsForQuestionTasks(ctx context.Context, arg ListObjectiveIDsForQuestionTasksParams) ([]*uuid.UUID, error)
 	// ListObjectivesByProject lists active objectives for a project with optional kind and status filters,
 	// sorting objectives with explicit target dates ahead of undated objectives.
 	ListObjectivesByProject(ctx context.Context, arg ListObjectivesByProjectParams) ([]Objective, error)
@@ -176,8 +214,14 @@ type Querier interface {
 	ListPollableTrackerConnections(ctx context.Context) ([]TrackerConnection, error)
 	// ListProjectBindingsByWorkspace lists all active parent->child project bindings where both endpoints are non-deleted.
 	ListProjectBindingsByWorkspace(ctx context.Context, arg ListProjectBindingsByWorkspaceParams) ([]ProjectBinding, error)
+	// ListProjectWebhooksByProject lists all active webhook subscriptions for a project.
+	ListProjectWebhooksByProject(ctx context.Context, arg ListProjectWebhooksByProjectParams) ([]ProjectWebhook, error)
+	// ListProjectWebhooksByWorkspace lists all active webhook subscriptions across a workspace.
+	ListProjectWebhooksByWorkspace(ctx context.Context, workspaceID uuid.UUID) ([]ProjectWebhook, error)
 	// ListProjectsByWorkspace lists active projects in a workspace with optional lifecycle status filtering.
 	ListProjectsByWorkspace(ctx context.Context, arg ListProjectsByWorkspaceParams) ([]Project, error)
+	// ListProjectsWithWebhookDeliveries returns distinct (workspace_id, project_id) pairs present in delivery logs.
+	ListProjectsWithWebhookDeliveries(ctx context.Context) ([]ListProjectsWithWebhookDeliveriesRow, error)
 	// ListQuestionTaskLinksByQuestion returns all active task links for a single question inside a workspace.
 	ListQuestionTaskLinksByQuestion(ctx context.Context, arg ListQuestionTaskLinksByQuestionParams) ([]QuestionTask, error)
 	// ListQuestionTaskLinksByWorkspace returns all active question-to-task links inside a workspace ordered deterministically.
@@ -204,19 +248,38 @@ type Querier interface {
 	ListTrackerConnectionsByWorkspace(ctx context.Context, workspaceID uuid.UUID) ([]TrackerConnection, error)
 	// ListTrackerProjectBindings lists active bindings in a workspace, optionally filtered by project_id.
 	ListTrackerProjectBindings(ctx context.Context, arg ListTrackerProjectBindingsParams) ([]TrackerProjectBinding, error)
+	// ListWebhookDeliveriesByProject returns recent delivery logs for a project ordered newest-first.
+	ListWebhookDeliveriesByProject(ctx context.Context, arg ListWebhookDeliveriesByProjectParams) ([]WebhookDelivery, error)
+	// ListWebhookDeliveriesByWebhook returns recent delivery logs for one webhook ordered newest-first.
+	ListWebhookDeliveriesByWebhook(ctx context.Context, arg ListWebhookDeliveriesByWebhookParams) ([]WebhookDelivery, error)
 	// ListWorkflowStatesByProject returns all active workflow states for a project ordered by board position.
 	ListWorkflowStatesByProject(ctx context.Context, arg ListWorkflowStatesByProjectParams) ([]WorkflowState, error)
 	// ListWorkspaces returns all non-deleted workspaces ordered deterministically by creation time.
 	ListWorkspaces(ctx context.Context) ([]Workspace, error)
+	// LockProjectWebhookConfigForUpdate acquires a row-level lock on the project's webhook config
+	// row inside a transaction to serialize concurrent last-question-answered evaluations.
+	LockProjectWebhookConfigForUpdate(ctx context.Context, arg LockProjectWebhookConfigForUpdateParams) (uuid.UUID, error)
+	// MarkWebhookDeliveryFailed records either a scheduled retry (pending) or terminal failure (failed).
+	MarkWebhookDeliveryFailed(ctx context.Context, arg MarkWebhookDeliveryFailedParams) (WebhookDelivery, error)
+	// MarkWebhookDeliverySucceeded records a successful HTTP 2xx webhook delivery outcome.
+	MarkWebhookDeliverySucceeded(ctx context.Context, arg MarkWebhookDeliverySucceededParams) (WebhookDelivery, error)
 	// PostgreSQL queries for workspace- and project-scoped open questions.
 	// All queries strictly enforce workspace_id tenant isolation and soft-delete safety (deleted_at IS NULL).
 	// NextQuestionSequenceNumber returns the next 1-based monotonic sequence number for minting a project question identifier (e.g. "FLW-Q12").
 	// Considers all historical rows (including soft-deleted ones) so question keys are never reused.
 	NextQuestionSequenceNumber(ctx context.Context, arg NextQuestionSequenceNumberParams) (int64, error)
+	// PruneOldWebhookDeliveriesForProject deletes terminal deliveries beyond the retention window per project.
+	PruneOldWebhookDeliveriesForProject(ctx context.Context, arg PruneOldWebhookDeliveriesForProjectParams) (int64, error)
+	// RecoverStaleDeliveringWebhooks returns deliveries stuck in delivering status back to pending.
+	RecoverStaleDeliveringWebhooks(ctx context.Context, arg RecoverStaleDeliveringWebhooksParams) (int64, error)
 	// ReleaseTaskLease clears the active execution lease on a task when matching optional actor_id/claim_token guards.
 	ReleaseTaskLease(ctx context.Context, arg ReleaseTaskLeaseParams) (int64, error)
 	// ReopenQuestion transitions an active question back to 'open', clears answer and submission metadata, and optionally updates context.
 	ReopenQuestion(ctx context.Context, arg ReopenQuestionParams) (Question, error)
+	// ResetWebhookDeliveryForRetry resets a failed delivery back to pending status for immediate retry.
+	ResetWebhookDeliveryForRetry(ctx context.Context, arg ResetWebhookDeliveryForRetryParams) (WebhookDelivery, error)
+	// RotateProjectWebhookToken replaces the project's shared signing token and updates the timestamp.
+	RotateProjectWebhookToken(ctx context.Context, arg RotateProjectWebhookTokenParams) (ProjectWebhookConfig, error)
 	// SetProjectMarkdownDoc toggles the has_markdown_doc indicator on an active project within a workspace.
 	SetProjectMarkdownDoc(ctx context.Context, arg SetProjectMarkdownDocParams) (Project, error)
 	// SetTaskExternalID sets or clears (when NULL) the project-unique external_id on an active task within a workspace.
@@ -233,6 +296,8 @@ type Querier interface {
 	SoftDeleteObjectivesByProject(ctx context.Context, arg SoftDeleteObjectivesByProjectParams) error
 	// SoftDeleteProject marks an active project within a workspace as soft-deleted.
 	SoftDeleteProject(ctx context.Context, arg SoftDeleteProjectParams) (int64, error)
+	// SoftDeleteProjectWebhook marks an active project webhook subscription as deleted.
+	SoftDeleteProjectWebhook(ctx context.Context, arg SoftDeleteProjectWebhookParams) (int64, error)
 	// SoftDeleteQuestion marks an active question within a workspace as soft-deleted.
 	SoftDeleteQuestion(ctx context.Context, arg SoftDeleteQuestionParams) (int64, error)
 	// SoftDeleteQuestionsByProject soft-deletes all active questions belonging to a project.
@@ -270,6 +335,10 @@ type Querier interface {
 	UpdateObjective(ctx context.Context, arg UpdateObjectiveParams) (Objective, error)
 	// UpdateProject performs an atomic partial update on an active project within a workspace.
 	UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error)
+	// UpdateProjectWebhook updates mutable configuration fields on an active webhook subscription.
+	UpdateProjectWebhook(ctx context.Context, arg UpdateProjectWebhookParams) (ProjectWebhook, error)
+	// UpdateProjectWebhookDeliveryStatus records the latest completed delivery outcome on a webhook.
+	UpdateProjectWebhookDeliveryStatus(ctx context.Context, arg UpdateProjectWebhookDeliveryStatusParams) (ProjectWebhook, error)
 	// UpdateQuestion performs an atomic update on mutable metadata and nullable objective/task links of an active question.
 	UpdateQuestion(ctx context.Context, arg UpdateQuestionParams) (Question, error)
 	// UpdateQuestionExternalReplies persists synchronized external comment thread replies and timestamp.

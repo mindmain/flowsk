@@ -413,3 +413,69 @@ func TestObjectiveService_LifecycleValidationAndAuditFailFast(t *testing.T) {
 		t.Fatalf("expected deleted objective to return ErrNotFound, got %v", err)
 	}
 }
+
+func TestObjectiveService_CompletePlan(t *testing.T) {
+	env := newMemObjectiveEnv()
+	svc := objective.NewService(newMemObjectiveRepo(env), env)
+	wsID := uuid.New()
+	projID := uuid.New()
+	ctx := authctx.WithIdentity(context.Background(), authctx.Identity{
+		WorkspaceID: wsID,
+		ActorID:     uuid.New(),
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "planner-agent",
+	})
+
+	draft, err := svc.CreateObjective(ctx, objective.CreateObjectiveInput{
+		WorkspaceID: wsID,
+		ProjectID:   projID,
+		Kind:        objective.KindGoal,
+		Slug:        "webhooks-plan",
+		Title:       "Project Webhooks",
+		Status:      objective.StatusDraft,
+	})
+	if err != nil {
+		t.Fatalf("CreateObjective(draft) failed: %v", err)
+	}
+
+	completed, err := svc.CompletePlan(ctx, objective.CompletePlanInput{
+		WorkspaceID: wsID,
+		ObjectiveID: draft.ID,
+		Note:        "All tasks specified and verified",
+	})
+	if err != nil {
+		t.Fatalf("CompletePlan(draft) failed: %v", err)
+	}
+	if completed.Status != objective.StatusActive {
+		t.Fatalf("expected draft -> active promotion, got %q", completed.Status)
+	}
+	if len(env.audits) == 0 || env.audits[len(env.audits)-1].ResourceType != "objective_plan" {
+		t.Fatalf("expected objective_plan audit entry, got %+v", env.audits)
+	}
+
+	// Completing an already-active objective stays active and still emits objective_plan.
+	reCompleted, err := svc.CompletePlan(ctx, objective.CompletePlanInput{
+		WorkspaceID: wsID,
+		ObjectiveID: completed.ID,
+		Note:        "Updated plan ready",
+	})
+	if err != nil || reCompleted.Status != objective.StatusActive {
+		t.Fatalf("CompletePlan(active) failed: %+v err=%v", reCompleted, err)
+	}
+
+	// Closing as achieved rejects further CompletePlan calls.
+	achieved := objective.StatusAchieved
+	if _, err := svc.UpdateObjective(ctx, objective.UpdateObjectiveInput{
+		WorkspaceID: wsID,
+		ObjectiveID: completed.ID,
+		Status:      &achieved,
+	}); err != nil {
+		t.Fatalf("UpdateObjective(achieved) failed: %v", err)
+	}
+	if _, err := svc.CompletePlan(ctx, objective.CompletePlanInput{
+		WorkspaceID: wsID,
+		ObjectiveID: completed.ID,
+	}); !errors.Is(err, errs.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed on achieved objective, got %v", err)
+	}
+}

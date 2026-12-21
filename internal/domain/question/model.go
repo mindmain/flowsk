@@ -244,6 +244,10 @@ type Question struct {
 	// ExternalLastSyncedAt records the UTC timestamp of the last reply synchronization attempt.
 	ExternalLastSyncedAt *time.Time
 
+	// GitBranch holds the optional logical Git branch name associated with this question
+	// (empty inherits from linked objective or task).
+	GitBranch string
+
 	// CreatedAt is the UTC creation timestamp.
 	CreatedAt time.Time
 
@@ -337,6 +341,9 @@ type CreateQuestionInput struct {
 
 	// Force bypasses the soft server-side deduplication check when true.
 	Force bool
+
+	// GitBranch optionally associates the question with a logical Git branch or worktree.
+	GitBranch string
 }
 
 // UpdateQuestionInput carries partial metadata and link updates for an existing Question.
@@ -391,6 +398,9 @@ type UpdateQuestionInput struct {
 
 	// AllowCustomAnswer updates whether custom notes/answers are permitted when non-nil.
 	AllowCustomAnswer *bool
+
+	// GitBranch replaces the associated logical Git branch when non-nil (empty string clears it).
+	GitBranch *string
 }
 
 // AnswerQuestionInput carries parameters for recording an answer on a Question.
@@ -507,6 +517,13 @@ type ListQuestionsFilter struct {
 	// SearchQuery optionally performs a case-insensitive substring match across
 	// identifier, title, context, and answer.
 	SearchQuery string
+
+	// GitBranch optionally restricts results to questions matching a logical feature branch
+	// directly or through a linked objective/task (base branches main/master/dev/develop show all).
+	GitBranch string
+
+	// UnbranchedOnly restricts results to questions with no direct or inherited branch when true.
+	UnbranchedOnly bool
 
 	// Limit caps returned row count.
 	Limit int32

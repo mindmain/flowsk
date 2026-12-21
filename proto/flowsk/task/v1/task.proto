@@ -163,6 +163,8 @@ message Task {
   string external_content_hash = 35 [(buf.validate.field).string.max_len = 128];
   // True when upstream title or description changed after import while preserving local Flowsk prose.
   bool external_upstream_drifted = 36;
+  // Optional logical Git branch name associated with this task (empty inherits objective branch or unassigned).
+  string git_branch = 37 [(buf.validate.field).string.max_len = 255];
 }
 
 // TaskRelation represents a directed dependency or semantic edge between two tasks
@@ -249,6 +251,8 @@ message CompactTaskSummary {
   string external_id = 13 [(buf.validate.field).string.max_len = 255];
   // Optional UTC timestamp of the most recent agent/CLI/MCP activity signal on this task (unset when NULL).
   google.protobuf.Timestamp last_signal_at = 14;
+  // Effective logical Git branch name (task branch or inherited objective branch).
+  string git_branch = 15 [(buf.validate.field).string.max_len = 255];
 }
 
 // StateCategoryCount pairs a canonical WorkflowStateCategory with the number of
@@ -452,6 +456,8 @@ message CreateTaskRequest {
     min_len: 1
     max_len: 64
   }];
+  // Optional logical Git branch name associating this task with a branch or worktree.
+  string git_branch = 18 [(buf.validate.field).string.max_len = 255];
 }
 
 // CreateTaskResponse wraps the newly created Task.
@@ -539,6 +545,8 @@ message ListTasksRequest {
   string page_token = 16 [(buf.validate.field).string.max_len = 512];
   // Optional exact filter matching tasks carrying the given external_id.
   optional string external_id_filter = 17 [(buf.validate.field).string.max_len = 255];
+  // Optional logical Git branch filter applying objective->task inheritance ("none" returns unassigned).
+  optional string git_branch_filter = 18 [(buf.validate.field).string.max_len = 255];
 }
 
 // ListTasksResponse contains a paginated list of matching tasks.
@@ -611,6 +619,10 @@ message UpdateTaskRequest {
   optional string external_status = 26 [(buf.validate.field).string.max_len = 128];
   // When true, acknowledges upstream prose changes and clears external_upstream_drifted to false.
   bool acknowledge_external_drift = 27;
+  // Optional updated logical Git branch name.
+  optional string git_branch = 28 [(buf.validate.field).string.max_len = 255];
+  // When true, clears git_branch back to empty (inheriting linked objective branch or unassigned).
+  bool clear_git_branch = 29;
 }
 
 // UpdateTaskResponse wraps the updated Task entity.
@@ -794,6 +806,8 @@ message GetAgentWorkQueueRequest {
   }];
   // When true, also returns compact summaries of tasks currently claimed by actor_id.
   bool include_claimed_by_caller = 6;
+  // Optional logical Git branch filter applying objective->task inheritance ("none" returns unassigned).
+  optional string git_branch_filter = 7 [(buf.validate.field).string.max_len = 255];
 }
 
 // GetAgentWorkQueueResponse delivers compact task summaries ready for execution.
@@ -812,6 +826,8 @@ message GetProjectDigestRequest {
   string actor_id = 2 [(buf.validate.field).string.uuid = true];
   // Target project UUID to summarize.
   string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional logical Git branch filter narrowing the digest snapshot to one feature branch.
+  optional string git_branch_filter = 4 [(buf.validate.field).string.max_len = 255];
 }
 
 // GetProjectDigestResponse wraps the computed ProjectDigest.

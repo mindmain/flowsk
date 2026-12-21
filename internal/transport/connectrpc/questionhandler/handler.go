@@ -189,6 +189,7 @@ func (h *Handler) CreateQuestion(
 		Options:           options,
 		AllowCustomAnswer: req.Msg.AllowCustomAnswer,
 		Force:             req.Msg.GetForce(),
+		GitBranch:         req.Msg.GetGitBranch(),
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -298,15 +299,18 @@ func (h *Handler) ListQuestions(
 		fetchLimit = maxQuestionPageSize
 	}
 
+	branchFilter, unbranchedOnly := parseGitBranchFilter(req.Msg.GetGitBranchFilter())
 	filter := question.ListQuestionsFilter{
-		WorkspaceID: workspaceID,
-		ProjectID:   projectID,
-		ObjectiveID: objectiveIDPtr,
-		TaskID:      taskIDPtr,
-		Status:      statusPtr,
-		SearchQuery: searchQuery,
-		Limit:       fetchLimit,
-		Offset:      offset,
+		WorkspaceID:    workspaceID,
+		ProjectID:      projectID,
+		ObjectiveID:    objectiveIDPtr,
+		TaskID:         taskIDPtr,
+		Status:         statusPtr,
+		SearchQuery:    searchQuery,
+		GitBranch:      branchFilter,
+		UnbranchedOnly: unbranchedOnly,
+		Limit:          fetchLimit,
+		Offset:         offset,
 	}
 	items, err := h.svc.ListQuestions(ctx, filter)
 	if err != nil {
@@ -434,6 +438,11 @@ func (h *Handler) UpdateQuestion(
 		}))
 	}
 
+	gitBranchPtr, err := parseUpdateGitBranch(op, req.Msg.GitBranch, req.Msg.GetClearGitBranch())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
+
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
@@ -456,6 +465,7 @@ func (h *Handler) UpdateQuestion(
 		Options:           options,
 		ReplaceOptions:    req.Msg.GetReplaceOptions(),
 		AllowCustomAnswer: req.Msg.AllowCustomAnswer,
+		GitBranch:         gitBranchPtr,
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -760,4 +770,34 @@ func parseUUIDSlice(op, field string, raw []string) ([]uuid.UUID, error) {
 		out = append(out, id)
 	}
 	return out, nil
+}
+
+func parseGitBranchFilter(raw string) (branch string, unbranchedOnly bool) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "all", "*":
+		return "", false
+	case "none", "unassigned", "empty", "unbranched":
+		return "", true
+	default:
+		return trimmed, false
+	}
+}
+
+func parseUpdateGitBranch(op string, raw *string, clear bool) (*string, error) {
+	if clear {
+		if raw != nil && strings.TrimSpace(*raw) != "" {
+			return nil, errs.Validation(op, "conflicting git_branch update", errs.FieldViolation{
+				Field:       "git_branch",
+				Description: "cannot both set git_branch and clear_git_branch",
+			})
+		}
+		empty := ""
+		return &empty, nil
+	}
+	if raw != nil {
+		trimmed := strings.TrimSpace(*raw)
+		return &trimmed, nil
+	}
+	return nil, nil
 }

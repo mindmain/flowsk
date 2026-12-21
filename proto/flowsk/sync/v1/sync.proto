@@ -407,6 +407,8 @@ message SyncObjective {
   google.protobuf.Timestamp updated_at = 13;
   // Optional UTC soft-deletion timestamp (unset when active).
   google.protobuf.Timestamp deleted_at = 14;
+  // Optional logical Git branch name associated with this objective.
+  string git_branch = 15 [(buf.validate.field).string.max_len = 255];
 }
 
 // SyncTask represents one row from the `tasks` table.
@@ -480,6 +482,8 @@ message SyncTask {
   optional string external_content_hash = 32 [(buf.validate.field).string.max_len = 128];
   // Indicates whether upstream external content drifted relative to local specs.
   bool external_upstream_drifted = 33;
+  // Optional logical Git branch name associated with this task.
+  string git_branch = 34 [(buf.validate.field).string.max_len = 255];
 }
 
 // SyncTaskLabel represents one row from the `task_labels` join table.
@@ -601,6 +605,8 @@ message SyncQuestion {
   string external_replies_json = 29;
   // Optional UTC timestamp when external discussion replies were last fetched.
   google.protobuf.Timestamp external_last_synced_at = 30;
+  // Optional logical Git branch name associated with this question.
+  string git_branch = 31 [(buf.validate.field).string.max_len = 255];
 }
 
 // SyncQuestionTask represents one row from the `question_tasks` join table.

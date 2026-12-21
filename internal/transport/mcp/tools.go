@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 )
 
 const (
@@ -83,6 +84,8 @@ type ExecuteToolArgs struct {
 	WorkspaceID    string          `json:"workspace_id,omitempty"`
 	ProjectID      string          `json:"project_id,omitempty"`
 	ActorID        string          `json:"actor_id,omitempty"`
+	Branch         string          `json:"branch,omitempty"`
+	AllBranches    bool            `json:"all_branches,omitempty"`
 	Script         string          `json:"script"`
 	DryRun         bool            `json:"dry_run,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
@@ -102,6 +105,8 @@ type DigestToolArgs struct {
 	WorkspaceID    string `json:"workspace_id,omitempty"`
 	ProjectID      string `json:"project_id,omitempty"`
 	ObjectiveID    string `json:"objective_id,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	AllBranches    bool   `json:"all_branches,omitempty"`
 	IncludeBlocked bool   `json:"include_blocked,omitempty"`
 	Limit          int    `json:"limit,omitempty"`
 	MaxTokens      int    `json:"max_tokens,omitempty"`
@@ -111,6 +116,8 @@ type DigestToolArgs struct {
 type SearchToolArgs struct {
 	WorkspaceID string `json:"workspace_id,omitempty"`
 	ProjectID   string `json:"project_id,omitempty"`
+	Branch      string `json:"branch,omitempty"`
+	AllBranches bool   `json:"all_branches,omitempty"`
 	Query       string `json:"query,omitempty"`
 	Scope       string `json:"scope,omitempty"`
 	State       string `json:"state,omitempty"`
@@ -130,6 +137,15 @@ var (
     "project_id": {
       "type": "string",
       "description": "Optional logical project UUID or key (e.g. 'CORE'). Never pass host paths."
+    },
+    "branch": {
+      "type": "string",
+      "description": "Optional logical Git branch scope (e.g. 'feat/branch-views'). Never pass host paths. Base branches (main/master/dev/develop) show all items."
+    },
+    "all_branches": {
+      "type": "boolean",
+      "default": false,
+      "description": "Set true to disable default feature-branch isolation and search across all branches."
     },
     "query": {
       "type": "string",
@@ -176,6 +192,15 @@ var (
     "actor_id": {
       "type": "string",
       "description": "Registered agent or human actor handle performing the batch operation."
+    },
+    "branch": {
+      "type": "string",
+      "description": "Optional logical Git branch scope for reads and auto-tagged creates (e.g. 'feat/branch-views'). Never pass host paths. Base branches (main/master/dev/develop) show all items."
+    },
+    "all_branches": {
+      "type": "boolean",
+      "default": false,
+      "description": "Set true to disable default feature-branch isolation during script execution."
     },
     "script": {
       "type": "string",
@@ -237,6 +262,15 @@ var (
       "type": "string",
       "description": "Optional objective UUID or key to narrow the task queue snapshot."
     },
+    "branch": {
+      "type": "string",
+      "description": "Optional logical Git branch scope (e.g. 'feat/branch-views'). Never pass host paths. Base branches (main/master/dev/develop) show all items."
+    },
+    "all_branches": {
+      "type": "boolean",
+      "default": false,
+      "description": "Set true to disable default feature-branch isolation and summarize all branches."
+    },
     "include_blocked": {
       "type": "boolean",
       "default": true,
@@ -265,7 +299,7 @@ func CanonicalTools() []ToolSpec {
 		{
 			Name:        ToolNameSearch,
 			Title:       "Search Flowsk Tasks, Goals, Questions, or Code Mode JS SDK",
-			Description: "CLOUDFLARE CODE MODE SEARCH. Filter tasks, goals, clarification questions (always use scope='questions' before calling flowsk.questions.ask to avoid duplicates), or SDK signatures using GitHub-style queries ('state:done', 'status:open', 'task:CORE-1', '#tag', '@actor', free text) or scope='sdk'.",
+			Description: "CLOUDFLARE CODE MODE SEARCH. Filter tasks, goals, clarification questions (always use scope='questions' before calling flowsk.questions.ask to avoid duplicates), or SDK signatures using GitHub-style queries ('state:done', 'status:open', 'task:CORE-1', '#tag', '@actor', 'branch:<name>|all|none', free text) or scope='sdk'. Scoped to the active feature Git branch by default (base branches show all; pass all_branches=true to disable).",
 			InputSchema: searchInputSchema,
 			Annotations: ToolAnnotations{
 				ReadOnlyHint:    true,
@@ -277,7 +311,7 @@ func CanonicalTools() []ToolSpec {
 		{
 			Name:        ToolNameExecute,
 			Title:       "Execute Sandboxed JavaScript (Code Mode) in One ACID Transaction",
-			Description: "CLOUDFLARE CODE MODE EXECUTE. Runs standard ES6 JavaScript in a hermetic pure-Go sandbox against the global `flowsk` SDK (`flowsk.tasks.{create,search,list,ready,next,claim,move,done,release,block,unblock,comment}`, `flowsk.goals.{create,list,close}`, `flowsk.projects.{create,list,get}`, `flowsk.search(q)`, `flowsk.board()`) inside ONE atomic ACID transaction. Zero custom DSL guide required—write normal JS and `return` what you want to see.",
+			Description: "CLOUDFLARE CODE MODE EXECUTE. Runs standard ES6 JavaScript in a hermetic pure-Go sandbox against the global `flowsk` SDK (`flowsk.tasks.{create,search,list,ready,next,claim,move,done,release,block,unblock,comment}`, `flowsk.goals.{create,list,close}`, `flowsk.projects.{create,list,get}`, `flowsk.search(q)`, `flowsk.board()`) inside ONE atomic ACID transaction. Scoped to the active feature Git branch by default (base branches show all; pass all_branches=true to disable). Zero custom DSL guide required—write normal JS and `return` what you want to see.",
 			InputSchema: executeInputSchema,
 			Annotations: ToolAnnotations{
 				ReadOnlyHint:    false,
@@ -301,7 +335,7 @@ func CanonicalTools() []ToolSpec {
 		{
 			Name:        ToolNameDigest,
 			Title:       "Poll Ultra-Low-Token Project & Task Queue Digest",
-			Description: "Fetches an ultra-compact snapshot of active objectives, open clarification questions, in-progress agent leases, unblocked claimable tasks, and dependency blockers within a strict token budget.",
+			Description: "Fetches an ultra-compact snapshot of active objectives, open clarification questions, in-progress agent leases, unblocked claimable tasks, and dependency blockers within a strict token budget. Scoped to the active feature Git branch by default (base branches show all; pass all_branches=true to disable).",
 			InputSchema: digestInputSchema,
 			Annotations: ToolAnnotations{
 				ReadOnlyHint:    true,
@@ -356,6 +390,10 @@ func (s *ServerSkeleton) HandleSearch(ctx context.Context, rawArgs json.RawMessa
 	if err := rejectHostPath("project_id", projectID); err != nil {
 		return ToolResult{}, fmt.Errorf("flowsk_search %w: %w", ErrInvalidArguments, err)
 	}
+	branch, err := s.resolveEffectiveBranch(ctx, args.Branch, args.AllBranches)
+	if err != nil {
+		return ToolResult{}, fmt.Errorf("flowsk_search %w: %w", ErrInvalidArguments, err)
+	}
 	maxTokens := args.MaxTokens
 	if maxTokens == 0 && s.cfg.MaxTokensDefault > 0 {
 		maxTokens = s.cfg.MaxTokensDefault
@@ -364,6 +402,8 @@ func (s *ServerSkeleton) HandleSearch(ctx context.Context, rawArgs json.RawMessa
 	out, err := s.searchProvider.Search(ctx, SearchInput{
 		WorkspaceID: workspaceID,
 		ProjectID:   projectID,
+		Branch:      branch,
+		AllBranches: args.AllBranches,
 		Query:       args.Query,
 		Scope:       scope,
 		State:       args.State,
@@ -431,6 +471,10 @@ func (s *ServerSkeleton) HandleExecute(ctx context.Context, rawArgs json.RawMess
 	if err := rejectHostPath("project_id", projectID); err != nil {
 		return ToolResult{}, fmt.Errorf("flowsk_execute %w: %w", ErrInvalidArguments, err)
 	}
+	branch, err := s.resolveEffectiveBranch(ctx, args.Branch, args.AllBranches)
+	if err != nil {
+		return ToolResult{}, fmt.Errorf("flowsk_execute %w: %w", ErrInvalidArguments, err)
+	}
 
 	maxTokens := args.MaxTokens
 	if maxTokens == 0 && s.cfg.MaxTokensDefault > 0 {
@@ -443,6 +487,8 @@ func (s *ServerSkeleton) HandleExecute(ctx context.Context, rawArgs json.RawMess
 		WorkspaceID:    workspaceID,
 		ProjectID:      projectID,
 		ActorID:        actorID,
+		Branch:         branch,
+		AllBranches:    args.AllBranches,
 		Script:         args.Script,
 		DryRun:         args.DryRun,
 		IdempotencyKey: args.IdempotencyKey,
@@ -535,6 +581,8 @@ func (s *ServerSkeleton) HandleDigest(ctx context.Context, rawArgs json.RawMessa
 		WorkspaceID    string `json:"workspace_id,omitempty"`
 		ProjectID      string `json:"project_id,omitempty"`
 		ObjectiveID    string `json:"objective_id,omitempty"`
+		Branch         string `json:"branch,omitempty"`
+		AllBranches    bool   `json:"all_branches,omitempty"`
 		IncludeBlocked *bool  `json:"include_blocked,omitempty"`
 		Limit          *int   `json:"limit,omitempty"`
 		MaxTokens      int    `json:"max_tokens,omitempty"`
@@ -576,6 +624,10 @@ func (s *ServerSkeleton) HandleDigest(ctx context.Context, rawArgs json.RawMessa
 	if err := rejectHostPath("objective_id", parsed.ObjectiveID); err != nil {
 		return ToolResult{}, fmt.Errorf("flowsk_digest %w: %w", ErrInvalidArguments, err)
 	}
+	branch, err := s.resolveEffectiveBranch(ctx, parsed.Branch, parsed.AllBranches)
+	if err != nil {
+		return ToolResult{}, fmt.Errorf("flowsk_digest %w: %w", ErrInvalidArguments, err)
+	}
 
 	maxTokens := parsed.MaxTokens
 	if maxTokens == 0 && s.cfg.MaxTokensDefault > 0 {
@@ -588,6 +640,8 @@ func (s *ServerSkeleton) HandleDigest(ctx context.Context, rawArgs json.RawMessa
 		WorkspaceID:    workspaceID,
 		ProjectID:      projectID,
 		ObjectiveID:    parsed.ObjectiveID,
+		Branch:         branch,
+		AllBranches:    parsed.AllBranches,
 		IncludeBlocked: includeBlocked,
 		Limit:          limit,
 		MaxTokens:      maxTokens,
@@ -635,6 +689,26 @@ func firstNonEmpty(primary, fallback string) string {
 		return v
 	}
 	return strings.TrimSpace(fallback)
+}
+
+func (s *ServerSkeleton) resolveEffectiveBranch(ctx context.Context, explicitBranch string, allBranches bool) (string, error) {
+	if allBranches {
+		return "", nil
+	}
+	if err := rejectHostPath("branch", explicitBranch); err != nil {
+		return "", err
+	}
+	trimmedExplicit := strings.TrimSpace(explicitBranch)
+	if trimmedExplicit != "" {
+		if _, violation := gitref.NormalizeBranch(trimmedExplicit); violation != nil {
+			return "", fmt.Errorf("branch: %s", violation.Description)
+		}
+	}
+	candidate := firstNonEmpty(trimmedExplicit, s.cfg.DefaultBranch)
+	if candidate == "" && s.cfg.BranchResolver != nil {
+		candidate = strings.TrimSpace(s.cfg.BranchResolver(ctx))
+	}
+	return gitref.EffectiveFilter(candidate), nil
 }
 
 func rejectHostPath(field, val string) error {

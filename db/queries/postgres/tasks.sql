@@ -33,7 +33,8 @@ INSERT INTO tasks (
     external_updated_at,
     last_synced_at,
     external_content_hash,
-    external_upstream_drifted
+    external_upstream_drifted,
+    git_branch
 ) VALUES (
     sqlc.arg('id'),
     sqlc.arg('workspace_id'),
@@ -63,7 +64,8 @@ INSERT INTO tasks (
     sqlc.narg('external_updated_at'),
     sqlc.narg('last_synced_at'),
     sqlc.narg('external_content_hash'),
-    sqlc.arg('external_upstream_drifted')
+    sqlc.arg('external_upstream_drifted'),
+    sqlc.arg('git_branch')
 )
 RETURNING *;
 
@@ -213,6 +215,7 @@ SET
     last_synced_at = sqlc.narg('last_synced_at'),
     external_content_hash = sqlc.narg('external_content_hash'),
     external_upstream_drifted = sqlc.arg('external_upstream_drifted'),
+    git_branch = COALESCE(sqlc.narg('git_branch'), git_branch),
     updated_at = NOW()
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND id = sqlc.arg('id')

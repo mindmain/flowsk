@@ -22,6 +22,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1/flowsk_tracker_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/webhook/v1/flowsk_webhook_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/domain/errs"
 )
@@ -121,6 +122,7 @@ type HandlerSet struct {
 	Audit     flowsk_audit_pbconnect.AuditServiceHandler
 	Sync      flowsk_sync_pbconnect.SyncServiceHandler
 	Tracker   flowsk_tracker_pbconnect.TrackerServiceHandler
+	Webhook   flowsk_webhook_pbconnect.WebhookServiceHandler
 }
 
 // Validate checks that every required core bounded-context ConnectRPC service handler
@@ -239,6 +241,10 @@ func NewMux(handlers HandlerSet, opts ...connect.HandlerOption) *http.ServeMux {
 	}
 	if handlers.Tracker != nil {
 		path, handler := flowsk_tracker_pbconnect.NewTrackerServiceHandler(handlers.Tracker, opts...)
+		mux.Handle(path, handler)
+	}
+	if handlers.Webhook != nil {
+		path, handler := flowsk_webhook_pbconnect.NewWebhookServiceHandler(handlers.Webhook, opts...)
 		mux.Handle(path, handler)
 	}
 

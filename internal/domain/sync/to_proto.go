@@ -246,6 +246,7 @@ func (s *InstanceSnapshot) ToProto() *flowsk_sync_pb.InstanceSnapshot {
 			StartsAt:          timePtrToProto(r.StartsAt),
 			TargetDate:        timePtrToProto(r.TargetDate),
 			CreatedByActorId:  uuidPtrToStringPtr(r.CreatedByActorID),
+			GitBranch:         r.GitBranch,
 			CreatedAt:         timeToProto(r.CreatedAt),
 			UpdatedAt:         timeToProto(r.UpdatedAt),
 			DeletedAt:         timePtrToProto(r.DeletedAt),
@@ -286,6 +287,7 @@ func (s *InstanceSnapshot) ToProto() *flowsk_sync_pb.InstanceSnapshot {
 			LastSyncedAt:            timePtrToProto(r.LastSyncedAt),
 			ExternalContentHash:     cloneStringPtr(r.ExternalContentHash),
 			ExternalUpstreamDrifted: r.ExternalUpstreamDrifted,
+			GitBranch:               r.GitBranch,
 		}
 	}
 	for i, r := range s.TaskLabels {
@@ -350,6 +352,7 @@ func (s *InstanceSnapshot) ToProto() *flowsk_sync_pb.InstanceSnapshot {
 			ExternalCommentUrl:    r.ExternalCommentURL,
 			ExternalRepliesJson:   r.ExternalRepliesJSON,
 			ExternalLastSyncedAt:  timePtrToProto(r.ExternalLastSyncedAt),
+			GitBranch:             r.GitBranch,
 			CreatedAt:             timeToProto(r.CreatedAt),
 			UpdatedAt:             timeToProto(r.UpdatedAt),
 			DeletedAt:             timePtrToProto(r.DeletedAt),

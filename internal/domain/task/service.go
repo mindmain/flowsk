@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 )
 
@@ -354,6 +355,10 @@ func (s *ServiceSkeleton) CreateTask(ctx context.Context, in CreateTaskInput) (T
 	if extHashViolation != nil {
 		violations = append(violations, *extHashViolation)
 	}
+	gitBranch, branchViolation := gitref.NormalizeBranch(in.GitBranch)
+	if branchViolation != nil {
+		violations = append(violations, *branchViolation)
+	}
 	if len(violations) > 0 {
 		return Task{}, errs.Validation(op, "invalid task creation parameters", violations...)
 	}
@@ -398,6 +403,7 @@ func (s *ServiceSkeleton) CreateTask(ctx context.Context, in CreateTaskInput) (T
 		LastSyncedAt:            normalizeTimePtr(in.LastSyncedAt),
 		ExternalContentHash:     extHash,
 		ExternalUpstreamDrifted: in.ExternalUpstreamDrifted,
+		GitBranch:               gitBranch,
 	}
 
 	var out Task
@@ -866,6 +872,14 @@ func (s *ServiceSkeleton) UpdateTask(ctx context.Context, in UpdateTaskInput) (T
 		in.ExternalContentHash,
 	)
 	violations = append(violations, extViolations...)
+	var nextBranch string
+	if in.GitBranch != nil {
+		var branchViolation *errs.FieldViolation
+		nextBranch, branchViolation = gitref.NormalizeBranch(*in.GitBranch)
+		if branchViolation != nil {
+			violations = append(violations, *branchViolation)
+		}
+	}
 	if len(violations) > 0 {
 		return Task{}, errs.Validation(op, "invalid task update parameters", violations...)
 	}
@@ -971,6 +985,9 @@ func (s *ServiceSkeleton) UpdateTask(ctx context.Context, in UpdateTaskInput) (T
 		}
 		if in.AcknowledgeExternalDrift {
 			next.ExternalUpstreamDrifted = false
+		}
+		if in.GitBranch != nil {
+			next.GitBranch = nextBranch
 		}
 		next.UpdatedAt = now
 		if authctx.ShouldEmitTaskSignal(ctx) && next.Status.AcceptsSignal() {
@@ -1655,19 +1672,25 @@ func (s *ServiceSkeleton) PollWorkQueue(ctx context.Context, filter AgentWorkQue
 			Description: "max_priority must be between 0 and 3",
 		})
 	}
+	normBranch, branchViolation := gitref.NormalizeBranch(filter.GitBranch)
+	if branchViolation != nil {
+		violations = append(violations, *branchViolation)
+	}
 	if len(violations) > 0 {
 		return nil, errs.Validation(op, "invalid agent work queue filter", violations...)
 	}
 
 	normalized := AgentWorkQueueFilter{
-		WorkspaceID:   filter.WorkspaceID,
-		ProjectID:     filter.ProjectID,
-		ObjectiveID:   normalizeUUIDPtr(filter.ObjectiveID),
-		ParentTaskID:  normalizeUUIDPtr(filter.ParentTaskID),
-		ExternalID:    strings.TrimSpace(filter.ExternalID),
-		OnlyUnblocked: filter.OnlyUnblocked,
-		OnlyUnclaimed: filter.OnlyUnclaimed,
-		Limit:         filter.Limit,
+		WorkspaceID:    filter.WorkspaceID,
+		ProjectID:      filter.ProjectID,
+		ObjectiveID:    normalizeUUIDPtr(filter.ObjectiveID),
+		ParentTaskID:   normalizeUUIDPtr(filter.ParentTaskID),
+		ExternalID:     strings.TrimSpace(filter.ExternalID),
+		GitBranch:      gitref.EffectiveFilter(normBranch),
+		UnbranchedOnly: filter.UnbranchedOnly,
+		OnlyUnblocked:  filter.OnlyUnblocked,
+		OnlyUnclaimed:  filter.OnlyUnclaimed,
+		Limit:          filter.Limit,
 	}
 	if len(filter.Statuses) == 0 {
 		normalized.Statuses = []Status{StatusReady}
@@ -1720,6 +1743,11 @@ func (s *ServiceSkeleton) GetProjectDigest(ctx context.Context, workspaceID, pro
 	}
 
 	normalized := opts
+	normBranch, branchViolation := gitref.NormalizeBranch(opts.GitBranch)
+	if branchViolation != nil {
+		return ProjectDigest{}, errs.Validation(op, "invalid digest git_branch filter", *branchViolation)
+	}
+	normalized.GitBranch = gitref.EffectiveFilter(normBranch)
 	if normalized.MaxReadyTasks <= 0 {
 		normalized.MaxReadyTasks = defaultDigestReadyMax
 	} else if normalized.MaxReadyTasks > maxDigestItemsLimit {

@@ -259,6 +259,10 @@ type Task struct {
 	// ExternalUpstreamDrifted marks whether upstream title or description changed after local edits.
 	ExternalUpstreamDrifted bool
 
+	// GitBranch holds the optional logical Git branch name associated with this task
+	// (empty inherits from linked objective or remains unassigned).
+	GitBranch string
+
 	// DeletedAt is non-nil if the task has been soft-deleted.
 	DeletedAt *time.Time
 }
@@ -582,6 +586,9 @@ type CompactTaskSummary struct {
 	// ExternalUpstreamDrifted marks whether upstream title or description changed after local edits.
 	ExternalUpstreamDrifted bool
 
+	// GitBranch holds the effective logical Git branch name (task branch or inherited objective branch).
+	GitBranch string
+
 	// UpdatedAt is the UTC timestamp of the most recent change.
 	UpdatedAt time.Time
 }
@@ -658,6 +665,9 @@ type ProjectDigest struct {
 	// ProjectKeyPrefix is the task key prefix (for example, "FLW").
 	ProjectKeyPrefix string
 
+	// GitBranch holds the active normalized feature-branch filter applied to this digest (empty when unfiltered).
+	GitBranch string
+
 	// GeneratedAt is the UTC snapshot timestamp.
 	GeneratedAt time.Time
 
@@ -728,6 +738,13 @@ type AgentWorkQueueFilter struct {
 
 	// ExternalID restricts polling to tasks matching this exact ExternalID when non-empty.
 	ExternalID string
+
+	// GitBranch optionally restricts polling to tasks whose effective branch (task or inherited objective)
+	// matches this normalized feature branch (base branches main/master/dev/develop show all).
+	GitBranch string
+
+	// UnbranchedOnly restricts polling to tasks whose effective branch is empty when true.
+	UnbranchedOnly bool
 
 	// Statuses restricts tasks to specific lifecycle states (defaults to [StatusReady] for claim queues).
 	Statuses []Status
@@ -812,6 +829,9 @@ type CreateTaskInput struct {
 
 	// ExternalUpstreamDrifted indicates whether upstream content drifted since import.
 	ExternalUpstreamDrifted bool
+
+	// GitBranch optionally associates the task with a logical Git branch or worktree.
+	GitBranch string
 }
 
 // UpdateTaskInput carries partial modifications to an existing Task.
@@ -881,6 +901,9 @@ type UpdateTaskInput struct {
 
 	// AcknowledgeExternalDrift clears ExternalUpstreamDrifted to false when true.
 	AcknowledgeExternalDrift bool
+
+	// GitBranch replaces the task's associated logical Git branch when non-nil (empty string clears it).
+	GitBranch *string
 }
 
 // ExternalSyncMetadataPatch carries partial mutations to the 7 external tracker
@@ -1110,6 +1133,10 @@ type DigestOptions struct {
 
 	// MaxBlockedTasks caps the number of BlockedTasks items included (default e.g. 10).
 	MaxBlockedTasks int32
+
+	// GitBranch optionally narrows the digest to a single logical feature branch
+	// (base branches main/master/dev/develop show all).
+	GitBranch string
 }
 
 // PurgeArchivedResult summarizes a workspace-wide permanent purge of archived tasks.

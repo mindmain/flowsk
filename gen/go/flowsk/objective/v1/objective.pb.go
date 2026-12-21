@@ -189,7 +189,9 @@ type Objective struct {
 	// Project-scoped short URL and Code Mode SDK slug (for example, "q4-zero-copy-sync").
 	Slug string `protobuf:"bytes,18,opt,name=slug,proto3" json:"slug,omitempty"`
 	// Relative priority rank within the project (0 = none, 1 = urgent .. 4 = low).
-	PriorityRank  int32 `protobuf:"varint,19,opt,name=priority_rank,json=priorityRank,proto3" json:"priority_rank,omitempty"`
+	PriorityRank int32 `protobuf:"varint,19,opt,name=priority_rank,json=priorityRank,proto3" json:"priority_rank,omitempty"`
+	// Optional logical Git branch name associated with this objective (empty means unassigned/base views).
+	GitBranch     string `protobuf:"bytes,20,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -357,6 +359,13 @@ func (x *Objective) GetPriorityRank() int32 {
 	return 0
 }
 
+func (x *Objective) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
+}
+
 // CreateObjectiveRequest contains fields to create a new Objective.
 type CreateObjectiveRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -385,7 +394,9 @@ type CreateObjectiveRequest struct {
 	// Optional project-scoped slug; when empty, derived automatically from title.
 	Slug string `protobuf:"bytes,12,opt,name=slug,proto3" json:"slug,omitempty"`
 	// Optional relative priority rank (0 = none, 1 = urgent .. 4 = low; defaults to 2 when omitted).
-	PriorityRank  *int32 `protobuf:"varint,13,opt,name=priority_rank,json=priorityRank,proto3,oneof" json:"priority_rank,omitempty"`
+	PriorityRank *int32 `protobuf:"varint,13,opt,name=priority_rank,json=priorityRank,proto3,oneof" json:"priority_rank,omitempty"`
+	// Optional logical Git branch name associating this objective with a branch or worktree.
+	GitBranch     string `protobuf:"bytes,14,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -509,6 +520,13 @@ func (x *CreateObjectiveRequest) GetPriorityRank() int32 {
 		return *x.PriorityRank
 	}
 	return 0
+}
+
+func (x *CreateObjectiveRequest) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
 }
 
 // CreateObjectiveResponse wraps the newly created objective.
@@ -683,9 +701,11 @@ type ListObjectivesRequest struct {
 	// Maximum number of objectives to return (0 uses server default, max 200).
 	PageSize int32 `protobuf:"varint,6,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	// Opaque pagination cursor from a previous ListObjectivesResponse.
-	PageToken     string `protobuf:"bytes,7,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	PageToken string `protobuf:"bytes,7,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	// Optional logical Git branch filter (empty or base branch returns all; "none" returns unassigned).
+	GitBranchFilter *string `protobuf:"bytes,8,opt,name=git_branch_filter,json=gitBranchFilter,proto3,oneof" json:"git_branch_filter,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ListObjectivesRequest) Reset() {
@@ -763,6 +783,13 @@ func (x *ListObjectivesRequest) GetPageSize() int32 {
 func (x *ListObjectivesRequest) GetPageToken() string {
 	if x != nil {
 		return x.PageToken
+	}
+	return ""
+}
+
+func (x *ListObjectivesRequest) GetGitBranchFilter() string {
+	if x != nil && x.GitBranchFilter != nil {
+		return *x.GitBranchFilter
 	}
 	return ""
 }
@@ -852,9 +879,13 @@ type UpdateObjectiveRequest struct {
 	// Optional updated relative priority rank (0 = none, 1 = urgent .. 4 = low).
 	PriorityRank *int32 `protobuf:"varint,13,opt,name=priority_rank,json=priorityRank,proto3,oneof" json:"priority_rank,omitempty"`
 	// Optional updated objective classification (UNSPECIFIED leaves kind unchanged).
-	Kind          ObjectiveKind `protobuf:"varint,14,opt,name=kind,proto3,enum=flowsk.objective.v1.ObjectiveKind" json:"kind,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Kind ObjectiveKind `protobuf:"varint,14,opt,name=kind,proto3,enum=flowsk.objective.v1.ObjectiveKind" json:"kind,omitempty"`
+	// Optional updated logical Git branch name.
+	GitBranch *string `protobuf:"bytes,15,opt,name=git_branch,json=gitBranch,proto3,oneof" json:"git_branch,omitempty"`
+	// When true, clears git_branch back to unassigned (empty string).
+	ClearGitBranch bool `protobuf:"varint,16,opt,name=clear_git_branch,json=clearGitBranch,proto3" json:"clear_git_branch,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *UpdateObjectiveRequest) Reset() {
@@ -983,6 +1014,20 @@ func (x *UpdateObjectiveRequest) GetKind() ObjectiveKind {
 		return x.Kind
 	}
 	return ObjectiveKind_OBJECTIVE_KIND_UNSPECIFIED
+}
+
+func (x *UpdateObjectiveRequest) GetGitBranch() string {
+	if x != nil && x.GitBranch != nil {
+		return *x.GitBranch
+	}
+	return ""
+}
+
+func (x *UpdateObjectiveRequest) GetClearGitBranch() bool {
+	if x != nil {
+		return x.ClearGitBranch
+	}
+	return false
 }
 
 // UpdateObjectiveResponse wraps the updated objective entity.
@@ -1278,11 +1323,130 @@ func (x *DeleteObjectiveResponse) GetDeletedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+// CompletePlanRequest explicitly marks planning complete for an objective.
+type CompletePlanRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Owning workspace UUID.
+	WorkspaceId string `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
+	// Authenticated actor UUID marking the plan complete.
+	ActorId string `protobuf:"bytes,2,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
+	// Target objective UUID whose plan is ready.
+	ObjectiveId string `protobuf:"bytes,3,opt,name=objective_id,json=objectiveId,proto3" json:"objective_id,omitempty"`
+	// Optional handoff or summary note attached to the plan completion event.
+	Note          string `protobuf:"bytes,4,opt,name=note,proto3" json:"note,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CompletePlanRequest) Reset() {
+	*x = CompletePlanRequest{}
+	mi := &file_flowsk_objective_v1_objective_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CompletePlanRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CompletePlanRequest) ProtoMessage() {}
+
+func (x *CompletePlanRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_flowsk_objective_v1_objective_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CompletePlanRequest.ProtoReflect.Descriptor instead.
+func (*CompletePlanRequest) Descriptor() ([]byte, []int) {
+	return file_flowsk_objective_v1_objective_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *CompletePlanRequest) GetWorkspaceId() string {
+	if x != nil {
+		return x.WorkspaceId
+	}
+	return ""
+}
+
+func (x *CompletePlanRequest) GetActorId() string {
+	if x != nil {
+		return x.ActorId
+	}
+	return ""
+}
+
+func (x *CompletePlanRequest) GetObjectiveId() string {
+	if x != nil {
+		return x.ObjectiveId
+	}
+	return ""
+}
+
+func (x *CompletePlanRequest) GetNote() string {
+	if x != nil {
+		return x.Note
+	}
+	return ""
+}
+
+// CompletePlanResponse returns the objective after recording plan completion.
+type CompletePlanResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Objective reflecting any draft-to-active promotion.
+	Objective     *Objective `protobuf:"bytes,1,opt,name=objective,proto3" json:"objective,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CompletePlanResponse) Reset() {
+	*x = CompletePlanResponse{}
+	mi := &file_flowsk_objective_v1_objective_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CompletePlanResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CompletePlanResponse) ProtoMessage() {}
+
+func (x *CompletePlanResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_flowsk_objective_v1_objective_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CompletePlanResponse.ProtoReflect.Descriptor instead.
+func (*CompletePlanResponse) Descriptor() ([]byte, []int) {
+	return file_flowsk_objective_v1_objective_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *CompletePlanResponse) GetObjective() *Objective {
+	if x != nil {
+		return x.Objective
+	}
+	return nil
+}
+
 var File_flowsk_objective_v1_objective_proto protoreflect.FileDescriptor
 
 const file_flowsk_objective_v1_objective_proto_rawDesc = "" +
 	"\n" +
-	"#flowsk/objective/v1/objective.proto\x12\x13flowsk.objective.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xf0\a\n" +
+	"#flowsk/objective/v1/objective.proto\x12\x13flowsk.objective.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x99\b\n" +
 	"\tObjective\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -1311,8 +1475,10 @@ const file_flowsk_objective_v1_objective_proto_rawDesc = "" +
 	"\n" +
 	"updated_at\x18\x11 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x1c\n" +
 	"\x04slug\x18\x12 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x04slug\x12.\n" +
-	"\rpriority_rank\x18\x13 \x01(\x05B\t\xbaH\x06\x1a\x04\x18\x04(\x00R\fpriorityRankB\x11\n" +
-	"\x0f_owner_actor_id\"\xc7\x05\n" +
+	"\rpriority_rank\x18\x13 \x01(\x05B\t\xbaH\x06\x1a\x04\x18\x04(\x00R\fpriorityRank\x12'\n" +
+	"\n" +
+	"git_branch\x18\x14 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x11\n" +
+	"\x0f_owner_actor_id\"\xf0\x05\n" +
 	"\x16CreateObjectiveRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12'\n" +
@@ -1332,7 +1498,9 @@ const file_flowsk_objective_v1_objective_proto_rawDesc = "" +
 	"\vtarget_date\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"targetDate\x12\x1c\n" +
 	"\x04slug\x18\f \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x04slug\x123\n" +
-	"\rpriority_rank\x18\r \x01(\x05B\t\xbaH\x06\x1a\x04\x18\x04(\x00H\x01R\fpriorityRank\x88\x01\x01B\x11\n" +
+	"\rpriority_rank\x18\r \x01(\x05B\t\xbaH\x06\x1a\x04\x18\x04(\x00H\x01R\fpriorityRank\x88\x01\x01\x12'\n" +
+	"\n" +
+	"git_branch\x18\x0e \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x11\n" +
 	"\x0f_owner_actor_idB\x10\n" +
 	"\x0e_priority_rank\"W\n" +
 	"\x17CreateObjectiveResponse\x12<\n" +
@@ -1342,7 +1510,7 @@ const file_flowsk_objective_v1_objective_proto_rawDesc = "" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12+\n" +
 	"\fobjective_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vobjectiveId\"T\n" +
 	"\x14GetObjectiveResponse\x12<\n" +
-	"\tobjective\x18\x01 \x01(\v2\x1e.flowsk.objective.v1.ObjectiveR\tobjective\"\x9c\x03\n" +
+	"\tobjective\x18\x01 \x01(\v2\x1e.flowsk.objective.v1.ObjectiveR\tobjective\"\xed\x03\n" +
 	"\x15ListObjectivesRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12,\n" +
@@ -1354,13 +1522,15 @@ const file_flowsk_objective_v1_objective_proto_rawDesc = "" +
 	"\tpage_size\x18\x06 \x01(\x05B\n" +
 	"\xbaH\a\x1a\x05\x18\xc8\x01(\x00R\bpageSize\x12'\n" +
 	"\n" +
-	"page_token\x18\a \x01(\tB\b\xbaH\x05r\x03\x18\x80\x04R\tpageTokenB\r\n" +
-	"\v_project_id\"\x80\x01\n" +
+	"page_token\x18\a \x01(\tB\b\xbaH\x05r\x03\x18\x80\x04R\tpageToken\x129\n" +
+	"\x11git_branch_filter\x18\b \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\x01R\x0fgitBranchFilter\x88\x01\x01B\r\n" +
+	"\v_project_idB\x14\n" +
+	"\x12_git_branch_filter\"\x80\x01\n" +
 	"\x16ListObjectivesResponse\x12>\n" +
 	"\n" +
 	"objectives\x18\x01 \x03(\v2\x1e.flowsk.objective.v1.ObjectiveR\n" +
 	"objectives\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xc1\x06\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xa8\a\n" +
 	"\x16UpdateObjectiveRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12+\n" +
@@ -1379,12 +1549,16 @@ const file_flowsk_objective_v1_objective_proto_rawDesc = "" +
 	"targetDate\x12*\n" +
 	"\x11clear_target_date\x18\f \x01(\bR\x0fclearTargetDate\x123\n" +
 	"\rpriority_rank\x18\r \x01(\x05B\t\xbaH\x06\x1a\x04\x18\x04(\x00H\x04R\fpriorityRank\x88\x01\x01\x12@\n" +
-	"\x04kind\x18\x0e \x01(\x0e2\".flowsk.objective.v1.ObjectiveKindB\b\xbaH\x05\x82\x01\x02\x10\x01R\x04kindB\b\n" +
+	"\x04kind\x18\x0e \x01(\x0e2\".flowsk.objective.v1.ObjectiveKindB\b\xbaH\x05\x82\x01\x02\x10\x01R\x04kind\x12,\n" +
+	"\n" +
+	"git_branch\x18\x0f \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\x05R\tgitBranch\x88\x01\x01\x12(\n" +
+	"\x10clear_git_branch\x18\x10 \x01(\bR\x0eclearGitBranchB\b\n" +
 	"\x06_titleB\x0e\n" +
 	"\f_descriptionB\x13\n" +
 	"\x11_success_criteriaB\x11\n" +
 	"\x0f_owner_actor_idB\x10\n" +
-	"\x0e_priority_rank\"W\n" +
+	"\x0e_priority_rankB\r\n" +
+	"\v_git_branch\"W\n" +
 	"\x17UpdateObjectiveResponse\x12<\n" +
 	"\tobjective\x18\x01 \x01(\v2\x1e.flowsk.objective.v1.ObjectiveR\tobjective\"\xac\x02\n" +
 	"\x15CloseObjectiveRequest\x12+\n" +
@@ -1402,7 +1576,14 @@ const file_flowsk_objective_v1_objective_proto_rawDesc = "" +
 	"\x17DeleteObjectiveResponse\x12:\n" +
 	"\x14deleted_objective_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x12deletedObjectiveId\x129\n" +
 	"\n" +
-	"deleted_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt*\x80\x01\n" +
+	"deleted_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt\"\xb2\x01\n" +
+	"\x13CompletePlanRequest\x12+\n" +
+	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
+	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12+\n" +
+	"\fobjective_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vobjectiveId\x12\x1c\n" +
+	"\x04note\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\xa0\x1fR\x04note\"T\n" +
+	"\x14CompletePlanResponse\x12<\n" +
+	"\tobjective\x18\x01 \x01(\v2\x1e.flowsk.objective.v1.ObjectiveR\tobjective*\x80\x01\n" +
 	"\rObjectiveKind\x12\x1e\n" +
 	"\x1aOBJECTIVE_KIND_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18OBJECTIVE_KIND_MILESTONE\x10\x01\x12\x18\n" +
@@ -1414,14 +1595,15 @@ const file_flowsk_objective_v1_objective_proto_rawDesc = "" +
 	"\x17OBJECTIVE_STATUS_ACTIVE\x10\x02\x12\x1c\n" +
 	"\x18OBJECTIVE_STATUS_AT_RISK\x10\x03\x12\x1d\n" +
 	"\x19OBJECTIVE_STATUS_ACHIEVED\x10\x04\x12\x1c\n" +
-	"\x18OBJECTIVE_STATUS_DROPPED\x10\x052\x97\x05\n" +
+	"\x18OBJECTIVE_STATUS_DROPPED\x10\x052\xfc\x05\n" +
 	"\x10ObjectiveService\x12l\n" +
 	"\x0fCreateObjective\x12+.flowsk.objective.v1.CreateObjectiveRequest\x1a,.flowsk.objective.v1.CreateObjectiveResponse\x12c\n" +
 	"\fGetObjective\x12(.flowsk.objective.v1.GetObjectiveRequest\x1a).flowsk.objective.v1.GetObjectiveResponse\x12i\n" +
 	"\x0eListObjectives\x12*.flowsk.objective.v1.ListObjectivesRequest\x1a+.flowsk.objective.v1.ListObjectivesResponse\x12l\n" +
 	"\x0fUpdateObjective\x12+.flowsk.objective.v1.UpdateObjectiveRequest\x1a,.flowsk.objective.v1.UpdateObjectiveResponse\x12i\n" +
 	"\x0eCloseObjective\x12*.flowsk.objective.v1.CloseObjectiveRequest\x1a+.flowsk.objective.v1.CloseObjectiveResponse\x12l\n" +
-	"\x0fDeleteObjective\x12+.flowsk.objective.v1.DeleteObjectiveRequest\x1a,.flowsk.objective.v1.DeleteObjectiveResponseB\xe2\x01\n" +
+	"\x0fDeleteObjective\x12+.flowsk.objective.v1.DeleteObjectiveRequest\x1a,.flowsk.objective.v1.DeleteObjectiveResponse\x12c\n" +
+	"\fCompletePlan\x12(.flowsk.objective.v1.CompletePlanRequest\x1a).flowsk.objective.v1.CompletePlanResponseB\xe2\x01\n" +
 	"\x17com.flowsk.objective.v1B\x0eObjectiveProtoP\x01ZIgithub.com/mindmain/flowsk/gen/go/flowsk/objective/v1;flowsk_objective_pb\xa2\x02\x03FOX\xaa\x02\x13Flowsk.Objective.V1\xca\x02\x13Flowsk\\Objective\\V1\xe2\x02\x1fFlowsk\\Objective\\V1\\GPBMetadata\xea\x02\x15Flowsk::Objective::V1b\x06proto3"
 
 var (
@@ -1437,7 +1619,7 @@ func file_flowsk_objective_v1_objective_proto_rawDescGZIP() []byte {
 }
 
 var file_flowsk_objective_v1_objective_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_flowsk_objective_v1_objective_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_flowsk_objective_v1_objective_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_flowsk_objective_v1_objective_proto_goTypes = []any{
 	(ObjectiveKind)(0),              // 0: flowsk.objective.v1.ObjectiveKind
 	(ObjectiveStatus)(0),            // 1: flowsk.objective.v1.ObjectiveStatus
@@ -1454,50 +1636,55 @@ var file_flowsk_objective_v1_objective_proto_goTypes = []any{
 	(*CloseObjectiveResponse)(nil),  // 12: flowsk.objective.v1.CloseObjectiveResponse
 	(*DeleteObjectiveRequest)(nil),  // 13: flowsk.objective.v1.DeleteObjectiveRequest
 	(*DeleteObjectiveResponse)(nil), // 14: flowsk.objective.v1.DeleteObjectiveResponse
-	(*timestamppb.Timestamp)(nil),   // 15: google.protobuf.Timestamp
+	(*CompletePlanRequest)(nil),     // 15: flowsk.objective.v1.CompletePlanRequest
+	(*CompletePlanResponse)(nil),    // 16: flowsk.objective.v1.CompletePlanResponse
+	(*timestamppb.Timestamp)(nil),   // 17: google.protobuf.Timestamp
 }
 var file_flowsk_objective_v1_objective_proto_depIdxs = []int32{
 	0,  // 0: flowsk.objective.v1.Objective.kind:type_name -> flowsk.objective.v1.ObjectiveKind
 	1,  // 1: flowsk.objective.v1.Objective.status:type_name -> flowsk.objective.v1.ObjectiveStatus
-	15, // 2: flowsk.objective.v1.Objective.start_date:type_name -> google.protobuf.Timestamp
-	15, // 3: flowsk.objective.v1.Objective.target_date:type_name -> google.protobuf.Timestamp
-	15, // 4: flowsk.objective.v1.Objective.closed_at:type_name -> google.protobuf.Timestamp
-	15, // 5: flowsk.objective.v1.Objective.created_at:type_name -> google.protobuf.Timestamp
-	15, // 6: flowsk.objective.v1.Objective.updated_at:type_name -> google.protobuf.Timestamp
+	17, // 2: flowsk.objective.v1.Objective.start_date:type_name -> google.protobuf.Timestamp
+	17, // 3: flowsk.objective.v1.Objective.target_date:type_name -> google.protobuf.Timestamp
+	17, // 4: flowsk.objective.v1.Objective.closed_at:type_name -> google.protobuf.Timestamp
+	17, // 5: flowsk.objective.v1.Objective.created_at:type_name -> google.protobuf.Timestamp
+	17, // 6: flowsk.objective.v1.Objective.updated_at:type_name -> google.protobuf.Timestamp
 	0,  // 7: flowsk.objective.v1.CreateObjectiveRequest.kind:type_name -> flowsk.objective.v1.ObjectiveKind
 	1,  // 8: flowsk.objective.v1.CreateObjectiveRequest.status:type_name -> flowsk.objective.v1.ObjectiveStatus
-	15, // 9: flowsk.objective.v1.CreateObjectiveRequest.start_date:type_name -> google.protobuf.Timestamp
-	15, // 10: flowsk.objective.v1.CreateObjectiveRequest.target_date:type_name -> google.protobuf.Timestamp
+	17, // 9: flowsk.objective.v1.CreateObjectiveRequest.start_date:type_name -> google.protobuf.Timestamp
+	17, // 10: flowsk.objective.v1.CreateObjectiveRequest.target_date:type_name -> google.protobuf.Timestamp
 	2,  // 11: flowsk.objective.v1.CreateObjectiveResponse.objective:type_name -> flowsk.objective.v1.Objective
 	2,  // 12: flowsk.objective.v1.GetObjectiveResponse.objective:type_name -> flowsk.objective.v1.Objective
 	0,  // 13: flowsk.objective.v1.ListObjectivesRequest.kind_filter:type_name -> flowsk.objective.v1.ObjectiveKind
 	1,  // 14: flowsk.objective.v1.ListObjectivesRequest.status_filter:type_name -> flowsk.objective.v1.ObjectiveStatus
 	2,  // 15: flowsk.objective.v1.ListObjectivesResponse.objectives:type_name -> flowsk.objective.v1.Objective
 	1,  // 16: flowsk.objective.v1.UpdateObjectiveRequest.status:type_name -> flowsk.objective.v1.ObjectiveStatus
-	15, // 17: flowsk.objective.v1.UpdateObjectiveRequest.start_date:type_name -> google.protobuf.Timestamp
-	15, // 18: flowsk.objective.v1.UpdateObjectiveRequest.target_date:type_name -> google.protobuf.Timestamp
+	17, // 17: flowsk.objective.v1.UpdateObjectiveRequest.start_date:type_name -> google.protobuf.Timestamp
+	17, // 18: flowsk.objective.v1.UpdateObjectiveRequest.target_date:type_name -> google.protobuf.Timestamp
 	0,  // 19: flowsk.objective.v1.UpdateObjectiveRequest.kind:type_name -> flowsk.objective.v1.ObjectiveKind
 	2,  // 20: flowsk.objective.v1.UpdateObjectiveResponse.objective:type_name -> flowsk.objective.v1.Objective
 	1,  // 21: flowsk.objective.v1.CloseObjectiveRequest.terminal_status:type_name -> flowsk.objective.v1.ObjectiveStatus
 	2,  // 22: flowsk.objective.v1.CloseObjectiveResponse.objective:type_name -> flowsk.objective.v1.Objective
-	15, // 23: flowsk.objective.v1.DeleteObjectiveResponse.deleted_at:type_name -> google.protobuf.Timestamp
-	3,  // 24: flowsk.objective.v1.ObjectiveService.CreateObjective:input_type -> flowsk.objective.v1.CreateObjectiveRequest
-	5,  // 25: flowsk.objective.v1.ObjectiveService.GetObjective:input_type -> flowsk.objective.v1.GetObjectiveRequest
-	7,  // 26: flowsk.objective.v1.ObjectiveService.ListObjectives:input_type -> flowsk.objective.v1.ListObjectivesRequest
-	9,  // 27: flowsk.objective.v1.ObjectiveService.UpdateObjective:input_type -> flowsk.objective.v1.UpdateObjectiveRequest
-	11, // 28: flowsk.objective.v1.ObjectiveService.CloseObjective:input_type -> flowsk.objective.v1.CloseObjectiveRequest
-	13, // 29: flowsk.objective.v1.ObjectiveService.DeleteObjective:input_type -> flowsk.objective.v1.DeleteObjectiveRequest
-	4,  // 30: flowsk.objective.v1.ObjectiveService.CreateObjective:output_type -> flowsk.objective.v1.CreateObjectiveResponse
-	6,  // 31: flowsk.objective.v1.ObjectiveService.GetObjective:output_type -> flowsk.objective.v1.GetObjectiveResponse
-	8,  // 32: flowsk.objective.v1.ObjectiveService.ListObjectives:output_type -> flowsk.objective.v1.ListObjectivesResponse
-	10, // 33: flowsk.objective.v1.ObjectiveService.UpdateObjective:output_type -> flowsk.objective.v1.UpdateObjectiveResponse
-	12, // 34: flowsk.objective.v1.ObjectiveService.CloseObjective:output_type -> flowsk.objective.v1.CloseObjectiveResponse
-	14, // 35: flowsk.objective.v1.ObjectiveService.DeleteObjective:output_type -> flowsk.objective.v1.DeleteObjectiveResponse
-	30, // [30:36] is the sub-list for method output_type
-	24, // [24:30] is the sub-list for method input_type
-	24, // [24:24] is the sub-list for extension type_name
-	24, // [24:24] is the sub-list for extension extendee
-	0,  // [0:24] is the sub-list for field type_name
+	17, // 23: flowsk.objective.v1.DeleteObjectiveResponse.deleted_at:type_name -> google.protobuf.Timestamp
+	2,  // 24: flowsk.objective.v1.CompletePlanResponse.objective:type_name -> flowsk.objective.v1.Objective
+	3,  // 25: flowsk.objective.v1.ObjectiveService.CreateObjective:input_type -> flowsk.objective.v1.CreateObjectiveRequest
+	5,  // 26: flowsk.objective.v1.ObjectiveService.GetObjective:input_type -> flowsk.objective.v1.GetObjectiveRequest
+	7,  // 27: flowsk.objective.v1.ObjectiveService.ListObjectives:input_type -> flowsk.objective.v1.ListObjectivesRequest
+	9,  // 28: flowsk.objective.v1.ObjectiveService.UpdateObjective:input_type -> flowsk.objective.v1.UpdateObjectiveRequest
+	11, // 29: flowsk.objective.v1.ObjectiveService.CloseObjective:input_type -> flowsk.objective.v1.CloseObjectiveRequest
+	13, // 30: flowsk.objective.v1.ObjectiveService.DeleteObjective:input_type -> flowsk.objective.v1.DeleteObjectiveRequest
+	15, // 31: flowsk.objective.v1.ObjectiveService.CompletePlan:input_type -> flowsk.objective.v1.CompletePlanRequest
+	4,  // 32: flowsk.objective.v1.ObjectiveService.CreateObjective:output_type -> flowsk.objective.v1.CreateObjectiveResponse
+	6,  // 33: flowsk.objective.v1.ObjectiveService.GetObjective:output_type -> flowsk.objective.v1.GetObjectiveResponse
+	8,  // 34: flowsk.objective.v1.ObjectiveService.ListObjectives:output_type -> flowsk.objective.v1.ListObjectivesResponse
+	10, // 35: flowsk.objective.v1.ObjectiveService.UpdateObjective:output_type -> flowsk.objective.v1.UpdateObjectiveResponse
+	12, // 36: flowsk.objective.v1.ObjectiveService.CloseObjective:output_type -> flowsk.objective.v1.CloseObjectiveResponse
+	14, // 37: flowsk.objective.v1.ObjectiveService.DeleteObjective:output_type -> flowsk.objective.v1.DeleteObjectiveResponse
+	16, // 38: flowsk.objective.v1.ObjectiveService.CompletePlan:output_type -> flowsk.objective.v1.CompletePlanResponse
+	32, // [32:39] is the sub-list for method output_type
+	25, // [25:32] is the sub-list for method input_type
+	25, // [25:25] is the sub-list for extension type_name
+	25, // [25:25] is the sub-list for extension extendee
+	0,  // [0:25] is the sub-list for field type_name
 }
 
 func init() { file_flowsk_objective_v1_objective_proto_init() }
@@ -1515,7 +1702,7 @@ func file_flowsk_objective_v1_objective_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_flowsk_objective_v1_objective_proto_rawDesc), len(file_flowsk_objective_v1_objective_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   13,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -25,6 +25,7 @@ import (
 	"github.com/mindmain/flowsk/gen/go/flowsk/sync/v1/flowsk_sync_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/task/v1/flowsk_task_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/tracker/v1/flowsk_tracker_pbconnect"
+	"github.com/mindmain/flowsk/gen/go/flowsk/webhook/v1/flowsk_webhook_pbconnect"
 	"github.com/mindmain/flowsk/gen/go/flowsk/workspace/v1/flowsk_workspace_pbconnect"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
@@ -276,6 +277,11 @@ type TrackerClientProvider interface {
 	TrackerClient() flowsk_tracker_pbconnect.TrackerServiceClient
 }
 
+// WebhookClientProvider exposes the generated WebhookService Connect client.
+type WebhookClientProvider interface {
+	WebhookClient() flowsk_webhook_pbconnect.WebhookServiceClient
+}
+
 // ClientProvider aggregates all single-service Buf Connect client provider
 // interfaces exposed by *Provider. Higher-level packages should depend on
 // narrow single-service provider interfaces (such as QuestionClientProvider or
@@ -290,6 +296,7 @@ type ClientProvider interface {
 	AuditClientProvider
 	SyncClientProvider
 	TrackerClientProvider
+	WebhookClientProvider
 }
 
 // Provider aggregates all typed Buf Connect service clients over a shared
@@ -307,6 +314,7 @@ type Provider struct {
 	auditClient     flowsk_audit_pbconnect.AuditServiceClient
 	syncClient      flowsk_sync_pbconnect.SyncServiceClient
 	trackerClient   flowsk_tracker_pbconnect.TrackerServiceClient
+	webhookClient   flowsk_webhook_pbconnect.WebhookServiceClient
 }
 
 // Compile-time checks ensuring *Provider satisfies all segregated and composite
@@ -321,6 +329,7 @@ var (
 	_ AuditClientProvider     = (*Provider)(nil)
 	_ SyncClientProvider      = (*Provider)(nil)
 	_ TrackerClientProvider   = (*Provider)(nil)
+	_ WebhookClientProvider   = (*Provider)(nil)
 	_ ClientProvider          = (*Provider)(nil)
 )
 
@@ -370,6 +379,7 @@ func NewProvider(cfg Config) *Provider {
 		auditClient:     flowsk_audit_pbconnect.NewAuditServiceClient(httpClient, baseURL, opts...),
 		syncClient:      flowsk_sync_pbconnect.NewSyncServiceClient(httpClient, baseURL, opts...),
 		trackerClient:   flowsk_tracker_pbconnect.NewTrackerServiceClient(httpClient, baseURL, opts...),
+		webhookClient:   flowsk_webhook_pbconnect.NewWebhookServiceClient(httpClient, baseURL, opts...),
 	}
 }
 
@@ -421,4 +431,9 @@ func (p *Provider) SyncClient() flowsk_sync_pbconnect.SyncServiceClient {
 // TrackerClient returns the pre-initialized TrackerService Connect client.
 func (p *Provider) TrackerClient() flowsk_tracker_pbconnect.TrackerServiceClient {
 	return p.trackerClient
+}
+
+// WebhookClient returns the pre-initialized WebhookService Connect client.
+func (p *Provider) WebhookClient() flowsk_webhook_pbconnect.WebhookServiceClient {
+	return p.webhookClient
 }

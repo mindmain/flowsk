@@ -78,6 +78,7 @@ func (o *Objective) ToProto() *flowsk_objective_pb.Objective {
 		UpdatedAt:        timeToProto(o.UpdatedAt),
 		Slug:             o.Slug,
 		PriorityRank:     o.PriorityRank,
+		GitBranch:        o.GitBranch,
 	}
 }
 

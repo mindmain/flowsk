@@ -38,7 +38,8 @@ INSERT INTO questions (
     external_comment_id,
     external_comment_url,
     external_replies_json,
-    external_last_synced_at
+    external_last_synced_at,
+    git_branch
 ) VALUES (
     sqlc.arg('id'),
     sqlc.arg('workspace_id'),
@@ -66,7 +67,8 @@ INSERT INTO questions (
     sqlc.arg('external_comment_id'),
     sqlc.arg('external_comment_url'),
     sqlc.arg('external_replies_json'),
-    sqlc.narg('external_last_synced_at')
+    sqlc.narg('external_last_synced_at'),
+    sqlc.arg('git_branch')
 )
 RETURNING *;
 
@@ -157,6 +159,7 @@ SET
     answer_mode = COALESCE(sqlc.narg('answer_mode'), answer_mode),
     options_json = COALESCE(sqlc.narg('options_json'), options_json),
     allow_custom_answer = COALESCE(sqlc.narg('allow_custom_answer'), allow_custom_answer),
+    git_branch = COALESCE(sqlc.narg('git_branch'), git_branch),
     updated_at = NOW()
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND id = sqlc.arg('id')

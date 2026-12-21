@@ -203,3 +203,20 @@ type Manager interface {
 	//   - Standard user- or agent-initiated domain mutations MUST use WithTransaction.
 	WithNoAuditTransaction(ctx context.Context, fn TxFunc) error
 }
+
+// TxCommitHook allows cross-cutting transactional observers (such as the webhook
+// outbox evaluator) to inspect all AuditEntry records accumulated during an
+// audited transaction right before commit, persist additional rows atomically
+// inside the same Scope, and trigger non-blocking post-commit wakeups only
+// after the database transaction succeeds and writer locks are released.
+type TxCommitHook interface {
+	// BeforeCommit runs inside the active audited transaction immediately prior to
+	// commit with a defensive slice of recorded AuditEntry items. Returning a
+	// non-nil error aborts and rolls back the entire transaction atomically.
+	// The returned integer is passed verbatim to AfterCommit on successful commit.
+	BeforeCommit(ctx context.Context, scope Scope, entries []AuditEntry) (int, error)
+
+	// AfterCommit executes strictly after the transaction commits and any writer
+	// semaphore/connection lock has been released. It never runs on rollback.
+	AfterCommit(enqueued int)
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/dop251/goja"
 	"github.com/google/uuid"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
@@ -27,6 +28,8 @@ type bundleOptions struct {
 	includeProjectDoc bool
 	includeComments   bool
 	includeQuestions  bool
+	branch            string
+	allBranches       bool
 }
 
 func defaultBundleOptions() bundleOptions {
@@ -38,7 +41,7 @@ func defaultBundleOptions() bundleOptions {
 	}
 }
 
-func applyBundleOptionsMap(opts *bundleOptions, m map[string]any) {
+func applyBundleOptionsMap(vm *goja.Runtime, opts *bundleOptions, obj *goja.Object, m map[string]any, op string) {
 	if p := strField(m, "project"); p != "" {
 		opts.projectRef = p
 	}
@@ -56,6 +59,12 @@ func applyBundleOptionsMap(opts *bundleOptions, m map[string]any) {
 	if b, ok := m["includeQuestions"].(bool); ok {
 		opts.includeQuestions = b
 	}
+	if branch, hasBranch := optFirstObjStringProp(vm, obj, m, op, "branch", "gitBranch"); hasBranch {
+		opts.branch = branch
+	}
+	if allBranches, hasAll := optFirstObjBoolProp(vm, obj, m, op, "allBranches"); hasAll {
+		opts.allBranches = allBranches
+	}
 }
 
 func parseGoalBundleArgs(vm *goja.Runtime, call goja.FunctionCall, methodName string) (string, bundleOptions) {
@@ -66,7 +75,7 @@ func parseGoalBundleArgs(vm *goja.Runtime, call goja.FunctionCall, methodName st
 	opts := defaultBundleOptions()
 	if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 		if m, ok := exportJSValue(call.Arguments[1]).(map[string]any); ok {
-			applyBundleOptionsMap(&opts, m)
+			applyBundleOptionsMap(vm, &opts, call.Arguments[1].ToObject(vm), m, methodName)
 		} else {
 			panic(vm.NewTypeError(fmt.Sprintf("%s: expected options object as second argument", methodName)))
 		}
@@ -75,6 +84,7 @@ func parseGoalBundleArgs(vm *goja.Runtime, call goja.FunctionCall, methodName st
 }
 
 func parseProjectBundleArgs(vm *goja.Runtime, call goja.FunctionCall) bundleOptions {
+	const op = "flowsk.projects.bundle"
 	opts := defaultBundleOptions()
 	if len(call.Arguments) == 0 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
 		return opts
@@ -84,13 +94,13 @@ func parseProjectBundleArgs(vm *goja.Runtime, call goja.FunctionCall) bundleOpti
 		opts.projectRef = strings.TrimSpace(v)
 		if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 			if m, ok := exportJSValue(call.Arguments[1]).(map[string]any); ok {
-				applyBundleOptionsMap(&opts, m)
+				applyBundleOptionsMap(vm, &opts, call.Arguments[1].ToObject(vm), m, op)
 			} else {
 				panic(vm.NewTypeError("flowsk.projects.bundle: expected options object as second argument"))
 			}
 		}
 	case map[string]any:
-		applyBundleOptionsMap(&opts, v)
+		applyBundleOptionsMap(vm, &opts, call.Arguments[0].ToObject(vm), v, op)
 	default:
 		panic(vm.NewTypeError("flowsk.projects.bundle: expected optional project slug/key string or options object"))
 	}
@@ -369,10 +379,13 @@ func (s *scriptSession) buildProjectBundle(opts bundleOptions) (map[string]any, 
 	if err != nil {
 		return nil, err
 	}
+	activeBranch, unbranchedOnly := s.effectiveReadBranch(opts.branch, opts.allBranches)
 	objs, err := s.objSvc.ListObjectives(s.ctx, objective.ListObjectivesFilter{
-		WorkspaceID: s.wsID,
-		ProjectID:   p.ID,
-		Limit:       500,
+		WorkspaceID:    s.wsID,
+		ProjectID:      p.ID,
+		GitBranch:      activeBranch,
+		UnbranchedOnly: unbranchedOnly,
+		Limit:          500,
 	})
 	if err != nil {
 		return nil, err
@@ -381,9 +394,16 @@ func (s *scriptSession) buildProjectBundle(opts bundleOptions) (map[string]any, 
 	if err != nil {
 		return nil, err
 	}
+	scopedTasks := allTasks
+	if activeBranch != "" || unbranchedOnly {
+		scopedTasks, err = s.listAllProjectTasksFiltered(p.ID, activeBranch, unbranchedOnly)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	var filteredTasks []task.CompactTaskSummary
-	for _, it := range allTasks {
+	for _, it := range scopedTasks {
 		if !opts.includeDone && it.Status.IsTerminal() {
 			continue
 		}
@@ -410,7 +430,7 @@ func (s *scriptSession) buildProjectBundle(opts bundleOptions) (map[string]any, 
 		if !opts.includeDone && (o.Status == objective.StatusAchieved || o.Status == objective.StatusDropped) {
 			continue
 		}
-		goalViews = append(goalViews, objectiveMap(o, allTasks))
+		goalViews = append(goalViews, objectiveMap(o, scopedTasks))
 	}
 
 	jsTasks := make([]map[string]any, 0, len(hydrated))
@@ -431,8 +451,10 @@ func (s *scriptSession) buildProjectBundle(opts bundleOptions) (map[string]any, 
 	var questions []question.Question
 	if opts.includeQuestions && s.questionSvc != nil {
 		questions, err = s.listAllQuestions(question.ListQuestionsFilter{
-			WorkspaceID: s.wsID,
-			ProjectID:   p.ID,
+			WorkspaceID:    s.wsID,
+			ProjectID:      p.ID,
+			GitBranch:      activeBranch,
+			UnbranchedOnly: unbranchedOnly,
 		})
 		if err != nil {
 			return nil, err
@@ -441,10 +463,11 @@ func (s *scriptSession) buildProjectBundle(opts bundleOptions) (map[string]any, 
 	questionMaps := s.buildQuestionMaps(questions, projCache, objSlugCache, taskKeyByID)
 	openQuestionsCount := countOpenQuestions(questions)
 
-	stats := computeBundleStats(allTasks)
-	md := composeProjectBundleMarkdown(p, projMD, objs, stats, hydrated, questions, objSlugCache, taskKeyByID, opts)
+	stats := computeBundleStats(scopedTasks)
+	md := composeProjectBundleMarkdown(p, projMD, objs, stats, hydrated, questions, objSlugCache, taskKeyByID, opts, activeBranch, unbranchedOnly)
 	return map[string]any{
 		"project":            projView,
+		"branch":             activeBranch,
 		"goals":              goalViews,
 		"stats":              stats,
 		"tasks":              jsTasks,
@@ -533,6 +556,9 @@ func writeHydratedTaskSection(b *strings.Builder, ht hydratedBundleTask) {
 	}
 	if ht.summary.ObjectiveSlug != "" {
 		metaParts = append(metaParts, fmt.Sprintf("**Goal**: `%s`", ht.summary.ObjectiveSlug))
+	}
+	if effBranch := gitref.EffectiveTaskBranch(t.GitBranch, ht.summary.GitBranch); effBranch != "" {
+		metaParts = append(metaParts, fmt.Sprintf("**Branch**: `%s`", effBranch))
 	}
 	if ht.summary.ParentKey != "" {
 		metaParts = append(metaParts, fmt.Sprintf("**Parent**: `%s`", ht.summary.ParentKey))
@@ -777,6 +803,9 @@ func composeGoalBundleMarkdown(
 	fmt.Fprintf(&b, "# Goal Blueprint: %s (`%s`)\n\n", strings.TrimSpace(obj.Title), obj.Slug)
 	fmt.Fprintf(&b, "- **Project**: `%s` — %s (`%s`)\n", p.KeyPrefix, p.Name, p.Slug)
 	fmt.Fprintf(&b, "- **Kind / Status / Priority**: `%s` | `%s` | `%s`\n", kind, obj.Status, formatBundlePriority(int(obj.PriorityRank)))
+	if br := strings.TrimSpace(obj.GitBranch); br != "" {
+		fmt.Fprintf(&b, "- **Branch:** `%s`\n", br)
+	}
 	fmt.Fprintf(&b, "- **Progress**: `%v/%v` done (`%v` in progress, `%v` in review, `%v` ready, `%v` backlog, `%v` blocked)\n",
 		stats["done"], stats["total"], stats["inProgress"], stats["inReview"], stats["ready"], stats["backlog"], stats["blocked"])
 	if opts.includeQuestions {
@@ -840,10 +869,17 @@ func composeProjectBundleMarkdown(
 	objSlugByID map[uuid.UUID]string,
 	taskKeyByID map[uuid.UUID]string,
 	opts bundleOptions,
+	activeBranch string,
+	unbranchedOnly bool,
 ) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Project Blueprint: %s — %s (`%s`)\n\n", p.KeyPrefix, p.Name, p.Slug)
 	fmt.Fprintf(&b, "- **Status**: `%s`\n", p.Status)
+	if unbranchedOnly {
+		b.WriteString("- **Branch:** `none`\n")
+	} else if br := strings.TrimSpace(activeBranch); br != "" {
+		fmt.Fprintf(&b, "- **Branch:** `%s`\n", br)
+	}
 	fmt.Fprintf(&b, "- **Tasks Overview**: `%v/%v` done (`%v` in progress, `%v` in review, `%v` ready, `%v` backlog, `%v` blocked)\n",
 		stats["done"], stats["total"], stats["inProgress"], stats["inReview"], stats["ready"], stats["backlog"], stats["blocked"])
 	if opts.includeQuestions {
@@ -888,8 +924,13 @@ func composeProjectBundleMarkdown(
 			if kind == "" {
 				kind = string(objective.KindGoal)
 			}
-			fmt.Fprintf(&b, "### Goal: %s (`%s`) [`%s` · `%s` · `%s`]\n\n",
-				strings.TrimSpace(o.Title), o.Slug, kind, o.Status, formatBundlePriority(int(o.PriorityRank)))
+			if br := strings.TrimSpace(o.GitBranch); br != "" {
+				fmt.Fprintf(&b, "### Goal: %s (`%s`) [`%s` · `%s` · `%s` · `%s`]\n\n",
+					strings.TrimSpace(o.Title), o.Slug, kind, o.Status, formatBundlePriority(int(o.PriorityRank)), br)
+			} else {
+				fmt.Fprintf(&b, "### Goal: %s (`%s`) [`%s` · `%s` · `%s`]\n\n",
+					strings.TrimSpace(o.Title), o.Slug, kind, o.Status, formatBundlePriority(int(o.PriorityRank)))
+			}
 			if sum := strings.TrimSpace(o.Summary); sum != "" {
 				fmt.Fprintf(&b, "%s\n\n", sum)
 			}

@@ -84,6 +84,7 @@ type Objective struct {
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
 	DeletedAt         *time.Time `json:"deleted_at"`
+	GitBranch         string     `json:"git_branch"`
 }
 
 type Project struct {
@@ -111,6 +112,31 @@ type ProjectBinding struct {
 	CreatedByActorID *uuid.UUID `json:"created_by_actor_id"`
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
+}
+
+type ProjectWebhook struct {
+	ID                 uuid.UUID  `json:"id"`
+	WorkspaceID        uuid.UUID  `json:"workspace_id"`
+	ProjectID          uuid.UUID  `json:"project_id"`
+	Name               string     `json:"name"`
+	TargetUrl          string     `json:"target_url"`
+	EventsJson         string     `json:"events_json"`
+	Enabled            bool       `json:"enabled"`
+	LastDeliveryStatus string     `json:"last_delivery_status"`
+	LastHttpStatus     int32      `json:"last_http_status"`
+	LastDeliveredAt    *time.Time `json:"last_delivered_at"`
+	LastError          string     `json:"last_error"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	DeletedAt          *time.Time `json:"deleted_at"`
+}
+
+type ProjectWebhookConfig struct {
+	ProjectID    uuid.UUID `json:"project_id"`
+	WorkspaceID  uuid.UUID `json:"workspace_id"`
+	SigningToken string    `json:"signing_token"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 type Question struct {
@@ -144,6 +170,7 @@ type Question struct {
 	ExternalCommentUrl    string     `json:"external_comment_url"`
 	ExternalRepliesJson   string     `json:"external_replies_json"`
 	ExternalLastSyncedAt  *time.Time `json:"external_last_synced_at"`
+	GitBranch             string     `json:"git_branch"`
 }
 
 type QuestionTask struct {
@@ -187,6 +214,7 @@ type Task struct {
 	LastSyncedAt            *time.Time `json:"last_synced_at"`
 	ExternalContentHash     *string    `json:"external_content_hash"`
 	ExternalUpstreamDrifted bool       `json:"external_upstream_drifted"`
+	GitBranch               string     `json:"git_branch"`
 }
 
 type TaskComment struct {
@@ -263,6 +291,29 @@ type TrackerProjectBinding struct {
 	CreatedAt           time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`
 	DeletedAt           *time.Time `json:"deleted_at"`
+}
+
+type WebhookDelivery struct {
+	ID              uuid.UUID  `json:"id"`
+	WorkspaceID     uuid.UUID  `json:"workspace_id"`
+	ProjectID       uuid.UUID  `json:"project_id"`
+	WebhookID       uuid.UUID  `json:"webhook_id"`
+	EventType       string     `json:"event_type"`
+	ResourceType    string     `json:"resource_type"`
+	ResourceID      string     `json:"resource_id"`
+	TargetUrl       string     `json:"target_url"`
+	PayloadJson     string     `json:"payload_json"`
+	Status          string     `json:"status"`
+	AttemptCount    int32      `json:"attempt_count"`
+	MaxAttempts     int32      `json:"max_attempts"`
+	NextAttemptAt   time.Time  `json:"next_attempt_at"`
+	HttpStatus      int32      `json:"http_status"`
+	ResponseExcerpt string     `json:"response_excerpt"`
+	ErrorMessage    string     `json:"error_message"`
+	DurationMs      int64      `json:"duration_ms"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	DeliveredAt     *time.Time `json:"delivered_at"`
 }
 
 type WorkflowState struct {

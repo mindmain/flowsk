@@ -204,6 +204,7 @@ func (h *Handler) CreateTask(
 		Priority:           priority,
 		AssigneeActorID:    assigneeActorID,
 		Tags:               mergeTaskTags(req.Msg.GetTags(), req.Msg.GetLabelIds()),
+		GitBranch:          req.Msg.GetGitBranch(),
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -464,17 +465,22 @@ func (h *Handler) ListTasks(
 	}
 
 	extFilter := strings.TrimSpace(req.Msg.GetExternalIdFilter())
+	branchFilter, unbranchedOnly := parseGitBranchFilter(req.Msg.GetGitBranchFilter())
 
+	// PollWorkQueue resolves each task's effective branch (task branch or inherited
+	// objective branch) via db.FilterAndSortCompactQueue and filters strictly.
 	summaries, err := h.svc.PollWorkQueue(ctx, task.AgentWorkQueueFilter{
-		WorkspaceID:   workspaceID,
-		ProjectID:     projectID,
-		ObjectiveID:   objectiveIDPtr,
-		ParentTaskID:  parentTaskIDPtr,
-		ExternalID:    extFilter,
-		Statuses:      statuses,
-		RequiredTags:  requiredTags,
-		OnlyUnclaimed: req.Msg.GetUnclaimedOnly(),
-		Limit:         listTasksFetchWindow,
+		WorkspaceID:    workspaceID,
+		ProjectID:      projectID,
+		ObjectiveID:    objectiveIDPtr,
+		ParentTaskID:   parentTaskIDPtr,
+		ExternalID:     extFilter,
+		GitBranch:      branchFilter,
+		UnbranchedOnly: unbranchedOnly,
+		Statuses:       statuses,
+		RequiredTags:   requiredTags,
+		OnlyUnclaimed:  req.Msg.GetUnclaimedOnly(),
+		Limit:          listTasksFetchWindow,
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -576,6 +582,10 @@ func (h *Handler) UpdateTask(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
+	gitBranchPtr, err := parseUpdateGitBranch(op, req.Msg.GitBranch, req.Msg.GetClearGitBranch())
+	if err != nil {
+		return nil, connectrpc.MapDomainError(err)
+	}
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
@@ -633,6 +643,7 @@ func (h *Handler) UpdateTask(
 		ExternalURL:              req.Msg.ExternalUrl,
 		ExternalStatus:           req.Msg.ExternalStatus,
 		AcknowledgeExternalDrift: req.Msg.GetAcknowledgeExternalDrift(),
+		GitBranch:                gitBranchPtr,
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -1093,15 +1104,18 @@ func (h *Handler) GetAgentWorkQueue(
 	if projectIDPtr != nil {
 		projectID = *projectIDPtr
 	}
+	branchFilter, unbranchedOnly := parseGitBranchFilter(req.Msg.GetGitBranchFilter())
 
 	ready, err := h.svc.PollWorkQueue(ctx, task.AgentWorkQueueFilter{
-		WorkspaceID:   workspaceID,
-		ProjectID:     projectID,
-		ObjectiveID:   objectiveIDPtr,
-		Statuses:      []task.Status{task.StatusReady},
-		OnlyUnblocked: true,
-		OnlyUnclaimed: true,
-		Limit:         maxItems,
+		WorkspaceID:    workspaceID,
+		ProjectID:      projectID,
+		ObjectiveID:    objectiveIDPtr,
+		GitBranch:      branchFilter,
+		UnbranchedOnly: unbranchedOnly,
+		Statuses:       []task.Status{task.StatusReady},
+		OnlyUnblocked:  true,
+		OnlyUnclaimed:  true,
+		Limit:          maxItems,
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -1115,12 +1129,14 @@ func (h *Handler) GetAgentWorkQueue(
 	var claimedProto []*flowsk_task_pb.CompactTaskSummary
 	if req.Msg.GetIncludeClaimedByCaller() {
 		active, pollErr := h.svc.PollWorkQueue(ctx, task.AgentWorkQueueFilter{
-			WorkspaceID:   workspaceID,
-			ProjectID:     projectID,
-			ObjectiveID:   objectiveIDPtr,
-			Statuses:      []task.Status{task.StatusReady, task.StatusInProgress, task.StatusInReview, task.StatusBlocked},
-			OnlyUnclaimed: false,
-			Limit:         maxQueuePageSize,
+			WorkspaceID:    workspaceID,
+			ProjectID:      projectID,
+			ObjectiveID:    objectiveIDPtr,
+			GitBranch:      branchFilter,
+			UnbranchedOnly: unbranchedOnly,
+			Statuses:       []task.Status{task.StatusReady, task.StatusInProgress, task.StatusInReview, task.StatusBlocked},
+			OnlyUnclaimed:  false,
+			Limit:          maxQueuePageSize,
 		})
 		if pollErr != nil {
 			return nil, connectrpc.MapDomainError(pollErr)
@@ -1171,7 +1187,16 @@ func (h *Handler) GetProjectDigest(
 		return nil, connectrpc.MapDomainError(err)
 	}
 
-	digest, err := h.svc.GetProjectDigest(ctx, workspaceID, projectID, task.DigestOptions{})
+	branchFilter, unbranchedOnly := parseGitBranchFilter(req.Msg.GetGitBranchFilter())
+	if unbranchedOnly {
+		return nil, connectrpc.MapDomainError(errs.Validation(op, "unbranched git_branch_filter is not supported for project digests", errs.FieldViolation{
+			Field:       "git_branch_filter",
+			Description: "provide a logical Git branch name or 'all'",
+		}))
+	}
+	digest, err := h.svc.GetProjectDigest(ctx, workspaceID, projectID, task.DigestOptions{
+		GitBranch: branchFilter,
+	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
@@ -1496,6 +1521,36 @@ func relationsToProto(rels []task.TaskRelation) []*flowsk_task_pb.TaskRelation {
 		out = append(out, rels[i].ToProto())
 	}
 	return out
+}
+
+func parseGitBranchFilter(raw string) (branch string, unbranchedOnly bool) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "all", "*":
+		return "", false
+	case "none", "unassigned", "empty", "unbranched":
+		return "", true
+	default:
+		return trimmed, false
+	}
+}
+
+func parseUpdateGitBranch(op string, raw *string, clear bool) (*string, error) {
+	if clear {
+		if raw != nil && strings.TrimSpace(*raw) != "" {
+			return nil, errs.Validation(op, "conflicting git_branch update", errs.FieldViolation{
+				Field:       "git_branch",
+				Description: "cannot both set git_branch and clear_git_branch",
+			})
+		}
+		empty := ""
+		return &empty, nil
+	}
+	if raw != nil {
+		trimmed := strings.TrimSpace(*raw)
+		return &trimmed, nil
+	}
+	return nil, nil
 }
 
 func parseTaskKind(op string, k flowsk_task_pb.TaskKind, allowUnspecified bool) (*task.Kind, error) {

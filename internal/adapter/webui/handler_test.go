@@ -75,6 +75,7 @@ func TestBootstrapHandler(t *testing.T) {
 		WorkspaceID:   "11111111-1111-4111-8111-111111111111",
 		WorkspaceSlug: "default",
 		ProjectSlug:   "flowsk",
+		GitBranch:     "refs/heads/feat/branch-views",
 		ActorID:       "22222222-2222-4222-8222-222222222222",
 		ActorHandle:   "mind",
 	})
@@ -94,9 +95,27 @@ func TestBootstrapHandler(t *testing.T) {
 		got.WorkspaceID != "11111111-1111-4111-8111-111111111111" ||
 		got.WorkspaceSlug != "default" ||
 		got.ProjectSlug != "flowsk" ||
+		got.GitBranch != "feat/branch-views" ||
 		got.ActorID != "22222222-2222-4222-8222-222222222222" ||
 		got.ActorHandle != "mind" {
 		t.Fatalf("unexpected bootstrap payload: %+v", got)
+	}
+
+	// Base branches and host paths must be cleared to "" in normalized bootstrap output.
+	for _, rawBranch := range []string{"main", "master", "dev", "develop", "HEAD", "detached", "/Users/dev/repo"} {
+		bh := webui.NewBootstrapHandler(webui.RuntimeBootstrap{
+			WorkspaceSlug: "default",
+			GitBranch:     rawBranch,
+		})
+		brec := httptest.NewRecorder()
+		bh.ServeHTTP(brec, httptest.NewRequest(http.MethodGet, "/api/ui-config", nil))
+		var bgot webui.RuntimeBootstrap
+		if err := json.Unmarshal(brec.Body.Bytes(), &bgot); err != nil {
+			t.Fatalf("unmarshal bootstrap JSON for %q: %v", rawBranch, err)
+		}
+		if bgot.GitBranch != "" {
+			t.Fatalf("expected gitBranch cleared for %q, got %q", rawBranch, bgot.GitBranch)
+		}
 	}
 }
 
@@ -110,6 +129,7 @@ func TestDynamicBootstrapHandler_AuthStateAndZeroLeakage(t *testing.T) {
 			ServerVersion: "v1.2.0",
 			WorkspaceID:   "11111111-1111-4111-8111-111111111111",
 			WorkspaceSlug: "prod",
+			GitBranch:     "feat/branch-views",
 			ActorID:       "22222222-2222-4222-8222-222222222222",
 			ActorHandle:   "operator",
 			AuthRequired:  true,
@@ -131,8 +151,8 @@ func TestDynamicBootstrapHandler_AuthStateAndZeroLeakage(t *testing.T) {
 	if !unauthPayload.AuthRequired || unauthPayload.Authenticated {
 		t.Fatalf("unexpected auth flags on unauth request: %+v", unauthPayload)
 	}
-	if unauthPayload.InstanceID != "" || unauthPayload.ServerVersion != "" || unauthPayload.WorkspaceID != "" || unauthPayload.ActorID != "" {
-		t.Fatalf("leaked InstanceID/ServerVersion/WorkspaceID/ActorID to unauthenticated caller: %+v", unauthPayload)
+	if unauthPayload.InstanceID != "" || unauthPayload.ServerVersion != "" || unauthPayload.WorkspaceID != "" || unauthPayload.GitBranch != "" || unauthPayload.ActorID != "" {
+		t.Fatalf("leaked InstanceID/ServerVersion/WorkspaceID/GitBranch/ActorID to unauthenticated caller: %+v", unauthPayload)
 	}
 
 	// 2. Authenticated caller receives full logical bootstrap metadata.
@@ -148,6 +168,7 @@ func TestDynamicBootstrapHandler_AuthStateAndZeroLeakage(t *testing.T) {
 		authPayload.InstanceID != "33333333-3333-7333-8333-333333333333" ||
 		authPayload.ServerVersion != "v1.2.0" ||
 		authPayload.WorkspaceID != "11111111-1111-4111-8111-111111111111" ||
+		authPayload.GitBranch != "feat/branch-views" ||
 		authPayload.ActorID != "22222222-2222-4222-8222-222222222222" {
 		t.Fatalf("unexpected auth bootstrap payload: %+v", authPayload)
 	}

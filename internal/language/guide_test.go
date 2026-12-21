@@ -60,6 +60,10 @@ func TestStaticGuideProvider(t *testing.T) {
 		"lastSyncedAt",
 		"externalUpstreamDrifted",
 		"acknowledgeExternalDrift",
+		"branch(): string",
+		"branch:<name>",
+		"is:unbranched",
+		"allBranches?: boolean",
 	} {
 		if !strings.Contains(spec, want) {
 			t.Fatalf("expected MarkdownSpec to contain %q", want)

@@ -492,13 +492,13 @@ func exportPostgresSnapshotFiltered(
 	}
 
 	// 7. objectives
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at FROM objectives`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at, git_branch FROM objectives`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
 	for rows.Next() {
 		var r domainsync.ObjectiveRow
-		if sErr := rows.Scan(&r.ID, &r.WorkspaceID, &r.ProjectID, &r.ParentObjectiveID, &r.Title, &r.Description, &r.Kind, &r.Status, &r.StartsAt, &r.TargetDate, &r.CreatedByActorID, &r.CreatedAt, &r.UpdatedAt, &r.DeletedAt); sErr != nil {
+		if sErr := rows.Scan(&r.ID, &r.WorkspaceID, &r.ProjectID, &r.ParentObjectiveID, &r.Title, &r.Description, &r.Kind, &r.Status, &r.StartsAt, &r.TargetDate, &r.CreatedByActorID, &r.CreatedAt, &r.UpdatedAt, &r.DeletedAt, &r.GitBranch); sErr != nil {
 			rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan objective: %w", op, sErr)
 		}
@@ -509,7 +509,7 @@ func exportPostgresSnapshotFiltered(
 	}
 
 	// 8. tasks
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted FROM tasks`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch FROM tasks`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
@@ -522,7 +522,7 @@ func exportPostgresSnapshotFiltered(
 			&r.ClaimedByActorID, &r.ClaimToken, &r.ClaimExpiresAt, &r.CompletedAt,
 			&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt, &r.HasMarkdownDoc, &r.ExternalID, &r.LastSignalAt,
 			&r.ExternalProvider, &r.ExternalURL, &r.ExternalStatus, &r.ExternalUpdatedAt,
-			&r.LastSyncedAt, &r.ExternalContentHash, &r.ExternalUpstreamDrifted,
+			&r.LastSyncedAt, &r.ExternalContentHash, &r.ExternalUpstreamDrifted, &r.GitBranch,
 		); sErr != nil {
 			rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan task: %w", op, sErr)
@@ -587,7 +587,7 @@ func exportPostgresSnapshotFiltered(
 	}
 
 	// 12. questions
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at, created_at, updated_at, deleted_at, git_branch FROM questions`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
@@ -602,7 +602,7 @@ func exportPostgresSnapshotFiltered(
 			&r.AnsweredAt, &r.SubmittedAt, &r.SubmittedNote,
 			&r.ExternalProvider, &r.ExternalTaskID, &r.ExternalCommentID,
 			&r.ExternalCommentURL, &r.ExternalRepliesJSON, &r.ExternalLastSyncedAt,
-			&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
+			&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt, &r.GitBranch,
 		); sErr != nil {
 			rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan question: %w", op, sErr)
@@ -1093,12 +1093,12 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 	// 7. objectives (2-pass for arbitrary parent trees).
 	for _, r := range s.Objectives {
 		if _, err := pgxTx.Exec(ctx, `
-			INSERT INTO objectives (id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at)
-			VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			INSERT INTO objectives (id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at, git_branch)
+			VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		`,
 			r.ID, r.WorkspaceID, r.ProjectID, r.Title, r.Description, r.Kind, r.Status,
 			domainsync.CanonicalizeTimePtr(r.StartsAt), domainsync.CanonicalizeTimePtr(r.TargetDate),
-			r.CreatedByActorID, pgTimestampReq(r.CreatedAt), pgTimestampReq(r.UpdatedAt), domainsync.CanonicalizeTimePtr(r.DeletedAt),
+			r.CreatedByActorID, pgTimestampReq(r.CreatedAt), pgTimestampReq(r.UpdatedAt), domainsync.CanonicalizeTimePtr(r.DeletedAt), r.GitBranch,
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}
@@ -1121,8 +1121,8 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 				claimed_by_actor_id, claim_token, claim_expires_at, completed_at,
 				created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at,
 				external_provider, external_url, external_status, external_updated_at,
-				last_synced_at, external_content_hash, external_upstream_drifted
-			) VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
+				last_synced_at, external_content_hash, external_upstream_drifted, git_branch
+			) VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)
 		`,
 			r.ID, r.WorkspaceID, r.ProjectID, r.ObjectiveID, r.StateID,
 			r.SequenceNumber, r.Identifier, r.Kind, r.Priority, r.Title, r.Description,
@@ -1132,7 +1132,7 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 			pgTimestampReq(r.CreatedAt), pgTimestampReq(r.UpdatedAt), domainsync.CanonicalizeTimePtr(r.DeletedAt),
 			r.HasMarkdownDoc, r.ExternalID, domainsync.CanonicalizeTimePtr(r.LastSignalAt),
 			r.ExternalProvider, r.ExternalURL, r.ExternalStatus, domainsync.CanonicalizeTimePtr(r.ExternalUpdatedAt),
-			domainsync.CanonicalizeTimePtr(r.LastSyncedAt), r.ExternalContentHash, r.ExternalUpstreamDrifted,
+			domainsync.CanonicalizeTimePtr(r.LastSyncedAt), r.ExternalContentHash, r.ExternalUpstreamDrifted, r.GitBranch,
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}
@@ -1215,8 +1215,8 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 				answered_at, submitted_at, submitted_note,
 				external_provider, external_task_id, external_comment_id,
 				external_comment_url, external_replies_json, external_last_synced_at,
-				created_at, updated_at, deleted_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
+				created_at, updated_at, deleted_at, git_branch
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
 		`,
 			r.ID, r.WorkspaceID, r.ProjectID,
 			r.ObjectiveID, r.TaskID, r.SequenceNumber, r.Identifier,
@@ -1227,7 +1227,7 @@ func insertPostgresSnapshotData(ctx context.Context, op string, pgxTx pgx.Tx, s 
 			domainsync.CanonicalizeTimePtr(r.SubmittedAt), r.SubmittedNote,
 			r.ExternalProvider, r.ExternalTaskID, r.ExternalCommentID,
 			r.ExternalCommentURL, extRepliesJSON, domainsync.CanonicalizeTimePtr(r.ExternalLastSyncedAt),
-			pgTimestampReq(r.CreatedAt), pgTimestampReq(r.UpdatedAt), domainsync.CanonicalizeTimePtr(r.DeletedAt),
+			pgTimestampReq(r.CreatedAt), pgTimestampReq(r.UpdatedAt), domainsync.CanonicalizeTimePtr(r.DeletedAt), r.GitBranch,
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}

@@ -2163,3 +2163,288 @@ func TestCodeModeExposesExternalRepliesReadOnlyAndNoCommentPublishVerb(t *testin
 		t.Fatalf("expected bundle markdown to include synced External Discussion: %+v", m)
 	}
 }
+
+// TestCodeModeEngine_BranchScopingAndBundles verifies default feature-branch
+// isolation, base-branch pass-through (main/dev/develop/master), N:1 goals per
+// branch, task & question inheritance, explicit overrides (allBranches, branch:all,
+// branch:none, explicit branch), auto-tagging & null/"" clearing on writes,
+// point-lookup reachability across branches, bundle filtering/headers, and strict
+// TypeError checks on invalid branch/allBranches arguments.
+func TestCodeModeEngine_BranchScopingAndBundles(t *testing.T) {
+	t.Parallel()
+	eng, _, ctx, wsID, projID := setupCodeModeTestEnv(t)
+
+	// 1. Seed items across feat/alpha (2 goals), feat/beta (1 goal + task + external task + question), and unassigned.
+	seedRes, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		DefaultBranch:    "refs/heads/feat/alpha",
+		Script: `
+			const activeBranch = flowsk.branch();
+			const gAlpha1 = flowsk.goals.create({ title: "Alpha One", slug: "alpha-one" });
+			const gAlpha2 = flowsk.goals.create({ title: "Alpha Two", slug: "alpha-two", gitBranch: "feat/alpha" });
+			const gBeta = flowsk.goals.create({ title: "Beta Goal", slug: "beta-goal", branch: "feat/beta" });
+			const gNone = flowsk.goals.create({ title: "Shared Goal", slug: "shared-goal", branch: null });
+
+			const tAlphaAuto = flowsk.tasks.create({ title: "Alpha auto-tagged", objective: gAlpha1.slug });
+			const tAlphaInherit = flowsk.tasks.create({ title: "Alpha inherited", objective: gAlpha2.slug, branch: null });
+			const tBeta = flowsk.tasks.create({ title: "Beta task", objective: gBeta.slug, branch: "feat/beta" });
+			const tBetaExt = flowsk.tasks.upsertExternal({ externalId: "CU-BETA-1", title: "Beta external", branch: "feat/beta" });
+			const tBetaExtUpd = flowsk.tasks.upsertExternal({ externalId: "CU-BETA-1", title: "Beta external updated" });
+			const tNone = flowsk.tasks.create({ title: "Unbranched task", branch: "" });
+
+			const qAlphaAuto = flowsk.questions.ask({ title: "Alpha auto question?" });
+			const qAlphaInherit = flowsk.questions.create({ title: "Alpha inherit question?", task: tAlphaInherit.key, branch: null });
+			const qBeta = flowsk.questions.ask({ title: "Beta question?", objective: gBeta.slug, branch: "feat/beta" });
+			const qNone = flowsk.questions.ask({ title: "Shared question?", branch: null });
+
+			return {
+				activeBranch,
+				gAlpha1Branch: gAlpha1.gitBranch,
+				gAlpha2Branch: gAlpha2.gitBranch,
+				gBetaBranch: gBeta.gitBranch,
+				gNoneBranch: gNone.gitBranch,
+				tAlphaAutoBranch: tAlphaAuto.gitBranch,
+				tAlphaInheritBranch: tAlphaInherit.gitBranch,
+				tBetaExtBranch: tBetaExt.gitBranch,
+				tBetaExtUpdBranch: tBetaExtUpd.gitBranch,
+				tNoneBranch: tNone.gitBranch,
+				qAlphaAutoBranch: qAlphaAuto.gitBranch,
+				qAlphaInheritBranch: qAlphaInherit.gitBranch,
+				qBetaBranch: qBeta.gitBranch,
+				qNoneBranch: qNone.gitBranch,
+				tBetaKey: tBeta.key,
+				qBetaKey: qBeta.key,
+			};
+		`,
+	})
+	if err != nil {
+		t.Fatalf("seed Execute failed: %v", err)
+	}
+	sm := seedRes.Value.(map[string]any)
+	if sm["activeBranch"] != "feat/alpha" || sm["gAlpha1Branch"] != "feat/alpha" || sm["gAlpha2Branch"] != "feat/alpha" ||
+		sm["gBetaBranch"] != "feat/beta" || sm["gNoneBranch"] != "" || sm["tAlphaAutoBranch"] != "feat/alpha" ||
+		sm["tAlphaInheritBranch"] != "" || sm["tBetaExtBranch"] != "feat/beta" || sm["tBetaExtUpdBranch"] != "feat/beta" ||
+		sm["tNoneBranch"] != "" || sm["qAlphaAutoBranch"] != "feat/alpha" || sm["qAlphaInheritBranch"] != "" ||
+		sm["qBetaBranch"] != "feat/beta" || sm["qNoneBranch"] != "" {
+		t.Fatalf("unexpected branch auto-tagging / clearing results: %+v", sm)
+	}
+
+	// 2. Verify base branches show everything and return flowsk.branch() === "".
+	for _, baseBranch := range []string{"", "main", "master", "dev", "develop"} {
+		baseRes, bErr := eng.Execute(ctx, codemode.ExecuteInput{
+			WorkspaceID:      wsID,
+			DefaultProjectID: &projID,
+			DefaultBranch:    baseBranch,
+			Script: `
+				return {
+					branch: flowsk.branch(),
+					goals: flowsk.goals.list().length,
+					tasks: flowsk.tasks.list().length,
+					questions: flowsk.questions.list().length,
+					boardBranch: flowsk.board().branch,
+					boardGoals: flowsk.board().goals.length,
+					boardTasks: flowsk.board().tasks.length,
+				};
+			`,
+		})
+		if bErr != nil {
+			t.Fatalf("base branch %q Execute failed: %v", baseBranch, bErr)
+		}
+		bm := baseRes.Value.(map[string]any)
+		if bm["branch"] != "" || bm["boardBranch"] != "" || bm["goals"] != int64(4) || bm["tasks"] != int64(5) ||
+			bm["questions"] != int64(4) || bm["boardGoals"] != int64(4) || bm["boardTasks"] != int64(5) {
+			t.Fatalf("base branch %q unexpected unfiltered view: %+v", baseBranch, bm)
+		}
+	}
+
+	// 3. Verify strict feature-branch isolation, overrides, point lookups, and bundles from feat/alpha.
+	isoRes, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		DefaultBranch:    "feat/alpha",
+		Script: fmt.Sprintf(`
+			const goalsDefault = flowsk.goals.list();
+			const goalsAll = flowsk.goals.list({ allBranches: true });
+			const goalsAllStr = flowsk.goals.list("branch:all");
+			const goalsNone = flowsk.goals.list({ branch: "none" });
+			const goalsBeta = flowsk.goals.list({ branch: "feat/beta" });
+
+			const tasksDefault = flowsk.tasks.list();
+			const tasksReady = flowsk.tasks.ready();
+			const tasksNext = flowsk.tasks.next();
+			const tasksSearchAll = flowsk.tasks.search("branch:all");
+			const tasksSearchStar = flowsk.tasks.search("branch:*");
+			const tasksSearchNone = flowsk.tasks.search("branch:none");
+			const tasksIsUnbranched = flowsk.tasks.search("is:unbranched");
+			const tasksAllObj = flowsk.tasks.list({ allBranches: true });
+			const tasksBeta = flowsk.tasks.list({ branch: "feat/beta" });
+
+			const qDefault = flowsk.questions.list();
+			const qAll = flowsk.questions.list({ allBranches: true });
+			const qSearchDefault = flowsk.questions.search("question");
+			const qSearchAll = flowsk.questions.search("question", { allBranches: true });
+			const qSearchNone = flowsk.questions.search("branch:none question");
+			const qSearchBeta = flowsk.questions.search("question", { branch: "feat/beta" });
+
+			const globalDefault = flowsk.search("");
+			const globalAll = flowsk.search("branch:all");
+			const boardDefault = flowsk.board();
+			const boardAll = flowsk.board({ allBranches: true });
+
+			// Point lookups must succeed across branches.
+			const ptTask = flowsk.tasks.get(%q);
+			const ptExt = flowsk.tasks.getByExternal("CU-BETA-1");
+			const ptGoal = flowsk.goals.get("beta-goal");
+			const ptQ = flowsk.questions.get(%q);
+			const ptGoalBundle = flowsk.goals.bundle("beta-goal");
+
+			const projBundleDefault = flowsk.projects.bundle();
+			const projBundleAll = flowsk.projects.bundle({ allBranches: true });
+			const projBundleNone = flowsk.projects.bundle({ branch: "none" });
+
+			return {
+				goalsDefaultLen: goalsDefault.length,
+				goalsAllLen: goalsAll.length,
+				goalsAllStrLen: goalsAllStr.length,
+				goalsNoneLen: goalsNone.length,
+				goalsBetaLen: goalsBeta.length,
+				tasksDefaultLen: tasksDefault.length,
+				tasksDefaultBranches: tasksDefault.map(t => t.gitBranch),
+				tasksReadyLen: tasksReady.length,
+				tasksNextBranch: tasksNext ? tasksNext.gitBranch : null,
+				tasksSearchAllLen: tasksSearchAll.length,
+				tasksSearchStarLen: tasksSearchStar.length,
+				tasksSearchNoneLen: tasksSearchNone.length,
+				tasksIsUnbranchedLen: tasksIsUnbranched.length,
+				tasksAllObjLen: tasksAllObj.length,
+				tasksBetaLen: tasksBeta.length,
+				qDefaultLen: qDefault.length,
+				qAllLen: qAll.length,
+				qSearchDefaultLen: qSearchDefault.length,
+				qSearchAllLen: qSearchAll.length,
+				qSearchNoneLen: qSearchNone.length,
+				qSearchBetaLen: qSearchBeta.length,
+				globalDefaultGoals: globalDefault.goals.length,
+				globalDefaultTasks: globalDefault.tasks.length,
+				globalDefaultQs: globalDefault.questions.length,
+				globalAllGoals: globalAll.goals.length,
+				globalAllTasks: globalAll.tasks.length,
+				globalAllQs: globalAll.questions.length,
+				boardBranch: boardDefault.branch,
+				boardGoalsLen: boardDefault.goals.length,
+				boardTasksLen: boardDefault.tasks.length,
+				boardAllGoalsLen: boardAll.goals.length,
+				boardAllTasksLen: boardAll.tasks.length,
+				pointLookupsOk: ptTask.gitBranch === "feat/beta" && ptExt.gitBranch === "feat/beta" && ptGoal.gitBranch === "feat/beta" && ptQ.gitBranch === "feat/beta",
+				goalBundleHasBranch: ptGoalBundle.markdown.includes("**Branch:** \x60feat/beta\x60"),
+				projBundleDefaultGoals: projBundleDefault.goals.length,
+				projBundleDefaultTasks: projBundleDefault.tasks.length,
+				projBundleDefaultQs: projBundleDefault.questions.length,
+				projBundleDefaultHasBranch: projBundleDefault.markdown.includes("**Branch:** \x60feat/alpha\x60"),
+				projBundleDefaultExcludesBeta: !projBundleDefault.markdown.includes("Beta task"),
+				projBundleAllGoals: projBundleAll.goals.length,
+				projBundleAllTasks: projBundleAll.tasks.length,
+				projBundleNoneGoals: projBundleNone.goals.length,
+				projBundleNoneTasks: projBundleNone.tasks.length,
+				projBundleNoneHasHeader: projBundleNone.markdown.includes("**Branch:** \x60none\x60"),
+			};
+		`, sm["tBetaKey"], sm["qBetaKey"]),
+	})
+	if err != nil {
+		t.Fatalf("isolation Execute failed: %v", err)
+	}
+	im := isoRes.Value.(map[string]any)
+	checks := map[string]any{
+		"goalsDefaultLen":               int64(2),
+		"goalsAllLen":                   int64(4),
+		"goalsAllStrLen":                int64(4),
+		"goalsNoneLen":                  int64(1),
+		"goalsBetaLen":                  int64(1),
+		"tasksDefaultLen":               int64(2),
+		"tasksReadyLen":                 int64(2),
+		"tasksSearchAllLen":             int64(5),
+		"tasksSearchStarLen":            int64(5),
+		"tasksSearchNoneLen":            int64(1),
+		"tasksIsUnbranchedLen":          int64(1),
+		"tasksAllObjLen":                int64(5),
+		"tasksBetaLen":                  int64(2),
+		"qDefaultLen":                   int64(2),
+		"qAllLen":                       int64(4),
+		"qSearchDefaultLen":             int64(2),
+		"qSearchAllLen":                 int64(4),
+		"qSearchNoneLen":                int64(1),
+		"qSearchBetaLen":                int64(1),
+		"globalDefaultGoals":            int64(2),
+		"globalDefaultTasks":            int64(2),
+		"globalDefaultQs":               int64(2),
+		"globalAllGoals":                int64(4),
+		"globalAllTasks":                int64(5),
+		"globalAllQs":                   int64(4),
+		"boardBranch":                   "feat/alpha",
+		"boardGoalsLen":                 int64(2),
+		"boardTasksLen":                 int64(2),
+		"boardAllGoalsLen":              int64(4),
+		"boardAllTasksLen":              int64(5),
+		"pointLookupsOk":                true,
+		"goalBundleHasBranch":           true,
+		"projBundleDefaultGoals":        int64(2),
+		"projBundleDefaultTasks":        int64(2),
+		"projBundleDefaultQs":           int64(2),
+		"projBundleDefaultHasBranch":    true,
+		"projBundleDefaultExcludesBeta": true,
+		"projBundleAllGoals":            int64(4),
+		"projBundleAllTasks":            int64(5),
+		"projBundleNoneGoals":           int64(1),
+		"projBundleNoneTasks":           int64(1),
+		"projBundleNoneHasHeader":       true,
+	}
+	for k, want := range checks {
+		if im[k] != want {
+			t.Errorf("%s = %#v, want %#v", k, im[k], want)
+		}
+	}
+
+	// 4. Verify update clearing with explicit null and "" across goals, tasks, and questions.
+	updRes, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		DefaultBranch:    "feat/alpha",
+		Script: fmt.Sprintf(`
+			const gCleared = flowsk.goals.update("alpha-one", { branch: null });
+			const tCleared = flowsk.tasks.update(%q, { branch: "" });
+			const qCleared = flowsk.questions.update(%q, { branch: null });
+			return {
+				g: gCleared.gitBranch,
+				t: tCleared.gitBranch,
+				q: qCleared.gitBranch,
+			};
+		`, sm["tBetaKey"], sm["qBetaKey"]),
+	})
+	if err != nil {
+		t.Fatalf("update clear Execute failed: %v", err)
+	}
+	um := updRes.Value.(map[string]any)
+	if um["g"] != "" || um["t"] != "" || um["q"] != "" {
+		t.Fatalf("expected cleared gitBranch values to be empty, got %+v", um)
+	}
+
+	// 5. Verify strict TypeError validation on invalid branch / allBranches argument types.
+	for _, badScript := range []string{
+		`return flowsk.goals.create({ title: "Bad", branch: 123 });`,
+		`return flowsk.tasks.create({ title: "Bad", branch: {} });`,
+		`return flowsk.questions.ask({ title: "Bad", branch: true });`,
+		`return flowsk.goals.list({ allBranches: "yes" });`,
+		`return flowsk.tasks.list({ branch: 42 });`,
+		`return flowsk.board({ allBranches: 1 });`,
+		`return flowsk.projects.bundle({ branch: 99 });`,
+	} {
+		if _, badErr := eng.Execute(ctx, codemode.ExecuteInput{
+			WorkspaceID:      wsID,
+			DefaultProjectID: &projID,
+			Script:           badScript,
+		}); !errors.Is(badErr, errs.ErrValidation) {
+			t.Fatalf("expected ErrValidation (TypeError) for %q, got %v", badScript, badErr)
+		}
+	}
+}

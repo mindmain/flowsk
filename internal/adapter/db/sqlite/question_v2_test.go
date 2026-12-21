@@ -224,13 +224,6 @@ func TestSQLiteQuestionSubmittedMigrationAndLifecycle(t *testing.T) {
 	if _, err := adapter.Migrations().Up(ctx); err != nil {
 		t.Fatalf("Migrations().Up: %v", err)
 	}
-	// Step back across 20261221160000 and 20261221100000 so we can verify migrating existing rows + child tables.
-	if ver, err := adapter.Migrations().Down(ctx); err != nil {
-		t.Fatalf("initial Down(20261221160000): %v (ver=%d)", err, ver)
-	}
-	if ver, err := adapter.Migrations().Down(ctx); err != nil {
-		t.Fatalf("initial Down(20261221100000): %v (ver=%d)", err, ver)
-	}
 
 	wsID := uuid.New()
 	projID := uuid.New()
@@ -261,6 +254,14 @@ func TestSQLiteQuestionSubmittedMigrationAndLifecycle(t *testing.T) {
 		})
 	}); err != nil {
 		t.Fatalf("seed workspace/project/task: %v", err)
+	}
+
+	// Step back across 20261223100000, 20261222100000, 20261221160000, and 20261221100000
+	// so we can verify migrating existing rows + child tables.
+	for _, label := range []string{"20261223100000", "20261222100000", "20261221160000", "20261221100000"} {
+		if ver, err := adapter.Migrations().Down(ctx); err != nil {
+			t.Fatalf("initial Down(%s): %v (ver=%d)", label, err, ver)
+		}
 	}
 
 	// Insert a question directly under the pre-20261221100000 schema plus a question_tasks link.
@@ -365,11 +366,10 @@ func TestSQLiteQuestionSubmittedMigrationAndLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("re-SubmitQuestion: %v", err)
 	}
-	if _, err := adapter.Migrations().Down(ctx); err != nil {
-		t.Fatalf("round-trip Down(20261221160000): %v", err)
-	}
-	if _, err := adapter.Migrations().Down(ctx); err != nil {
-		t.Fatalf("round-trip Down(20261221100000): %v", err)
+	for _, label := range []string{"20261223100000", "20261222100000", "20261221160000", "20261221100000"} {
+		if _, err := adapter.Migrations().Down(ctx); err != nil {
+			t.Fatalf("round-trip Down(%s): %v", label, err)
+		}
 	}
 	checkFKs("after Down")
 	var statusAfterDown string
@@ -498,6 +498,9 @@ func TestSQLiteClickUpMultiConnectionAndQuestionThreadsMigration(t *testing.T) {
 	// Soft-delete conn2 so unique index restoration in Down succeeds cleanly, then verify Down -> Up.
 	if _, err := writeDB.ExecContext(ctx, `UPDATE tracker_connections SET deleted_at = ? WHERE id = ?`, nowStr, conn2); err != nil {
 		t.Fatalf("soft-delete conn2: %v", err)
+	}
+	if _, err := adapter.Migrations().Down(ctx); err != nil {
+		t.Fatalf("Down(20261222100000): %v", err)
 	}
 	if _, err := adapter.Migrations().Down(ctx); err != nil {
 		t.Fatalf("Down(20261221160000): %v", err)

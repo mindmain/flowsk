@@ -676,3 +676,204 @@ func TestHandleSearch_QuestionsScopeAndAllMatches(t *testing.T) {
 		t.Fatalf("expected question matches in scope=all output, got %+v", resAll)
 	}
 }
+
+func TestBranchScoping_ExplicitAllBranchesResolverBaseAndHostPath(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	wsID := uuid.NewString()
+
+	t.Run("explicit branch and all_branches override default and resolver", func(t *testing.T) {
+		t.Parallel()
+		resolverCalls := 0
+		deps := &customSearchDeps{
+			fakeMCPDeps: &fakeMCPDeps{},
+			out:         mcp.SearchOutput{FormattedResults: "ok"},
+		}
+		srv := mcp.NewServer(mcp.Config{
+			Transport:          mcp.TransportStdio,
+			DefaultWorkspaceID: wsID,
+			DefaultProjectID:   "FLW",
+			DefaultActorID:     "agent-1",
+			DefaultBranch:      "feat/default",
+			BranchResolver: func(context.Context) string {
+				resolverCalls++
+				return "feat/resolved"
+			},
+		}, deps)
+
+		// DefaultBranch used when args omit branch.
+		if _, err := srv.HandleSearch(ctx, json.RawMessage(`{"query":"a"}`)); err != nil {
+			t.Fatalf("HandleSearch default err=%v", err)
+		}
+		if deps.lastIn.Branch != "feat/default" || deps.lastIn.AllBranches {
+			t.Fatalf("expected default branch feat/default, got %+v", deps.lastIn)
+		}
+		if _, err := srv.HandleExecute(ctx, json.RawMessage(`{"script":"return 1;"}`)); err != nil {
+			t.Fatalf("HandleExecute default err=%v", err)
+		}
+		if deps.lastExec.Branch != "feat/default" || deps.lastExec.AllBranches {
+			t.Fatalf("expected execute default branch feat/default, got %+v", deps.lastExec)
+		}
+		if _, err := srv.HandleDigest(ctx, json.RawMessage(`{"limit":5}`)); err != nil {
+			t.Fatalf("HandleDigest default err=%v", err)
+		}
+		if deps.lastDigest.Branch != "feat/default" || deps.lastDigest.AllBranches {
+			t.Fatalf("expected digest default branch feat/default, got %+v", deps.lastDigest)
+		}
+
+		// Explicit branch normalizes refs/heads/ prefix and overrides default.
+		if _, err := srv.HandleSearch(ctx, json.RawMessage(`{"branch":"refs/heads/feat/explicit"}`)); err != nil {
+			t.Fatalf("HandleSearch explicit err=%v", err)
+		}
+		if deps.lastIn.Branch != "feat/explicit" {
+			t.Fatalf("expected normalized branch feat/explicit, got %q", deps.lastIn.Branch)
+		}
+		if _, err := srv.HandleExecute(ctx, json.RawMessage(`{"branch":"feat/exec","script":"return 1;"}`)); err != nil {
+			t.Fatalf("HandleExecute explicit err=%v", err)
+		}
+		if deps.lastExec.Branch != "feat/exec" {
+			t.Fatalf("expected branch feat/exec, got %q", deps.lastExec.Branch)
+		}
+		if _, err := srv.HandleDigest(ctx, json.RawMessage(`{"branch":"feat/digest"}`)); err != nil {
+			t.Fatalf("HandleDigest explicit err=%v", err)
+		}
+		if deps.lastDigest.Branch != "feat/digest" {
+			t.Fatalf("expected branch feat/digest, got %q", deps.lastDigest.Branch)
+		}
+
+		// Explicit base branch overrides DefaultBranch to empty (show all).
+		if _, err := srv.HandleDigest(ctx, json.RawMessage(`{"branch":"main"}`)); err != nil {
+			t.Fatalf("HandleDigest main err=%v", err)
+		}
+		if deps.lastDigest.Branch != "" {
+			t.Fatalf("expected base branch main to clear filter, got %q", deps.lastDigest.Branch)
+		}
+
+		// all_branches=true clears filter across all three tools.
+		if _, err := srv.HandleSearch(ctx, json.RawMessage(`{"all_branches":true}`)); err != nil {
+			t.Fatalf("HandleSearch all_branches err=%v", err)
+		}
+		if deps.lastIn.Branch != "" || !deps.lastIn.AllBranches {
+			t.Fatalf("expected search all_branches=true and empty branch, got %+v", deps.lastIn)
+		}
+		if _, err := srv.HandleExecute(ctx, json.RawMessage(`{"all_branches":true,"script":"return 1;"}`)); err != nil {
+			t.Fatalf("HandleExecute all_branches err=%v", err)
+		}
+		if deps.lastExec.Branch != "" || !deps.lastExec.AllBranches {
+			t.Fatalf("expected execute all_branches=true and empty branch, got %+v", deps.lastExec)
+		}
+		if _, err := srv.HandleDigest(ctx, json.RawMessage(`{"all_branches":true}`)); err != nil {
+			t.Fatalf("HandleDigest all_branches err=%v", err)
+		}
+		if deps.lastDigest.Branch != "" || !deps.lastDigest.AllBranches {
+			t.Fatalf("expected digest all_branches=true and empty branch, got %+v", deps.lastDigest)
+		}
+		if resolverCalls != 0 {
+			t.Fatalf("expected BranchResolver not invoked when DefaultBranch/explicit/all_branches present, got %d", resolverCalls)
+		}
+	})
+
+	t.Run("dynamic BranchResolver and base branch show-all", func(t *testing.T) {
+		t.Parallel()
+		current := "feat/live-1"
+		deps := &customSearchDeps{
+			fakeMCPDeps: &fakeMCPDeps{},
+			out:         mcp.SearchOutput{FormattedResults: "ok"},
+		}
+		srv := mcp.NewServer(mcp.Config{
+			Transport:          mcp.TransportStdio,
+			DefaultWorkspaceID: wsID,
+			DefaultProjectID:   "FLW",
+			DefaultActorID:     "agent-1",
+			BranchResolver:     func(context.Context) string { return current },
+		}, deps)
+
+		if _, err := srv.HandleSearch(ctx, json.RawMessage(`{}`)); err != nil {
+			t.Fatalf("HandleSearch resolver err=%v", err)
+		}
+		if deps.lastIn.Branch != "feat/live-1" {
+			t.Fatalf("expected resolver branch feat/live-1, got %q", deps.lastIn.Branch)
+		}
+
+		current = "feat/live-2"
+		if _, err := srv.HandleDigest(ctx, json.RawMessage(`{}`)); err != nil {
+			t.Fatalf("HandleDigest resolver err=%v", err)
+		}
+		if deps.lastDigest.Branch != "feat/live-2" {
+			t.Fatalf("expected updated resolver branch feat/live-2, got %q", deps.lastDigest.Branch)
+		}
+
+		for _, base := range []string{"main", "master", "dev", "develop", "HEAD", "detached"} {
+			current = base
+			if _, err := srv.HandleExecute(ctx, json.RawMessage(`{"script":"return 1;"}`)); err != nil {
+				t.Fatalf("HandleExecute base %q err=%v", base, err)
+			}
+			if deps.lastExec.Branch != "" {
+				t.Fatalf("expected base branch %q to yield empty filter, got %q", base, deps.lastExec.Branch)
+			}
+		}
+	})
+
+	t.Run("host paths and invalid git refs rejected", func(t *testing.T) {
+		t.Parallel()
+		deps := &customSearchDeps{
+			fakeMCPDeps: &fakeMCPDeps{},
+			out:         mcp.SearchOutput{FormattedResults: "ok"},
+		}
+		srv := mcp.NewServer(mcp.Config{
+			Transport:          mcp.TransportStdio,
+			DefaultWorkspaceID: wsID,
+			DefaultProjectID:   "FLW",
+			DefaultActorID:     "agent-1",
+		}, deps)
+
+		badBranches := []string{
+			"/Users/alice/repo",
+			"~/repo",
+			"../escape",
+			"./local",
+			"file:///tmp/repo",
+			`C:\repo`,
+			"feat..bad",
+			"feat*glob",
+			"bad branch",
+		}
+		for _, bad := range badBranches {
+			encoded, _ := json.Marshal(bad)
+			if _, err := srv.HandleSearch(ctx, json.RawMessage(`{"branch":`+string(encoded)+`}`)); !errors.Is(err, mcp.ErrInvalidArguments) {
+				t.Fatalf("HandleSearch(%q) err=%v, want ErrInvalidArguments", bad, err)
+			}
+			if _, err := srv.HandleExecute(ctx, json.RawMessage(`{"branch":`+string(encoded)+`,"script":"return 1;"}`)); !errors.Is(err, mcp.ErrInvalidArguments) {
+				t.Fatalf("HandleExecute(%q) err=%v, want ErrInvalidArguments", bad, err)
+			}
+			if _, err := srv.HandleDigest(ctx, json.RawMessage(`{"branch":`+string(encoded)+`}`)); !errors.Is(err, mcp.ErrInvalidArguments) {
+				t.Fatalf("HandleDigest(%q) err=%v, want ErrInvalidArguments", bad, err)
+			}
+		}
+	})
+
+	t.Run("canonical tool schemas advertise branch and all_branches", func(t *testing.T) {
+		t.Parallel()
+		for _, tool := range mcp.CanonicalTools() {
+			if tool.Name == mcp.ToolNameLanguageGuide {
+				continue
+			}
+			var schema struct {
+				Properties map[string]any `json:"properties"`
+			}
+			if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+				t.Fatalf("unmarshal schema for %s: %v", tool.Name, err)
+			}
+			if _, ok := schema.Properties["branch"]; !ok {
+				t.Fatalf("tool %s schema missing 'branch' property", tool.Name)
+			}
+			if _, ok := schema.Properties["all_branches"]; !ok {
+				t.Fatalf("tool %s schema missing 'all_branches' property", tool.Name)
+			}
+			if !strings.Contains(strings.ToLower(tool.Description), "all_branches") {
+				t.Fatalf("tool %s description should mention all_branches: %q", tool.Name, tool.Description)
+			}
+		}
+	})
+}

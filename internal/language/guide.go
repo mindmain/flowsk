@@ -218,15 +218,17 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
 	"4. **External Tracker Sync (`externalId`)**: Link ClickUp, Linear, Jira, or GitHub tickets deterministically per project via `flowsk.tasks.upsertExternal`, `flowsk.tasks.getByExternal`, and `ext:<id>` search filters.\n\n" +
 	"---\n\n" +
 	"## 1. Search Qualifiers (`flowsk_search` / `flowsk search`)\n" +
-	"- **State filters**: `state:done`, `state:in_progress`, `state:todo`, `state:review`, `state:blocked`, `state:archived`, `status:open|submitted|answered|dismissed`, `is:open`, `is:submitted`, `is:done`, `is:claimed`, `is:unclaimed`, `is:blocked`, `is:archived`, `is:md`\n" +
-	"- **Metadata**: `#tag` / `label:rpc`, `@actor` / `assignee:claude`, `obj:v1`, `parent:FLW-1`, `task:FLW-1`, `ext:CU-869abc`, `prio:urgent|high|medium|low`\n" +
-	"- **Entity scope**: `type:questions` (`scope=\"questions\"` checks open, submitted & answered clarification questions via FTS5/GIN), `type:tasks`, `type:goals`, `type:sdk`\n\n" +
+	"- **State filters**: `state:done`, `state:in_progress`, `state:todo`, `state:review`, `state:blocked`, `state:archived`, `status:open|submitted|answered|dismissed`, `is:open`, `is:submitted`, `is:done`, `is:claimed`, `is:unclaimed`, `is:blocked`, `is:archived`, `is:md`, `is:unbranched`\n" +
+	"- **Metadata**: `#tag` / `label:rpc`, `@actor` / `assignee:claude`, `obj:v1`, `parent:FLW-1`, `task:FLW-1`, `ext:CU-869abc`, `branch:<name>` / `branch:all` / `branch:*` / `branch:none`, `prio:urgent|high|medium|low`\n" +
+	"- **Entity scope**: `type:questions` (`scope=\"questions\"` checks open, submitted & answered clarification questions via FTS5/GIN), `type:tasks`, `type:goals`, `type:sdk`\n" +
+	"- **Branch Isolation**: On feature branches (non-base branches; base branches are `main`, `master`, `dev`, `develop`), reads default to strict branch isolation and writes auto-tag `gitBranch` unless overridden with `branch: null` or `allBranches: true` (`branch:all`). Question deduplication always searches project-wide.\n\n" +
 	"---\n\n" +
 	"## 2. JavaScript SDK Syntax & Verbs (`flowsk_execute` / `flowsk code`)\n\n" +
 	"```ts\n" +
 	`declare const flowsk: {
+  branch(): string;
   search(query: string): { tasks: Task[]; goals: Goal[]; questions?: Question[] };
-  board(opts?: { includeCompleted?: boolean; objective?: string; project?: string }): Board;
+  board(opts?: { includeCompleted?: boolean; objective?: string; project?: string; branch?: string; allBranches?: boolean }): Board;
   projects: {
     list(): Project[];
     get(slugOrKey?: string): Project;
@@ -241,7 +243,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
     bundle(slugOrKeyOrOpts?: string | { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }, opts?: { includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): ProjectBundle;
   };
   goals: { // alias: flowsk.objectives
-    list(filter?: string): Goal[];
+    list(filter?: string | { status?: string; kind?: string; branch?: string; allBranches?: boolean }): Goal[];
     get(slugOrId: string, opts?: { project?: string }): Goal;
     bundle(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): GoalBundle;
     getDoc(slugOrId: string, opts?: { project?: string; includeDone?: boolean; includeProjectDoc?: boolean; includeComments?: boolean; includeQuestions?: boolean }): GoalBundle;
@@ -252,6 +254,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       status?: "planned" | "active" | "at_risk";
       slug?: string;
       summary?: string;
+      branch?: string | null;
       priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low";
       targetDate?: string; // YYYY-MM-DD or RFC3339
       successCriteria?: string[];
@@ -261,17 +264,19 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       kind?: "goal" | "milestone" | "cycle";
       status?: "planned" | "active" | "at_risk" | "achieved" | "dropped";
       summary?: string;
+      branch?: string | null;
       priority?: number | string;
       targetDate?: string | null; // "" or null clears targetDate
       successCriteria?: string[];
     }): Goal;
     close(slugOrId: string, note?: string): Goal;
+    markPlanCompleted(slugOrId: string, note?: string | { note?: string; project?: string }): Goal; // alias: completePlan
   };
   tasks: {
-    list(filter?: string | { state?: string; tag?: string; objective?: string; externalId?: string; actor?: string; blocked?: boolean; limit?: number }): Task[];
+    list(filter?: string | { state?: string; tag?: string; objective?: string; externalId?: string; actor?: string; blocked?: boolean; branch?: string; allBranches?: boolean; limit?: number }): Task[];
     search(query: string): Task[];
-    ready(limit?: number): Task[];
-    next(opts?: { claim?: boolean; ttlSeconds?: number }): TaskDetail | null;
+    ready(limitOrOpts?: number | { limit?: number; branch?: string; allBranches?: boolean }): Task[];
+    next(opts?: { claim?: boolean; ttlSeconds?: number; branch?: string; allBranches?: boolean }): TaskDetail | null;
     get(keyOrId: string): TaskDetail;
     getByExternal(externalId: string, project?: string): TaskDetail | null;
     create(in: {
@@ -284,6 +289,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       kind?: "epic" | "feature" | "bug" | "chore" | "research";
       description?: string;
       markdown?: string; // Extended .md specification saved in ~/.flowsk/tasks/
+      branch?: string | null;
       priority?: number | "urgent" | "high" | "medium" | "low";
       state?: string;
       objective?: string;
@@ -303,6 +309,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       title: string;
       description?: string;
       markdown?: string;
+      branch?: string | null;
       priority?: number | "urgent" | "high" | "medium" | "low";
       state?: string;
       objective?: string;
@@ -311,7 +318,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       dependsOn?: string[];
       acceptance?: string | string[];
     }): TaskDetail;
-    update(keyOrId: string, patch: { title?: string; kind?: string; externalId?: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; acknowledgeExternalDrift?: boolean; description?: string; markdown?: string; objective?: string; parent?: string; priority?: number | string; tags?: string[]; acceptance?: string | string[] }): TaskDetail;
+    update(keyOrId: string, patch: { title?: string; kind?: string; externalId?: string; externalProvider?: string; externalUrl?: string; externalStatus?: string; acknowledgeExternalDrift?: boolean; description?: string; markdown?: string; branch?: string | null; objective?: string; parent?: string; priority?: number | string; tags?: string[]; acceptance?: string | string[] }): TaskDetail;
     claim(keyOrId: string, ttlSeconds?: number): TaskDetail;
     release(keyOrId: string, opts?: { state?: string; note?: string }): TaskDetail;
     move(keyOrId: string, state: string, note?: string): TaskDetail;
@@ -335,6 +342,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       objective?: string;
       task?: string;
       tasks?: string[]; // Attach multiple tasks to one shared question
+      branch?: string | null;
       force?: boolean; // Bypass soft duplicate check only when truly distinct
     }): Question;
     create(in: {
@@ -348,6 +356,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       objective?: string;
       task?: string;
       tasks?: string[];
+      branch?: string | null;
       force?: boolean;
     }): Question;
     search(query: string, opts?: {
@@ -355,6 +364,8 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       objective?: string;
       task?: string;
       status?: "open" | "submitted" | "answered" | "dismissed";
+      branch?: string;
+      allBranches?: boolean;
       limit?: number;
     }): Question[];
     get(idOrKey: string): Question;
@@ -363,6 +374,8 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       objective?: string;
       task?: string;
       status?: "open" | "submitted" | "answered" | "dismissed";
+      branch?: string;
+      allBranches?: boolean;
       query?: string;
       limit?: number;
     }): Question[];
@@ -375,6 +388,7 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
       tasks?: string[];
       addTasks?: string[];
       removeTasks?: string[];
+      branch?: string | null; // "" or null clears branch
       mode?: "text" | "single_select" | "multi_select";
       options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>;
       allowCustom?: boolean;
@@ -391,6 +405,11 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
     status(opts?: { provider?: "clickup"; project?: string }): { provider: string; connection: TrackerConnection | null; bindings: TrackerProjectBinding[] };
     sync(opts?: { provider?: "clickup"; project?: string; bindingId?: string; dryRun?: boolean }): { provider: string; summary: TrackerSyncRunSummary; bindings: TrackerSyncRunSummary[] };
   };
+  webhooks: { // read-only; zero signingToken exposure and zero outbound HTTP egress
+    events(): WebhookEventDescriptor[];
+    list(opts?: string | { project?: string }): ProjectWebhook[];
+    deliveries(opts?: { project?: string; webhookId?: string; limit?: number }): WebhookDelivery[];
+  };
   snapshots: {
     create(label?: string): Snapshot;
     list(): Snapshot[];
@@ -399,9 +418,9 @@ const DefaultLanguageGuideMarkdown = "# Flowsk Cloudflare Code Mode — JavaScri
     prune(keepLatest?: number): { kept: number; removed: number; dryRun: boolean };
   };
 };
-// Task & TaskDetail expose externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, externalUpstreamDrifted, markdown (when hasMarkdownDoc is true), questions (linked non-dismissed Question[] on TaskDetail), and lastSignalAt.
+// Task & TaskDetail expose gitBranch, externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, externalUpstreamDrifted, markdown (when hasMarkdownDoc is true), questions (linked non-dismissed Question[] on TaskDetail), and lastSignalAt.
 // TrackerConnection returns redacted metadata only (hasApiToken, apiTokenHint) and NEVER exposes raw API tokens; outer dry_run: true forces flowsk.integrations.sync({ dryRun: true }).
-// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "submitted" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, submittedAt, submittedNote, externalProvider, externalTaskId, externalCommentId, externalCommentUrl, externalReplies (read-only synced thread replies: {id, authorId, authorName, body, createdAt, isSelf}[]), externalLastSyncedAt, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
+// Goal exposes gitBranch; Question exposes gitBranch alongside id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "submitted" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, submittedAt, submittedNote, externalProvider, externalTaskId, externalCommentId, externalCommentUrl, externalReplies (read-only synced thread replies: {id, authorId, authorName, body, createdAt, isSelf}[]), externalLastSyncedAt, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
 // Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).` + "\n```\n\n---\n\n## 3. Multi-Step Atomic JavaScript Recipes & Examples\n\n### Plan a Goal with Self-Contained Task `.md` Specifications (`flowsk-plan`)\n```js\nconst goal = flowsk.goals.create({\n  title: \"Ship Storage & MCP v1\",\n  slug: \"storage-mcp-v1\",\n  priority: \"urgent\",\n  targetDate: \"2026-12-31\",\n  successCriteria: [\"Zero lock contention under -race\", \"Cross-tenant isolation verified\"]\n});\nconst t1 = flowsk.tasks.create({\n  title: \"Implement SQLite WAL pool & Goose runner\",\n  objective: goal.slug,\n  priority: \"urgent\",\n  tags: [\"db\", \"golang\"],\n  markdown: \"# SQLite WAL & Goose\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/sqlite/...`\"\n});\nconst t2 = flowsk.tasks.create({\n  title: \"Add cross-tenant isolation integration tests\",\n  objective: goal.slug,\n  priority: \"high\",\n  dependsOn: [t1.key],\n  markdown: \"# Cross-Tenant Isolation Tests\\n\\n## Target Files & Symbols\\n- `internal/adapter/db/sqlite/adapter_test.go`\\n\\n## Verification\\n- `go test -race ./internal/adapter/db/...`\"\n});\nreturn flowsk.goals.bundle(goal.slug).markdown;\n```\n\n### Validate Goal Blueprint, Claim Ready Task & Complete (`flowsk-dev`)\n```js\n// 1. Download composed Goal blueprint (charter + criteria + DAG + all task .md specs) before coding:\nconst blueprint = flowsk.goals.bundle(\"storage-mcp-v1\");\n// 2. Claim ready task (returns TaskDetail with inline `markdown`):\nconst active = flowsk.tasks.claim(\"FLW-1\", 1800);\nreturn { blueprintMarkdown: blueprint.markdown, taskSpec: active.markdown };\n```\n\n### Search-Before-Ask, Link & Structured Option Questions (`flowsk.questions.*`)\n```js\n// 1. ALWAYS search project-wide questions (open + answered) before asking:\nconst existing = flowsk.questions.search(\"refresh token grace\");\nif (existing.length > 0) {\n  // Reuse open question by attaching this task instead of creating a duplicate:\n  return flowsk.questions.linkTask(existing[0].key, \"FLW-2\");\n}\n// 2. Ask ONE compact decision with option box (zero preambles):\nconst q = flowsk.questions.ask({\n  title: \"Refresh token rotation grace window?\",\n  mode: \"single_select\",\n  options: [\n    { id: \"60s\", label: \"60s grace window\", description: \"Handles parallel tabs\", recommended: true },\n    { id: \"immediate\", label: \"Immediate expiry\", description: \"Strictest revocation\" }\n  ],\n  objective: \"storage-mcp-v1\",\n  tasks: [\"FLW-1\", \"FLW-2\"],\n  priority: \"urgent\"\n});\nreturn flowsk.questions.answer(q.key, { selected: \"60s\" });\n```\n"
 
 var defaultExamples = []Example{

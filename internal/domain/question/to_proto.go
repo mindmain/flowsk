@@ -123,6 +123,7 @@ func (q *Question) ToProto() *flowsk_question_pb.Question {
 		ExternalCommentUrl:   q.ExternalCommentURL,
 		ExternalReplies:      extReplies,
 		ExternalLastSyncedAt: timePtrToProto(q.ExternalLastSyncedAt),
+		GitBranch:            q.GitBranch,
 		CreatedAt:            timeToProto(q.CreatedAt),
 		UpdatedAt:            timeToProto(q.UpdatedAt),
 	}

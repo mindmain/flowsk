@@ -147,6 +147,8 @@ message Question {
   repeated QuestionExternalReply external_replies = 29 [(buf.validate.field).repeated.max_items = 200];
   // Optional UTC timestamp when replies for this external comment were last synchronized.
   google.protobuf.Timestamp external_last_synced_at = 30;
+  // Optional logical Git branch name associated with this question (empty inherits linked objective/task branch).
+  string git_branch = 31 [(buf.validate.field).string.max_len = 255];
 }
 
 // QuestionService manages open questions, answers, dismissals, and reopenings
@@ -237,6 +239,8 @@ message CreateQuestionRequest {
   optional bool allow_custom_answer = 12;
   // When true, bypasses the soft server-side deduplication check against similar open/answered questions.
   bool force = 13;
+  // Optional logical Git branch name associating this question with a branch or worktree.
+  string git_branch = 14 [(buf.validate.field).string.max_len = 255];
 }
 
 // CreateQuestionResponse wraps the newly opened Question.
@@ -284,6 +288,8 @@ message ListQuestionsRequest {
   }];
   // Opaque pagination cursor from a previous ListQuestionsResponse.
   string page_token = 9 [(buf.validate.field).string.max_len = 512];
+  // Optional logical Git branch filter matching direct or objective/task-inherited branch ("none" returns unassigned).
+  optional string git_branch_filter = 10 [(buf.validate.field).string.max_len = 255];
 }
 
 // ListQuestionsResponse contains a paginated list of matching Questions.
@@ -338,6 +344,10 @@ message UpdateQuestionRequest {
   bool replace_options = 17;
   // Optional updated flag controlling whether custom notes/answers are permitted.
   optional bool allow_custom_answer = 18;
+  // Optional updated logical Git branch name.
+  optional string git_branch = 19 [(buf.validate.field).string.max_len = 255];
+  // When true, clears git_branch back to empty (inheriting linked objective/task branch or unassigned).
+  bool clear_git_branch = 20;
 }
 
 // UpdateQuestionResponse wraps the updated Question entity.

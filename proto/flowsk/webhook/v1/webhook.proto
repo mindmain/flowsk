@@ -1,0 +1,380 @@
+// Package flowsk.webhook.v1 defines per-project outbound HTTP POST webhook
+// configuration, visible project security token management, event catalog
+// discovery, delivery history inspection, and retry contracts over Buf Connect.
+//
+// Internal Tool Security Note:
+//   - Unlike external third-party tracker credentials, each project's webhook
+//     signing_token is intentionally returned in clear text on
+//     ProjectWebhookConfig so internal operators can view, copy, and configure
+//     downstream automation listeners.
+syntax = "proto3";
+
+package flowsk.webhook.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/mindmain/flowsk/gen/go/flowsk/webhook/v1;flowsk_webhook_pb";
+
+// WebhookDeliveryStatus represents the execution lifecycle state of one
+// outbound HTTP POST webhook delivery attempt record.
+enum WebhookDeliveryStatus {
+  // Default unspecified delivery status; unused in persisted states.
+  WEBHOOK_DELIVERY_STATUS_UNSPECIFIED = 0;
+  // Delivery is queued and waiting for its next_attempt_at dispatch window.
+  WEBHOOK_DELIVERY_STATUS_PENDING = 1;
+  // Delivery is actively leased by a dispatcher worker performing HTTP I/O.
+  WEBHOOK_DELIVERY_STATUS_DELIVERING = 2;
+  // Delivery completed successfully with an HTTP 2xx response.
+  WEBHOOK_DELIVERY_STATUS_SUCCEEDED = 3;
+  // Delivery exhausted retry attempts or hit a permanent non-retryable failure.
+  WEBHOOK_DELIVERY_STATUS_FAILED = 4;
+}
+
+// ProjectWebhookConfig holds the per-project shared security token attached to
+// every outbound webhook HTTP POST (`X-Flowsk-Token` and `X-Flowsk-Signature-256`).
+message ProjectWebhookConfig {
+  // Owning logical project UUID.
+  string project_id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning tenant workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Shared project webhook security token intentionally visible for internal listener setup.
+  string signing_token = 3 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 256
+  }];
+  // UTC timestamp when the configuration row was created.
+  google.protobuf.Timestamp created_at = 4;
+  // UTC timestamp when the token or configuration was last updated.
+  google.protobuf.Timestamp updated_at = 5;
+}
+
+// WebhookEventDescriptor documents one subscribable outbound webhook event type
+// rendered in the Settings UI and CLI catalog.
+message WebhookEventDescriptor {
+  // Canonical event identifier (for example, "*", "plan.completed", "question.all_answered").
+  string event_type = 1;
+  // Grouping category ("automation", "goals", "questions", "tasks", or "project").
+  string category = 2;
+  // Short operator-facing display label.
+  string label = 3;
+  // Concise description explaining when this event fires.
+  string description = 4;
+  // Marks primary workflow automation triggers highlighted at the top of the UI picker.
+  bool featured = 5;
+}
+
+// ProjectWebhook represents one configured outbound HTTP POST subscription for a project.
+message ProjectWebhook {
+  // Unique webhook subscription UUID.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning tenant workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Owning logical project UUID.
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Operator-friendly webhook label shown in Settings and CLI tables.
+  string name = 4 [(buf.validate.field).string.max_len = 120];
+  // Destination HTTP or HTTPS endpoint receiving POST JSON payloads.
+  string target_url = 5 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 2048
+  }];
+  // Subscribed event types (or ["*"] for all application events in the project).
+  repeated string events = 6;
+  // Whether this webhook actively receives dispatched events.
+  bool enabled = 7;
+  // Outcome summary of the latest delivery attempt ("idle", "ok", or "failed").
+  string last_delivery_status = 8;
+  // HTTP status code recorded by the latest completed delivery attempt (0 if none/network error).
+  int32 last_http_status = 9;
+  // UTC timestamp of the most recent delivery attempt completion, if any.
+  google.protobuf.Timestamp last_delivered_at = 10;
+  // Truncated diagnostic error string from the latest failed delivery, if any.
+  string last_error = 11;
+  // UTC creation timestamp.
+  google.protobuf.Timestamp created_at = 12;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+// WebhookDelivery records one persisted outbound webhook event delivery attempt log.
+message WebhookDelivery {
+  // Unique delivery UUID also emitted in the `X-Flowsk-Delivery` request header.
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  // Owning tenant workspace UUID.
+  string workspace_id = 2 [(buf.validate.field).string.uuid = true];
+  // Owning logical project UUID.
+  string project_id = 3 [(buf.validate.field).string.uuid = true];
+  // Parent webhook subscription UUID.
+  string webhook_id = 4 [(buf.validate.field).string.uuid = true];
+  // Emitted event identifier (for example, "question.all_answered" or "webhook.test").
+  string event_type = 5;
+  // Optional domain resource type associated with the event (for example, "question", "objective").
+  string resource_type = 6;
+  // Optional domain resource identifier associated with the event.
+  string resource_id = 7;
+  // Snapshot of the target HTTP(S) URL used for this delivery.
+  string target_url = 8;
+  // Canonical serialized UTF-8 JSON payload body sent in the HTTP POST request.
+  string payload_json = 9;
+  // Current delivery lifecycle state.
+  WebhookDeliveryStatus status = 10;
+  // Number of HTTP dispatch attempts executed so far.
+  int32 attempt_count = 11;
+  // Maximum retry attempts configured for this delivery.
+  int32 max_attempts = 12;
+  // Scheduled UTC timestamp for the next delivery attempt while pending.
+  google.protobuf.Timestamp next_attempt_at = 13;
+  // HTTP response status code returned by the listener (0 for network errors or pending).
+  int32 http_status = 14;
+  // Truncated UTF-8 safe excerpt of the listener response body.
+  string response_excerpt = 15;
+  // Concise error message captured when delivery failed.
+  string error_message = 16;
+  // Round-trip duration of the latest HTTP request in milliseconds.
+  int64 duration_ms = 17;
+  // UTC creation timestamp when the event entered the outbox.
+  google.protobuf.Timestamp created_at = 18;
+  // UTC last modification timestamp.
+  google.protobuf.Timestamp updated_at = 19;
+  // UTC timestamp when delivery succeeded or terminated, if completed.
+  google.protobuf.Timestamp delivered_at = 20;
+}
+
+// WebhookService manages per-project outbound HTTP POST webhooks, visible project
+// security tokens, event discovery, synthetic tests, delivery logs, and retries.
+service WebhookService {
+  // GetProjectWebhookConfig returns (creating lazily if missing) the shared
+  // signing token configuration for a project.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc GetProjectWebhookConfig(GetProjectWebhookConfigRequest) returns (GetProjectWebhookConfigResponse);
+
+  // RotateProjectWebhookToken replaces a project's shared signing token with a
+  // newly minted cryptographically random token and returns the updated config.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc RotateProjectWebhookToken(RotateProjectWebhookTokenRequest) returns (RotateProjectWebhookTokenResponse);
+
+  // ListWebhookEventCatalog returns the ordered catalog of supported outbound webhook events.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
+  rpc ListWebhookEventCatalog(ListWebhookEventCatalogRequest) returns (ListWebhookEventCatalogResponse);
+
+  // ListWebhooks lists active webhook subscriptions for a workspace or a single project.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
+  rpc ListWebhooks(ListWebhooksRequest) returns (ListWebhooksResponse);
+
+  // CreateWebhook validates and creates a new outbound webhook subscription for a project,
+  // lazily initializing the project signing token configuration if absent.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc CreateWebhook(CreateWebhookRequest) returns (CreateWebhookResponse);
+
+  // UpdateWebhook modifies mutable attributes (name, URL, events, enabled) of a webhook.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc UpdateWebhook(UpdateWebhookRequest) returns (UpdateWebhookResponse);
+
+  // DeleteWebhook soft-deletes an active project webhook subscription.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc DeleteWebhook(DeleteWebhookRequest) returns (DeleteWebhookResponse);
+
+  // TestWebhook synchronously sends a synthetic `webhook.test` POST payload signed
+  // with the project token, logs the delivery result, and updates webhook status.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND.
+  rpc TestWebhook(TestWebhookRequest) returns (TestWebhookResponse);
+
+  // ListWebhookDeliveries returns recent delivery attempts for a project (optionally
+  // filtered to a single webhook subscription), ordered newest-first.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED.
+  rpc ListWebhookDeliveries(ListWebhookDeliveriesRequest) returns (ListWebhookDeliveriesResponse);
+
+  // RetryWebhookDelivery resets a failed delivery record back to pending status
+  // and signals the dispatcher for immediate re-delivery.
+  // Authorization: requires authenticated actor belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION.
+  rpc RetryWebhookDelivery(RetryWebhookDeliveryRequest) returns (RetryWebhookDeliveryResponse);
+}
+
+// GetProjectWebhookConfigRequest identifies the project whose webhook config is requested.
+message GetProjectWebhookConfigRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target logical project UUID.
+  string project_id = 2 [(buf.validate.field).string.uuid = true];
+}
+
+// GetProjectWebhookConfigResponse returns the project's shared webhook security config.
+message GetProjectWebhookConfigResponse {
+  // Active project webhook token configuration.
+  ProjectWebhookConfig config = 1;
+}
+
+// RotateProjectWebhookTokenRequest identifies the project whose signing token will be rotated.
+message RotateProjectWebhookTokenRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target logical project UUID.
+  string project_id = 2 [(buf.validate.field).string.uuid = true];
+}
+
+// RotateProjectWebhookTokenResponse returns the newly rotated project webhook config.
+message RotateProjectWebhookTokenResponse {
+  // Updated project webhook token configuration carrying the newly minted token.
+  ProjectWebhookConfig config = 1;
+}
+
+// ListWebhookEventCatalogRequest requests the catalog of supported webhook event descriptors.
+message ListWebhookEventCatalogRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+}
+
+// ListWebhookEventCatalogResponse returns the ordered list of subscribable webhook events.
+message ListWebhookEventCatalogResponse {
+  // All supported outbound webhook event descriptors.
+  repeated WebhookEventDescriptor events = 1;
+}
+
+// ListWebhooksRequest lists active webhook subscriptions scoped to a workspace or project.
+message ListWebhooksRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Optional logical project UUID filter; omit to list across all projects in workspace_id.
+  optional string project_id = 2 [(buf.validate.field).string.uuid = true];
+}
+
+// ListWebhooksResponse returns matching active webhook subscriptions.
+message ListWebhooksResponse {
+  // Matching project webhook subscriptions ordered deterministically.
+  repeated ProjectWebhook webhooks = 1;
+}
+
+// CreateWebhookRequest supplies parameters for creating a new project webhook subscription.
+message CreateWebhookRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target logical project UUID.
+  string project_id = 2 [(buf.validate.field).string.uuid = true];
+  // Operator-friendly label for the webhook subscription.
+  string name = 3 [(buf.validate.field).string.max_len = 120];
+  // Destination HTTP or HTTPS endpoint URL receiving POST JSON payloads.
+  string target_url = 4 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 2048
+  }];
+  // One or more event identifiers (or ["*"] for all application events).
+  repeated string events = 5 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 64
+  }];
+  // Whether the newly created webhook starts enabled.
+  bool enabled = 6;
+}
+
+// CreateWebhookResponse returns the created webhook alongside its project token config.
+message CreateWebhookResponse {
+  // Newly persisted project webhook subscription.
+  ProjectWebhook webhook = 1;
+  // Shared project webhook token configuration (auto-created if previously missing).
+  ProjectWebhookConfig config = 2;
+}
+
+// UpdateWebhookRequest applies partial updates to an existing project webhook subscription.
+message UpdateWebhookRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target webhook subscription UUID to update.
+  string webhook_id = 2 [(buf.validate.field).string.uuid = true];
+  // Optional replacement display name.
+  optional string name = 3 [(buf.validate.field).string.max_len = 120];
+  // Optional replacement target HTTP/HTTPS URL.
+  optional string target_url = 4 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 2048
+  }];
+  // Replacement event subscription list (applied only when replace_events is true).
+  repeated string events = 5 [(buf.validate.field).repeated.max_items = 64];
+  // When true, replaces the webhook's subscribed events list with `events`.
+  bool replace_events = 6;
+  // Optional toggle enabling or pausing outbound deliveries for this webhook.
+  optional bool enabled = 7;
+}
+
+// UpdateWebhookResponse returns the updated project webhook subscription.
+message UpdateWebhookResponse {
+  // Persisted webhook reflecting the applied updates.
+  ProjectWebhook webhook = 1;
+}
+
+// DeleteWebhookRequest soft-deletes a project webhook subscription.
+message DeleteWebhookRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target webhook subscription UUID to soft-delete.
+  string webhook_id = 2 [(buf.validate.field).string.uuid = true];
+}
+
+// DeleteWebhookResponse confirms soft deletion of a project webhook subscription.
+message DeleteWebhookResponse {
+  // UUID of the deleted webhook subscription.
+  string deleted_webhook_id = 1 [(buf.validate.field).string.uuid = true];
+  // UTC timestamp when deletion completed.
+  google.protobuf.Timestamp deleted_at = 2;
+}
+
+// TestWebhookRequest triggers an immediate synthetic `webhook.test` POST delivery.
+message TestWebhookRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target webhook subscription UUID to test.
+  string webhook_id = 2 [(buf.validate.field).string.uuid = true];
+}
+
+// TestWebhookResponse returns the recorded delivery attempt and updated webhook health state.
+message TestWebhookResponse {
+  // Recorded synthetic delivery attempt.
+  WebhookDelivery delivery = 1;
+  // Updated webhook reflecting the test delivery outcome.
+  ProjectWebhook webhook = 2;
+}
+
+// ListWebhookDeliveriesRequest lists recent outbound delivery records for a project.
+message ListWebhookDeliveriesRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target logical project UUID.
+  string project_id = 2 [(buf.validate.field).string.uuid = true];
+  // Optional webhook UUID filter narrowing history to a single endpoint.
+  optional string webhook_id = 3 [(buf.validate.field).string.uuid = true];
+  // Maximum number of delivery records to return (0 uses server default, max 100).
+  int32 limit = 4 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 100
+  }];
+}
+
+// ListWebhookDeliveriesResponse returns recent delivery attempts ordered newest-first.
+message ListWebhookDeliveriesResponse {
+  // Recent delivery log entries matching the request filters.
+  repeated WebhookDelivery deliveries = 1;
+}
+
+// RetryWebhookDeliveryRequest re-queues a failed webhook delivery for immediate dispatch.
+message RetryWebhookDeliveryRequest {
+  // Owning tenant workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Target failed webhook delivery UUID to retry.
+  string delivery_id = 2 [(buf.validate.field).string.uuid = true];
+}
+
+// RetryWebhookDeliveryResponse returns the reset pending delivery record.
+message RetryWebhookDeliveryResponse {
+  // Updated delivery record re-queued with status PENDING.
+  WebhookDelivery delivery = 1;
+}

@@ -357,8 +357,10 @@ type Task struct {
 	ExternalContentHash string `protobuf:"bytes,35,opt,name=external_content_hash,json=externalContentHash,proto3" json:"external_content_hash,omitempty"`
 	// True when upstream title or description changed after import while preserving local Flowsk prose.
 	ExternalUpstreamDrifted bool `protobuf:"varint,36,opt,name=external_upstream_drifted,json=externalUpstreamDrifted,proto3" json:"external_upstream_drifted,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Optional logical Git branch name associated with this task (empty inherits objective branch or unassigned).
+	GitBranch     string `protobuf:"bytes,37,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Task) Reset() {
@@ -643,6 +645,13 @@ func (x *Task) GetExternalUpstreamDrifted() bool {
 	return false
 }
 
+func (x *Task) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
+}
+
 // TaskRelation represents a directed dependency or semantic edge between two tasks
 // inside the same workspace.
 type TaskRelation struct {
@@ -886,7 +895,9 @@ type CompactTaskSummary struct {
 	// Optional external tracker identifier (e.g., "CU-869abc" or "LIN-142").
 	ExternalId string `protobuf:"bytes,13,opt,name=external_id,json=externalId,proto3" json:"external_id,omitempty"`
 	// Optional UTC timestamp of the most recent agent/CLI/MCP activity signal on this task (unset when NULL).
-	LastSignalAt  *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=last_signal_at,json=lastSignalAt,proto3" json:"last_signal_at,omitempty"`
+	LastSignalAt *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=last_signal_at,json=lastSignalAt,proto3" json:"last_signal_at,omitempty"`
+	// Effective logical Git branch name (task branch or inherited objective branch).
+	GitBranch     string `protobuf:"bytes,15,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1017,6 +1028,13 @@ func (x *CompactTaskSummary) GetLastSignalAt() *timestamppb.Timestamp {
 		return x.LastSignalAt
 	}
 	return nil
+}
+
+func (x *CompactTaskSummary) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
 }
 
 // StateCategoryCount pairs a canonical WorkflowStateCategory with the number of
@@ -1231,7 +1249,9 @@ type CreateTaskRequest struct {
 	// Optional external tracker ID (e.g. ClickUp, Linear, Jira), enforced unique per (project_id, external_id).
 	ExternalId string `protobuf:"bytes,16,opt,name=external_id,json=externalId,proto3" json:"external_id,omitempty"`
 	// Optional freeform classification tags to attach on creation.
-	Tags          []string `protobuf:"bytes,17,rep,name=tags,proto3" json:"tags,omitempty"`
+	Tags []string `protobuf:"bytes,17,rep,name=tags,proto3" json:"tags,omitempty"`
+	// Optional logical Git branch name associating this task with a branch or worktree.
+	GitBranch     string `protobuf:"bytes,18,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1383,6 +1403,13 @@ func (x *CreateTaskRequest) GetTags() []string {
 		return x.Tags
 	}
 	return nil
+}
+
+func (x *CreateTaskRequest) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
 }
 
 // CreateTaskResponse wraps the newly created Task.
@@ -1706,8 +1733,10 @@ type ListTasksRequest struct {
 	PageToken string `protobuf:"bytes,16,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	// Optional exact filter matching tasks carrying the given external_id.
 	ExternalIdFilter *string `protobuf:"bytes,17,opt,name=external_id_filter,json=externalIdFilter,proto3,oneof" json:"external_id_filter,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Optional logical Git branch filter applying objective->task inheritance ("none" returns unassigned).
+	GitBranchFilter *string `protobuf:"bytes,18,opt,name=git_branch_filter,json=gitBranchFilter,proto3,oneof" json:"git_branch_filter,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ListTasksRequest) Reset() {
@@ -1859,6 +1888,13 @@ func (x *ListTasksRequest) GetExternalIdFilter() string {
 	return ""
 }
 
+func (x *ListTasksRequest) GetGitBranchFilter() string {
+	if x != nil && x.GitBranchFilter != nil {
+		return *x.GitBranchFilter
+	}
+	return ""
+}
+
 // ListTasksResponse contains a paginated list of matching tasks.
 type ListTasksResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1971,8 +2007,12 @@ type UpdateTaskRequest struct {
 	ExternalStatus *string `protobuf:"bytes,26,opt,name=external_status,json=externalStatus,proto3,oneof" json:"external_status,omitempty"`
 	// When true, acknowledges upstream prose changes and clears external_upstream_drifted to false.
 	AcknowledgeExternalDrift bool `protobuf:"varint,27,opt,name=acknowledge_external_drift,json=acknowledgeExternalDrift,proto3" json:"acknowledge_external_drift,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Optional updated logical Git branch name.
+	GitBranch *string `protobuf:"bytes,28,opt,name=git_branch,json=gitBranch,proto3,oneof" json:"git_branch,omitempty"`
+	// When true, clears git_branch back to empty (inheriting linked objective branch or unassigned).
+	ClearGitBranch bool `protobuf:"varint,29,opt,name=clear_git_branch,json=clearGitBranch,proto3" json:"clear_git_branch,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *UpdateTaskRequest) Reset() {
@@ -2190,6 +2230,20 @@ func (x *UpdateTaskRequest) GetExternalStatus() string {
 func (x *UpdateTaskRequest) GetAcknowledgeExternalDrift() bool {
 	if x != nil {
 		return x.AcknowledgeExternalDrift
+	}
+	return false
+}
+
+func (x *UpdateTaskRequest) GetGitBranch() string {
+	if x != nil && x.GitBranch != nil {
+		return *x.GitBranch
+	}
+	return ""
+}
+
+func (x *UpdateTaskRequest) GetClearGitBranch() bool {
+	if x != nil {
+		return x.ClearGitBranch
 	}
 	return false
 }
@@ -3164,8 +3218,10 @@ type GetAgentWorkQueueRequest struct {
 	MaxItems int32 `protobuf:"varint,5,opt,name=max_items,json=maxItems,proto3" json:"max_items,omitempty"`
 	// When true, also returns compact summaries of tasks currently claimed by actor_id.
 	IncludeClaimedByCaller bool `protobuf:"varint,6,opt,name=include_claimed_by_caller,json=includeClaimedByCaller,proto3" json:"include_claimed_by_caller,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// Optional logical Git branch filter applying objective->task inheritance ("none" returns unassigned).
+	GitBranchFilter *string `protobuf:"bytes,7,opt,name=git_branch_filter,json=gitBranchFilter,proto3,oneof" json:"git_branch_filter,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *GetAgentWorkQueueRequest) Reset() {
@@ -3240,6 +3296,13 @@ func (x *GetAgentWorkQueueRequest) GetIncludeClaimedByCaller() bool {
 	return false
 }
 
+func (x *GetAgentWorkQueueRequest) GetGitBranchFilter() string {
+	if x != nil && x.GitBranchFilter != nil {
+		return *x.GitBranchFilter
+	}
+	return ""
+}
+
 // GetAgentWorkQueueResponse delivers compact task summaries ready for execution.
 type GetAgentWorkQueueResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -3303,9 +3366,11 @@ type GetProjectDigestRequest struct {
 	// Authenticated caller actor UUID.
 	ActorId string `protobuf:"bytes,2,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
 	// Target project UUID to summarize.
-	ProjectId     string `protobuf:"bytes,3,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ProjectId string `protobuf:"bytes,3,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
+	// Optional logical Git branch filter narrowing the digest snapshot to one feature branch.
+	GitBranchFilter *string `protobuf:"bytes,4,opt,name=git_branch_filter,json=gitBranchFilter,proto3,oneof" json:"git_branch_filter,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *GetProjectDigestRequest) Reset() {
@@ -3355,6 +3420,13 @@ func (x *GetProjectDigestRequest) GetActorId() string {
 func (x *GetProjectDigestRequest) GetProjectId() string {
 	if x != nil {
 		return x.ProjectId
+	}
+	return ""
+}
+
+func (x *GetProjectDigestRequest) GetGitBranchFilter() string {
+	if x != nil && x.GitBranchFilter != nil {
+		return *x.GitBranchFilter
 	}
 	return ""
 }
@@ -4434,7 +4506,7 @@ var File_flowsk_task_v1_task_proto protoreflect.FileDescriptor
 
 const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\n" +
-	"\x19flowsk/task/v1/task.proto\x12\x0eflowsk.task.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fflowsk/project/v1/project.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x81\x10\n" +
+	"\x19flowsk/task/v1/task.proto\x12\x0eflowsk.task.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fflowsk/project/v1/project.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xaa\x10\n" +
 	"\x04Task\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -4482,7 +4554,9 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\x13external_updated_at\x18! \x01(\v2\x1a.google.protobuf.TimestampR\x11externalUpdatedAt\x12@\n" +
 	"\x0elast_synced_at\x18\" \x01(\v2\x1a.google.protobuf.TimestampR\flastSyncedAt\x12<\n" +
 	"\x15external_content_hash\x18# \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x13externalContentHash\x12:\n" +
-	"\x19external_upstream_drifted\x18$ \x01(\bR\x17externalUpstreamDriftedB\x0f\n" +
+	"\x19external_upstream_drifted\x18$ \x01(\bR\x17externalUpstreamDrifted\x12'\n" +
+	"\n" +
+	"git_branch\x18% \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x0f\n" +
 	"\r_objective_idB\x11\n" +
 	"\x0f_parent_task_idB\x14\n" +
 	"\x12_assignee_actor_idB\x16\n" +
@@ -4509,7 +4583,7 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\x8d\x06\n" +
+	"updated_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\xb6\x06\n" +
 	"\x12CompactTaskSummary\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12)\n" +
 	"\n" +
@@ -4530,7 +4604,9 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\x10has_markdown_doc\x18\f \x01(\bR\x0ehasMarkdownDoc\x12)\n" +
 	"\vexternal_id\x18\r \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\n" +
 	"externalId\x12@\n" +
-	"\x0elast_signal_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\flastSignalAtB\x16\n" +
+	"\x0elast_signal_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\flastSignalAt\x12'\n" +
+	"\n" +
+	"git_branch\x18\x0f \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x16\n" +
 	"\x14_claimed_by_actor_idB\x0f\n" +
 	"\r_objective_id\"\x83\x01\n" +
 	"\x12StateCategoryCount\x12N\n" +
@@ -4547,7 +4623,7 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\x0factive_blockers\x18\x06 \x03(\v2\".flowsk.task.v1.CompactTaskSummaryR\x0eactiveBlockers\x12e\n" +
 	"\x1dunclaimed_high_priority_tasks\x18\a \x03(\v2\".flowsk.task.v1.CompactTaskSummaryR\x1aunclaimedHighPriorityTasks\x127\n" +
 	"\x13active_agent_claims\x18\b \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\x11activeAgentClaims\x12=\n" +
-	"\fgenerated_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\vgeneratedAt\"\xa1\a\n" +
+	"\fgenerated_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\vgeneratedAt\"\xca\a\n" +
 	"\x11CreateTaskRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12'\n" +
@@ -4570,7 +4646,9 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\x06due_at\x18\x0f \x01(\v2\x1a.google.protobuf.TimestampR\x05dueAt\x12)\n" +
 	"\vexternal_id\x18\x10 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\n" +
 	"externalId\x12\"\n" +
-	"\x04tags\x18\x11 \x03(\tB\x0e\xbaH\v\x92\x01\b\"\x06r\x04\x10\x01\x18@R\x04tagsB\x14\n" +
+	"\x04tags\x18\x11 \x03(\tB\x0e\xbaH\v\x92\x01\b\"\x06r\x04\x10\x01\x18@R\x04tags\x12'\n" +
+	"\n" +
+	"git_branch\x18\x12 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\tgitBranchB\x14\n" +
 	"\x12_workflow_state_idB\x0f\n" +
 	"\r_objective_idB\x11\n" +
 	"\x0f_parent_task_idB\x14\n" +
@@ -4592,7 +4670,7 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"identifier\"\x83\x01\n" +
 	"\x1bGetTaskByIdentifierResponse\x12(\n" +
 	"\x04task\x18\x01 \x01(\v2\x14.flowsk.task.v1.TaskR\x04task\x12:\n" +
-	"\trelations\x18\x02 \x03(\v2\x1c.flowsk.task.v1.TaskRelationR\trelations\"\xd3\b\n" +
+	"\trelations\x18\x02 \x03(\v2\x1c.flowsk.task.v1.TaskRelationR\trelations\"\xa4\t\n" +
 	"\x10ListTasksRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12,\n" +
@@ -4615,7 +4693,8 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\xbaH\a\x1a\x05\x18\xc8\x01(\x00R\bpageSize\x12'\n" +
 	"\n" +
 	"page_token\x18\x10 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x04R\tpageToken\x12;\n" +
-	"\x12external_id_filter\x18\x11 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\aR\x10externalIdFilter\x88\x01\x01B\r\n" +
+	"\x12external_id_filter\x18\x11 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\aR\x10externalIdFilter\x88\x01\x01\x129\n" +
+	"\x11git_branch_filter\x18\x12 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\bR\x0fgitBranchFilter\x88\x01\x01B\r\n" +
 	"\v_project_idB\x0f\n" +
 	"\r_objective_idB\x11\n" +
 	"\x0f_parent_task_idB\x14\n" +
@@ -4623,10 +4702,11 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\x12_assignee_actor_idB\x16\n" +
 	"\x14_claimed_by_actor_idB\v\n" +
 	"\t_label_idB\x15\n" +
-	"\x13_external_id_filter\"g\n" +
+	"\x13_external_id_filterB\x14\n" +
+	"\x12_git_branch_filter\"g\n" +
 	"\x11ListTasksResponse\x12*\n" +
 	"\x05tasks\x18\x01 \x03(\v2\x14.flowsk.task.v1.TaskR\x05tasks\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xeb\v\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xd2\f\n" +
 	"\x11UpdateTaskRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12!\n" +
@@ -4660,7 +4740,10 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\fexternal_url\x18\x19 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x10H\tR\vexternalUrl\x88\x01\x01\x126\n" +
 	"\x0fexternal_status\x18\x1a \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01H\n" +
 	"R\x0eexternalStatus\x88\x01\x01\x12<\n" +
-	"\x1aacknowledge_external_drift\x18\x1b \x01(\bR\x18acknowledgeExternalDriftB\b\n" +
+	"\x1aacknowledge_external_drift\x18\x1b \x01(\bR\x18acknowledgeExternalDrift\x12,\n" +
+	"\n" +
+	"git_branch\x18\x1c \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\vR\tgitBranch\x88\x01\x01\x12(\n" +
+	"\x10clear_git_branch\x18\x1d \x01(\bR\x0eclearGitBranchB\b\n" +
 	"\x06_titleB\x0e\n" +
 	"\f_descriptionB\x16\n" +
 	"\x14_acceptance_criteriaB\x0f\n" +
@@ -4671,7 +4754,8 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"\f_external_idB\x14\n" +
 	"\x12_external_providerB\x0f\n" +
 	"\r_external_urlB\x12\n" +
-	"\x10_external_status\">\n" +
+	"\x10_external_statusB\r\n" +
+	"\v_git_branch\">\n" +
 	"\x12UpdateTaskResponse\x12(\n" +
 	"\x04task\x18\x01 \x01(\v2\x14.flowsk.task.v1.TaskR\x04task\"\x9f\x02\n" +
 	"\x1aTransitionTaskStateRequest\x12+\n" +
@@ -4736,7 +4820,7 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"page_token\x18\x06 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x04R\tpageToken\"{\n" +
 	"\x18ListTaskCommentsResponse\x127\n" +
 	"\bcomments\x18\x01 \x03(\v2\x1b.flowsk.task.v1.TaskCommentR\bcomments\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xcf\x02\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xa0\x03\n" +
 	"\x18GetAgentWorkQueueRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12,\n" +
@@ -4744,18 +4828,22 @@ const file_flowsk_task_v1_task_proto_rawDesc = "" +
 	"project_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\tprojectId\x88\x01\x01\x120\n" +
 	"\fobjective_id\x18\x04 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x01R\vobjectiveId\x88\x01\x01\x12&\n" +
 	"\tmax_items\x18\x05 \x01(\x05B\t\xbaH\x06\x1a\x04\x18d(\x00R\bmaxItems\x129\n" +
-	"\x19include_claimed_by_caller\x18\x06 \x01(\bR\x16includeClaimedByCallerB\r\n" +
+	"\x19include_claimed_by_caller\x18\x06 \x01(\bR\x16includeClaimedByCaller\x129\n" +
+	"\x11git_branch_filter\x18\a \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\x02R\x0fgitBranchFilter\x88\x01\x01B\r\n" +
 	"\v_project_idB\x0f\n" +
-	"\r_objective_id\"\xb0\x01\n" +
+	"\r_objective_idB\x14\n" +
+	"\x12_git_branch_filter\"\xb0\x01\n" +
 	"\x19GetAgentWorkQueueResponse\x12C\n" +
 	"\vready_tasks\x18\x01 \x03(\v2\".flowsk.task.v1.CompactTaskSummaryR\n" +
 	"readyTasks\x12N\n" +
-	"\x11claimed_by_caller\x18\x02 \x03(\v2\".flowsk.task.v1.CompactTaskSummaryR\x0fclaimedByCaller\"\x94\x01\n" +
+	"\x11claimed_by_caller\x18\x02 \x03(\v2\".flowsk.task.v1.CompactTaskSummaryR\x0fclaimedByCaller\"\xe5\x01\n" +
 	"\x17GetProjectDigestRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12'\n" +
 	"\n" +
-	"project_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tprojectId\"Q\n" +
+	"project_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\tprojectId\x129\n" +
+	"\x11git_branch_filter\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\x00R\x0fgitBranchFilter\x88\x01\x01B\x14\n" +
+	"\x12_git_branch_filter\"Q\n" +
 	"\x18GetProjectDigestResponse\x125\n" +
 	"\x06digest\x18\x01 \x01(\v2\x1d.flowsk.task.v1.ProjectDigestR\x06digest\"\x88\x01\n" +
 	"\x11DeleteTaskRequest\x12+\n" +
@@ -5074,6 +5162,7 @@ func file_flowsk_task_v1_task_proto_init() {
 	file_flowsk_task_v1_task_proto_msgTypes[12].OneofWrappers = []any{}
 	file_flowsk_task_v1_task_proto_msgTypes[14].OneofWrappers = []any{}
 	file_flowsk_task_v1_task_proto_msgTypes[30].OneofWrappers = []any{}
+	file_flowsk_task_v1_task_proto_msgTypes[32].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

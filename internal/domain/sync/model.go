@@ -398,6 +398,8 @@ type ObjectiveRow struct {
 	StartsAt *time.Time
 	// TargetDate is the optional target completion date.
 	TargetDate *time.Time
+	// GitBranch is the optional logical Git branch name associated with this objective.
+	GitBranch string
 	// CreatedByActorID is the optional creator actor row UUID.
 	CreatedByActorID *uuid.UUID
 	// CreatedAt is the UTC creation timestamp.
@@ -470,6 +472,8 @@ type TaskRow struct {
 	ExternalContentHash *string
 	// ExternalUpstreamDrifted marks whether upstream content drifted since import.
 	ExternalUpstreamDrifted bool
+	// GitBranch is the optional logical Git branch name associated with this task.
+	GitBranch string
 	// CreatedAt is the UTC creation timestamp.
 	CreatedAt time.Time
 	// UpdatedAt is the UTC modification timestamp.
@@ -588,6 +592,8 @@ type QuestionRow struct {
 	ExternalRepliesJSON string
 	// ExternalLastSyncedAt holds the optional UTC timestamp of the last reply sync.
 	ExternalLastSyncedAt *time.Time
+	// GitBranch is the optional logical Git branch name associated with this question.
+	GitBranch string
 	// CreatedAt is the UTC creation timestamp.
 	CreatedAt time.Time
 	// UpdatedAt is the UTC modification timestamp.
@@ -1144,6 +1150,7 @@ type canonicalObjective struct {
 	Status            string  `json:"status"`
 	StartsAt          *string `json:"starts_at"`
 	TargetDate        *string `json:"target_date"`
+	GitBranch         string  `json:"git_branch"`
 	CreatedByActorID  *string `json:"created_by_actor_id"`
 	CreatedAt         string  `json:"created_at"`
 	UpdatedAt         string  `json:"updated_at"`
@@ -1181,6 +1188,7 @@ type canonicalTask struct {
 	LastSyncedAt            *string `json:"last_synced_at"`
 	ExternalContentHash     *string `json:"external_content_hash"`
 	ExternalUpstreamDrifted bool    `json:"external_upstream_drifted"`
+	GitBranch               string  `json:"git_branch"`
 	CreatedAt               string  `json:"created_at"`
 	UpdatedAt          string  `json:"updated_at"`
 	DeletedAt          *string `json:"deleted_at"`
@@ -1244,6 +1252,7 @@ type canonicalQuestion struct {
 	ExternalCommentURL   string  `json:"external_comment_url"`
 	ExternalRepliesJSON  string  `json:"external_replies_json"`
 	ExternalLastSyncedAt *string `json:"external_last_synced_at"`
+	GitBranch            string  `json:"git_branch"`
 	CreatedAt            string  `json:"created_at"`
 	UpdatedAt         string  `json:"updated_at"`
 	DeletedAt         *string `json:"deleted_at"`
@@ -1429,6 +1438,7 @@ func toCanonicalObjective(r ObjectiveRow) canonicalObjective {
 		Status:            r.Status,
 		StartsAt:          FormatCanonicalTimePtr(r.StartsAt),
 		TargetDate:        FormatCanonicalTimePtr(r.TargetDate),
+		GitBranch:         r.GitBranch,
 		CreatedByActorID:  formatUUIDPtr(r.CreatedByActorID),
 		CreatedAt:         FormatCanonicalTime(r.CreatedAt),
 		UpdatedAt:         FormatCanonicalTime(r.UpdatedAt),
@@ -1468,6 +1478,7 @@ func toCanonicalTask(r TaskRow) canonicalTask {
 		LastSyncedAt:            FormatCanonicalTimePtr(r.LastSyncedAt),
 		ExternalContentHash:     cloneStringPtr(r.ExternalContentHash),
 		ExternalUpstreamDrifted: r.ExternalUpstreamDrifted,
+		GitBranch:               r.GitBranch,
 		CreatedAt:               FormatCanonicalTime(r.CreatedAt),
 		UpdatedAt:          FormatCanonicalTime(r.UpdatedAt),
 		DeletedAt:          FormatCanonicalTimePtr(r.DeletedAt),
@@ -1539,6 +1550,7 @@ func toCanonicalQuestion(r QuestionRow) canonicalQuestion {
 		ExternalCommentURL:    r.ExternalCommentURL,
 		ExternalRepliesJSON:   canonicalizeSyncJSONArray(r.ExternalRepliesJSON),
 		ExternalLastSyncedAt:  FormatCanonicalTimePtr(r.ExternalLastSyncedAt),
+		GitBranch:             r.GitBranch,
 		CreatedAt:             FormatCanonicalTime(r.CreatedAt),
 		UpdatedAt:             FormatCanonicalTime(r.UpdatedAt),
 		DeletedAt:             FormatCanonicalTimePtr(r.DeletedAt),

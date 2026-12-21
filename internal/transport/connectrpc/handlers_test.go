@@ -32,6 +32,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
@@ -459,6 +460,7 @@ func (s *fakeObjectiveService) CreateObjective(ctx context.Context, in objective
 		Status:          st,
 		PriorityRank:    in.PriorityRank,
 		TargetDate:      in.TargetDate,
+		GitBranch:       strings.TrimSpace(in.GitBranch),
 		CreatedBy:       id.ActorID,
 		CreatedAt:       now,
 		UpdatedAt:       now,
@@ -511,6 +513,12 @@ func (s *fakeObjectiveService) ListObjectives(ctx context.Context, filter object
 		if filter.Status != nil && o.Status != *filter.Status {
 			continue
 		}
+		if filter.UnbranchedOnly && o.GitBranch != "" {
+			continue
+		}
+		if eff := gitref.EffectiveFilter(filter.GitBranch); !filter.UnbranchedOnly && eff != "" && o.GitBranch != eff {
+			continue
+		}
 		out = append(out, o.Clone())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
@@ -554,6 +562,9 @@ func (s *fakeObjectiveService) UpdateObjective(ctx context.Context, in objective
 			o.TargetDate = &cp
 		}
 	}
+	if in.GitBranch != nil {
+		o.GitBranch = strings.TrimSpace(*in.GitBranch)
+	}
 	o.UpdatedAt = time.Now().UTC()
 	s.objectives[o.ID] = o
 	return o.Clone(), nil
@@ -573,6 +584,27 @@ func (s *fakeObjectiveService) DeleteObjective(ctx context.Context, workspaceID,
 	return nil
 }
 
+func (s *fakeObjectiveService) CompletePlan(ctx context.Context, in objective.CompletePlanInput) (objective.Objective, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
+		return objective.Objective{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.objectives[in.ObjectiveID]
+	if !ok || o.WorkspaceID != in.WorkspaceID {
+		return objective.Objective{}, errs.New(errs.ErrNotFound, "fakeObjectiveService.CompletePlan", "objective not found")
+	}
+	if o.Status == objective.StatusAchieved || o.Status == objective.StatusDropped {
+		return objective.Objective{}, errs.New(errs.ErrPreconditionFailed, "fakeObjectiveService.CompletePlan", "cannot mark plan completed for a closed objective")
+	}
+	if o.Status == objective.StatusDraft {
+		o.Status = objective.StatusActive
+	}
+	o.UpdatedAt = time.Now().UTC()
+	s.objectives[o.ID] = o
+	return o.Clone(), nil
+}
+
 // fakeTaskService is a thread-safe in-memory double of task.Service.
 type fakeTaskService struct {
 	mu              sync.RWMutex
@@ -581,6 +613,7 @@ type fakeTaskService struct {
 	relations       map[uuid.UUID]task.TaskRelation
 	comments        map[uuid.UUID][]task.TaskComment
 	docs            map[uuid.UUID]string
+	objSvc          *fakeObjectiveService
 	lastReleaseTask task.ReleaseTaskInput
 }
 
@@ -629,6 +662,7 @@ func (s *fakeTaskService) CreateTask(ctx context.Context, in task.CreateTaskInpu
 		Priority:           in.Priority,
 		AssigneeActorID:    in.AssigneeActorID,
 		Tags:               append([]string(nil), in.Tags...),
+		GitBranch:          strings.TrimSpace(in.GitBranch),
 		Version:            1,
 		CreatedBy:          id.ActorID,
 		CreatedAt:          now,
@@ -753,6 +787,9 @@ func (s *fakeTaskService) UpdateTask(ctx context.Context, in task.UpdateTaskInpu
 	}
 	if in.AcknowledgeExternalDrift {
 		t.ExternalUpstreamDrifted = false
+	}
+	if in.GitBranch != nil {
+		t.GitBranch = strings.TrimSpace(*in.GitBranch)
 	}
 	t.UpdatedAt = time.Now().UTC()
 	s.tasks[t.ID] = t
@@ -888,12 +925,25 @@ func (s *fakeTaskService) ReleaseTask(ctx context.Context, in task.ReleaseTaskIn
 	return nil
 }
 
+func (s *fakeTaskService) effectiveBranchLocked(t task.Task) string {
+	objBranch := ""
+	if s.objSvc != nil && t.ObjectiveID != nil && *t.ObjectiveID != uuid.Nil {
+		s.objSvc.mu.RLock()
+		if obj, ok := s.objSvc.objectives[*t.ObjectiveID]; ok {
+			objBranch = obj.GitBranch
+		}
+		s.objSvc.mu.RUnlock()
+	}
+	return gitref.EffectiveTaskBranch(t.GitBranch, objBranch)
+}
+
 func (s *fakeTaskService) PollWorkQueue(ctx context.Context, filter task.AgentWorkQueueFilter) ([]task.CompactTaskSummary, error) {
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, filter.WorkspaceID); err != nil {
 		return nil, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	effFilter := gitref.EffectiveFilter(filter.GitBranch)
 	var out []task.CompactTaskSummary
 	for _, t := range s.tasks {
 		if t.WorkspaceID != filter.WorkspaceID {
@@ -903,6 +953,13 @@ func (s *fakeTaskService) PollWorkQueue(ctx context.Context, filter task.AgentWo
 			continue
 		}
 		if filter.ExternalID != "" && t.ExternalID != filter.ExternalID {
+			continue
+		}
+		effTaskBranch := s.effectiveBranchLocked(t)
+		if filter.UnbranchedOnly && effTaskBranch != "" {
+			continue
+		}
+		if !filter.UnbranchedOnly && effFilter != "" && effTaskBranch != effFilter {
 			continue
 		}
 		if filter.OnlyUnclaimed && t.ActiveLease != nil {
@@ -938,6 +995,7 @@ func (s *fakeTaskService) PollWorkQueue(ctx context.Context, filter task.AgentWo
 			HolderHandle:   holder,
 			LeaseExpiresAt: expires,
 			HasMarkdownDoc: t.HasMarkdownDoc,
+			GitBranch:      effTaskBranch,
 			UpdatedAt:      t.UpdatedAt,
 		})
 	}
@@ -948,25 +1006,31 @@ func (s *fakeTaskService) PollWorkQueue(ctx context.Context, filter task.AgentWo
 	return out, nil
 }
 
-func (s *fakeTaskService) GetProjectDigest(ctx context.Context, workspaceID, projectID uuid.UUID, _ task.DigestOptions) (task.ProjectDigest, error) {
+func (s *fakeTaskService) GetProjectDigest(ctx context.Context, workspaceID, projectID uuid.UUID, opts task.DigestOptions) (task.ProjectDigest, error) {
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
 		return task.ProjectDigest{}, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	effBranch := gitref.EffectiveFilter(opts.GitBranch)
 	counts := make(map[task.Status]int32)
 	var ready []task.CompactTaskSummary
 	for _, t := range s.tasks {
 		if t.WorkspaceID == workspaceID && t.ProjectID == projectID {
+			effTaskBranch := s.effectiveBranchLocked(t)
+			if effBranch != "" && effTaskBranch != effBranch {
+				continue
+			}
 			counts[t.Status]++
 			if t.Status == task.StatusReady && t.ActiveLease == nil {
 				ready = append(ready, task.CompactTaskSummary{
-					ID:       t.ID,
-					Key:      t.Key,
-					Kind:     t.Kind,
-					Title:    t.Title,
-					Status:   t.Status,
-					Priority: t.Priority,
+					ID:        t.ID,
+					Key:       t.Key,
+					Kind:      t.Kind,
+					Title:     t.Title,
+					Status:    t.Status,
+					Priority:  t.Priority,
+					GitBranch: effTaskBranch,
 				})
 			}
 		}
@@ -976,6 +1040,7 @@ func (s *fakeTaskService) GetProjectDigest(ctx context.Context, workspaceID, pro
 		ProjectID:        projectID,
 		ProjectSlug:      "core",
 		ProjectKeyPrefix: "FLW",
+		GitBranch:        effBranch,
 		GeneratedAt:      time.Now().UTC(),
 		CountsByStatus:   counts,
 		ReadyQueue:       ready,
@@ -1146,12 +1211,18 @@ func (s *fakeTaskService) PruneOrphans(ctx context.Context, workspaceID uuid.UUI
 }
 
 // fakeCodeExecutor is a deterministic double of languagehandler.CodeExecutor.
-type fakeCodeExecutor struct{}
+type fakeCodeExecutor struct {
+	mu        sync.Mutex
+	lastInput codemode.ExecuteInput
+}
 
 func (e *fakeCodeExecutor) Execute(ctx context.Context, in codemode.ExecuteInput) (codemode.ExecuteOutput, error) {
 	if _, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID); err != nil {
 		return codemode.ExecuteOutput{}, err
 	}
+	e.mu.Lock()
+	e.lastInput = in
+	e.mu.Unlock()
 	if strings.Contains(in.Script, "flowsk.board()") {
 		return codemode.ExecuteOutput{
 			Committed: false,
@@ -1305,6 +1376,7 @@ func (s *fakeQuestionService) CreateQuestion(ctx context.Context, in question.Cr
 		AnswerMode:        mode,
 		Options:           append([]question.Option(nil), in.Options...),
 		AllowCustomAnswer: allowCustom,
+		GitBranch:         strings.TrimSpace(in.GitBranch),
 		AskedByActorID:    id.ActorID,
 		CreatedAt:         now,
 		UpdatedAt:         now,
@@ -1363,6 +1435,12 @@ func (s *fakeQuestionService) ListQuestions(ctx context.Context, filter question
 			continue
 		}
 		if filter.Status != nil && q.Status != *filter.Status {
+			continue
+		}
+		if filter.UnbranchedOnly && q.GitBranch != "" {
+			continue
+		}
+		if eff := gitref.EffectiveFilter(filter.GitBranch); !filter.UnbranchedOnly && eff != "" && q.GitBranch != eff {
 			continue
 		}
 		if search != "" {
@@ -1482,6 +1560,9 @@ func (s *fakeQuestionService) UpdateQuestion(ctx context.Context, in question.Up
 	}
 	if in.AllowCustomAnswer != nil {
 		q.AllowCustomAnswer = *in.AllowCustomAnswer
+	}
+	if in.GitBranch != nil {
+		q.GitBranch = strings.TrimSpace(*in.GitBranch)
 	}
 	q.UpdatedAt = time.Now().UTC()
 	s.questions[q.ID] = q
@@ -3308,5 +3389,304 @@ func TestQuestionServiceHandler_V2ModesMultiTaskAndDedup(t *testing.T) {
 		Note:        "already answered",
 	}), wsID, actorID, "rpc-agent")); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("SubmitQuestion on ANSWERED code = %v, want FailedPrecondition", connect.CodeOf(err))
+	}
+}
+
+func TestBranchScopedRPC_RoundTripAndValidation(t *testing.T) {
+	t.Parallel()
+	wsID := uuid.New()
+	actorID := uuid.New()
+	projectID := uuid.New()
+
+	objSvc := newFakeObjectiveService()
+	taskSvc := newFakeTaskService()
+	taskSvc.objSvc = objSvc
+	qSvc := newFakeQuestionService()
+	exec := &fakeCodeExecutor{}
+
+	svcs := &fakeServiceContainer{
+		objSvc:  objSvc,
+		taskSvc: taskSvc,
+		qSvc:    qSvc,
+		exec:    exec,
+	}
+	mux := connectrpc.NewMux(
+		connectrpc.HandlerSet{
+			Objective: objectivehandler.New(nil, svcs),
+			Task:      taskhandler.New(nil, svcs),
+			Question:  questionhandler.New(nil, svcs),
+			Language:  languagehandler.New(nil, svcs),
+		},
+		connect.WithInterceptors(connectrpc.NewAuthContextInterceptor(nil)),
+	)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	objClient := flowsk_objective_pbconnect.NewObjectiveServiceClient(srv.Client(), srv.URL)
+	taskClient := flowsk_task_pbconnect.NewTaskServiceClient(srv.Client(), srv.URL)
+	qClient := flowsk_question_pbconnect.NewQuestionServiceClient(srv.Client(), srv.URL)
+	langClient := flowsk_language_pbconnect.NewLanguageServiceClient(srv.Client(), srv.URL)
+	ctx := context.Background()
+
+	strPtr := func(s string) *string { return &s }
+
+	// 1. Objectives: create, filter (branch/none/unassigned/all/*/main), update, conflict, clear.
+	objAResp, err := objClient.CreateObjective(ctx, attachAuth(connect.NewRequest(&flowsk_objective_pb.CreateObjectiveRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Kind:        flowsk_objective_pb.ObjectiveKind_OBJECTIVE_KIND_GOAL,
+		Title:       "Alpha Goal",
+		GitBranch:   "feat/alpha",
+	}), wsID, actorID, "agent-1"))
+	if err != nil || objAResp.Msg.GetObjective().GetGitBranch() != "feat/alpha" {
+		t.Fatalf("CreateObjective(feat/alpha): err=%v obj=%+v", err, objAResp)
+	}
+	objAID := objAResp.Msg.GetObjective().GetId()
+
+	if _, err := objClient.CreateObjective(ctx, attachAuth(connect.NewRequest(&flowsk_objective_pb.CreateObjectiveRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Kind:        flowsk_objective_pb.ObjectiveKind_OBJECTIVE_KIND_GOAL,
+		Title:       "Unbranched Goal",
+	}), wsID, actorID, "agent-1")); err != nil {
+		t.Fatalf("CreateObjective(unbranched): %v", err)
+	}
+
+	for _, tc := range []struct {
+		filter string
+		want   int
+	}{
+		{"feat/alpha", 1},
+		{"none", 1},
+		{"unassigned", 1},
+		{"all", 2},
+		{"*", 2},
+		{"main", 2},
+	} {
+		listResp, lErr := objClient.ListObjectives(ctx, attachAuth(connect.NewRequest(&flowsk_objective_pb.ListObjectivesRequest{
+			WorkspaceId:     wsID.String(),
+			ActorId:         actorID.String(),
+			GitBranchFilter: strPtr(tc.filter),
+		}), wsID, actorID, "agent-1"))
+		if lErr != nil || len(listResp.Msg.GetObjectives()) != tc.want {
+			t.Fatalf("ListObjectives(%q) len=%d err=%v, want %d", tc.filter, len(listResp.Msg.GetObjectives()), lErr, tc.want)
+		}
+	}
+
+	if _, err := objClient.UpdateObjective(ctx, attachAuth(connect.NewRequest(&flowsk_objective_pb.UpdateObjectiveRequest{
+		WorkspaceId:    wsID.String(),
+		ActorId:        actorID.String(),
+		ObjectiveId:    objAID,
+		GitBranch:      strPtr("feat/conflict"),
+		ClearGitBranch: true,
+	}), wsID, actorID, "agent-1")); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("UpdateObjective conflicting git_branch code=%v, want InvalidArgument", connect.CodeOf(err))
+	}
+
+	objUpd, err := objClient.UpdateObjective(ctx, attachAuth(connect.NewRequest(&flowsk_objective_pb.UpdateObjectiveRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ObjectiveId: objAID,
+		GitBranch:   strPtr("feat/alpha-v2"),
+	}), wsID, actorID, "agent-1"))
+	if err != nil || objUpd.Msg.GetObjective().GetGitBranch() != "feat/alpha-v2" {
+		t.Fatalf("UpdateObjective replace git_branch: err=%v obj=%+v", err, objUpd)
+	}
+
+	// 2. Tasks: explicit + inherited branch filtering on ListTasks, GetAgentWorkQueue, GetProjectDigest.
+	tInherited, err := taskClient.CreateTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.CreateTaskRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		ObjectiveId: strPtr(objAID),
+		Title:       "Inherited branch task",
+	}), wsID, actorID, "agent-1"))
+	if err != nil {
+		t.Fatalf("CreateTask inherited: %v", err)
+	}
+	tExplicit, err := taskClient.CreateTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.CreateTaskRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Explicit branch task",
+		GitBranch:   "feat/beta",
+	}), wsID, actorID, "agent-1"))
+	if err != nil || tExplicit.Msg.GetTask().GetGitBranch() != "feat/beta" {
+		t.Fatalf("CreateTask explicit: err=%v task=%+v", err, tExplicit)
+	}
+	if _, err := taskClient.CreateTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.CreateTaskRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Unbranched task",
+	}), wsID, actorID, "agent-1")); err != nil {
+		t.Fatalf("CreateTask unbranched: %v", err)
+	}
+
+	listAlpha, err := taskClient.ListTasks(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.ListTasksRequest{
+		WorkspaceId:     wsID.String(),
+		ActorId:         actorID.String(),
+		GitBranchFilter: strPtr("feat/alpha-v2"),
+	}), wsID, actorID, "agent-1"))
+	if err != nil || len(listAlpha.Msg.GetTasks()) != 1 || listAlpha.Msg.GetTasks()[0].GetId() != tInherited.Msg.GetTask().GetId() {
+		t.Fatalf("ListTasks(feat/alpha-v2): err=%v tasks=%+v", err, listAlpha.Msg.GetTasks())
+	}
+	listNone, err := taskClient.ListTasks(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.ListTasksRequest{
+		WorkspaceId:     wsID.String(),
+		ActorId:         actorID.String(),
+		GitBranchFilter: strPtr("none"),
+	}), wsID, actorID, "agent-1"))
+	if err != nil || len(listNone.Msg.GetTasks()) != 1 || listNone.Msg.GetTasks()[0].GetTitle() != "Unbranched task" {
+		t.Fatalf("ListTasks(none): err=%v tasks=%+v", err, listNone.Msg.GetTasks())
+	}
+
+	// Claim tExplicit on feat/beta to verify GetAgentWorkQueue filters both ready and claimed_by_caller.
+	if _, err := taskClient.ClaimTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.ClaimTaskRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		TaskId:      tExplicit.Msg.GetTask().GetId(),
+	}), wsID, actorID, "agent-1")); err != nil {
+		t.Fatalf("ClaimTask explicit: %v", err)
+	}
+	qAlpha, err := taskClient.GetAgentWorkQueue(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.GetAgentWorkQueueRequest{
+		WorkspaceId:            wsID.String(),
+		ActorId:                actorID.String(),
+		IncludeClaimedByCaller: true,
+		GitBranchFilter:        strPtr("feat/alpha-v2"),
+	}), wsID, actorID, "agent-1"))
+	if err != nil || len(qAlpha.Msg.GetReadyTasks()) != 1 || len(qAlpha.Msg.GetClaimedByCaller()) != 0 {
+		t.Fatalf("GetAgentWorkQueue(feat/alpha-v2): err=%v ready=%d claimed=%d", err, len(qAlpha.Msg.GetReadyTasks()), len(qAlpha.Msg.GetClaimedByCaller()))
+	}
+	qBeta, err := taskClient.GetAgentWorkQueue(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.GetAgentWorkQueueRequest{
+		WorkspaceId:            wsID.String(),
+		ActorId:                actorID.String(),
+		IncludeClaimedByCaller: true,
+		GitBranchFilter:        strPtr("feat/beta"),
+	}), wsID, actorID, "agent-1"))
+	if err != nil || len(qBeta.Msg.GetReadyTasks()) != 0 || len(qBeta.Msg.GetClaimedByCaller()) != 1 {
+		t.Fatalf("GetAgentWorkQueue(feat/beta): err=%v ready=%d claimed=%d", err, len(qBeta.Msg.GetReadyTasks()), len(qBeta.Msg.GetClaimedByCaller()))
+	}
+
+	digestBeta, err := taskClient.GetProjectDigest(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.GetProjectDigestRequest{
+		WorkspaceId:     wsID.String(),
+		ActorId:         actorID.String(),
+		ProjectId:       projectID.String(),
+		GitBranchFilter: strPtr("feat/beta"),
+	}), wsID, actorID, "agent-1"))
+	if err != nil || digestBeta.Msg.GetDigest().GetTotalTasks() != 1 {
+		t.Fatalf("GetProjectDigest(feat/beta): err=%v total=%d", err, digestBeta.Msg.GetDigest().GetTotalTasks())
+	}
+	if _, err := taskClient.GetProjectDigest(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.GetProjectDigestRequest{
+		WorkspaceId:     wsID.String(),
+		ActorId:         actorID.String(),
+		ProjectId:       projectID.String(),
+		GitBranchFilter: strPtr("none"),
+	}), wsID, actorID, "agent-1")); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("GetProjectDigest(none) code=%v, want InvalidArgument", connect.CodeOf(err))
+	}
+
+	if _, err := taskClient.UpdateTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.UpdateTaskRequest{
+		WorkspaceId:    wsID.String(),
+		ActorId:        actorID.String(),
+		TaskId:         tExplicit.Msg.GetTask().GetId(),
+		GitBranch:      strPtr("feat/conflict"),
+		ClearGitBranch: true,
+	}), wsID, actorID, "agent-1")); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("UpdateTask conflicting git_branch code=%v, want InvalidArgument", connect.CodeOf(err))
+	}
+	clearedTask, err := taskClient.UpdateTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.UpdateTaskRequest{
+		WorkspaceId:    wsID.String(),
+		ActorId:        actorID.String(),
+		TaskId:         tExplicit.Msg.GetTask().GetId(),
+		ClearGitBranch: true,
+	}), wsID, actorID, "agent-1"))
+	if err != nil || clearedTask.Msg.GetTask().GetGitBranch() != "" {
+		t.Fatalf("UpdateTask clear_git_branch: err=%v branch=%q", err, clearedTask.Msg.GetTask().GetGitBranch())
+	}
+
+	clearedObj, err := objClient.UpdateObjective(ctx, attachAuth(connect.NewRequest(&flowsk_objective_pb.UpdateObjectiveRequest{
+		WorkspaceId:    wsID.String(),
+		ActorId:        actorID.String(),
+		ObjectiveId:    objAID,
+		ClearGitBranch: true,
+	}), wsID, actorID, "agent-1"))
+	if err != nil || clearedObj.Msg.GetObjective().GetGitBranch() != "" {
+		t.Fatalf("UpdateObjective clear_git_branch: err=%v branch=%q", err, clearedObj.Msg.GetObjective().GetGitBranch())
+	}
+
+	// 3. Questions: create, list (branch/none/unassigned/all/*), update, conflict, clear.
+	qResp, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Alpha question?",
+		GitBranch:   "feat/alpha",
+	}), wsID, actorID, "agent-1"))
+	if err != nil || qResp.Msg.GetQuestion().GetGitBranch() != "feat/alpha" {
+		t.Fatalf("CreateQuestion(feat/alpha): err=%v q=%+v", err, qResp)
+	}
+	qID := qResp.Msg.GetQuestion().GetId()
+	if _, err := qClient.CreateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.CreateQuestionRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		ProjectId:   projectID.String(),
+		Title:       "Unbranched question?",
+	}), wsID, actorID, "agent-1")); err != nil {
+		t.Fatalf("CreateQuestion(unbranched): %v", err)
+	}
+	for _, tc := range []struct {
+		filter string
+		want   int
+	}{
+		{"feat/alpha", 1},
+		{"none", 1},
+		{"unassigned", 1},
+		{"all", 2},
+		{"*", 2},
+	} {
+		listQ, lErr := qClient.ListQuestions(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+			WorkspaceId:     wsID.String(),
+			ActorId:         actorID.String(),
+			GitBranchFilter: strPtr(tc.filter),
+		}), wsID, actorID, "agent-1"))
+		if lErr != nil || len(listQ.Msg.GetQuestions()) != tc.want {
+			t.Fatalf("ListQuestions(%q) len=%d err=%v, want %d", tc.filter, len(listQ.Msg.GetQuestions()), lErr, tc.want)
+		}
+	}
+	if _, err := qClient.UpdateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.UpdateQuestionRequest{
+		WorkspaceId:    wsID.String(),
+		ActorId:        actorID.String(),
+		QuestionId:     qID,
+		GitBranch:      strPtr("feat/conflict"),
+		ClearGitBranch: true,
+	}), wsID, actorID, "agent-1")); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("UpdateQuestion conflicting git_branch code=%v, want InvalidArgument", connect.CodeOf(err))
+	}
+	clearedQ, err := qClient.UpdateQuestion(ctx, attachAuth(connect.NewRequest(&flowsk_question_pb.UpdateQuestionRequest{
+		WorkspaceId:    wsID.String(),
+		ActorId:        actorID.String(),
+		QuestionId:     qID,
+		ClearGitBranch: true,
+	}), wsID, actorID, "agent-1"))
+	if err != nil || clearedQ.Msg.GetQuestion().GetGitBranch() != "" {
+		t.Fatalf("UpdateQuestion clear_git_branch: err=%v branch=%q", err, clearedQ.Msg.GetQuestion().GetGitBranch())
+	}
+
+	// 4. LanguageService: ExecuteScript forwards default_git_branch into ExecuteInput.DefaultBranch.
+	if _, err := langClient.ExecuteScript(ctx, attachAuth(connect.NewRequest(&flowsk_language_pb.ExecuteScriptRequest{
+		WorkspaceId:      wsID.String(),
+		ActorId:          actorID.String(),
+		Script:           `return flowsk.branch();`,
+		DefaultGitBranch: strPtr("feat/alpha"),
+	}), wsID, actorID, "agent-1")); err != nil {
+		t.Fatalf("ExecuteScript with default_git_branch: %v", err)
+	}
+	exec.mu.Lock()
+	gotDefaultBranch := exec.lastInput.DefaultBranch
+	exec.mu.Unlock()
+	if gotDefaultBranch != "feat/alpha" {
+		t.Fatalf("ExecuteScript forwarded DefaultBranch=%q, want %q", gotDefaultBranch, "feat/alpha")
 	}
 }

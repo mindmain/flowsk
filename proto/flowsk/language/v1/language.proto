@@ -164,6 +164,8 @@ message ExecuteScriptRequest {
   ExecutionMode mode = 5 [(buf.validate.field).enum.defined_only = true];
   // Desired verbosity of returned summaries (defaults to OUTPUT_DENSITY_MINIMAL_TOKENS).
   OutputDensity output_density = 6 [(buf.validate.field).enum.defined_only = true];
+  // Optional logical Git branch scoping reads and defaulting creates inside the script execution.
+  optional string default_git_branch = 7 [(buf.validate.field).string.max_len = 255];
 }
 
 // ExecuteScriptResponse reports the transactional result of a Code Mode JavaScript run.

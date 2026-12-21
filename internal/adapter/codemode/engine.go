@@ -33,12 +33,14 @@ import (
 	"github.com/mindmain/flowsk/internal/adapter/volume"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
 	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
+	"github.com/mindmain/flowsk/internal/domain/webhook"
 	"github.com/mindmain/flowsk/internal/language"
 )
 
@@ -112,6 +114,9 @@ type Dependencies struct {
 	// TrackerRepo optionally provides external tracker persistence inside the active transaction scope.
 	TrackerRepo tracker.Repository
 
+	// WebhookRepo optionally provides read-only webhook metadata and delivery inspection for `flowsk.webhooks.*`.
+	WebhookRepo webhook.Repository
+
 	// TrackerRegistry optionally provides external tracker client adapters (such as ClickUp) for `flowsk.integrations.*`.
 	TrackerRegistry *tracker.Registry
 
@@ -136,6 +141,11 @@ type ExecuteInput struct {
 
 	// DefaultProjectID optionally specifies the active logical project UUID when JS calls omit `project`.
 	DefaultProjectID *uuid.UUID
+
+	// DefaultBranch optionally specifies the caller's active logical Git branch.
+	// Base branches (main, master, dev, develop, HEAD, detached) normalize to ""
+	// so reads show all project items by default.
+	DefaultBranch string
 
 	// Script is the ECMAScript 6 source code evaluated inside an IIFE `(function() { ... })()`
 	// so top-level `return ...` statements work naturally as in Cloudflare Code Mode.
@@ -266,17 +276,24 @@ func (e *Engine) Execute(ctx context.Context, in ExecuteInput) (ExecuteOutput, e
 			trackerSvc = trkSvc
 		}
 
+		var webhookSvc webhook.Service
+		if e.deps.WebhookRepo != nil {
+			webhookSvc = webhook.NewService(e.deps.WebhookRepo.WithScope(scope), reentrantTx, nil, uuid.Nil)
+		}
+
 		rt := &scriptSession{
-			ctx:         txCtx,
-			ident:       ident,
-			wsID:        in.WorkspaceID,
-			defaultProj: in.DefaultProjectID,
-			projSvc:     projSvc,
+			ctx:           txCtx,
+			ident:         ident,
+			wsID:          in.WorkspaceID,
+			defaultProj:   in.DefaultProjectID,
+			defaultBranch: gitref.EffectiveFilter(in.DefaultBranch),
+			projSvc:       projSvc,
 			objSvc:      objSvc,
 			taskSvc:     taskSvc,
 			taskRepo:    scopedTaskRepo,
 			questionSvc: questionSvc,
 			trackerSvc:  trackerSvc,
+			webhookSvc:  webhookSvc,
 			snapshotMgr: e.deps.SnapshotManager,
 			dryRun:      in.DryRun,
 		}
@@ -556,12 +573,14 @@ type scriptSession struct {
 	ident            authctx.Identity
 	wsID             uuid.UUID
 	defaultProj      *uuid.UUID
+	defaultBranch    string
 	projSvc          project.Service
 	objSvc           objective.Service
 	taskSvc          task.Service
 	taskRepo         task.Repository
 	questionSvc      question.Service
 	trackerSvc       tracker.Service
+	webhookSvc       webhook.Service
 	snapshotMgr      SnapshotManager
 	dryRun           bool
 	pendingRestoreID string
@@ -838,16 +857,59 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 	_ = goalsObj.Set("bundle", goalBundleFn)
 	_ = goalsObj.Set("getDoc", goalBundleFn)
 	_ = goalsObj.Set("list", s.hostFn(func(call goja.FunctionCall) goja.Value {
-		rawFilter := optArgString(call, 0)
-		p, err := s.resolveProject("")
+		const op = "flowsk.goals.list"
+		var (
+			q          language.SearchQuery
+			projRef    string
+			statusFilt objective.Status
+			kindFilt   objective.Kind
+			hasStatus  bool
+			hasKind    bool
+		)
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			switch v := exportJSValue(call.Arguments[0]).(type) {
+			case string:
+				q = language.ParseSearchQuery(strings.TrimSpace(v))
+			case map[string]any:
+				obj := call.Arguments[0].ToObject(vm)
+				if rawQ, ok := optFirstObjStringProp(vm, obj, v, op, "q", "query"); ok {
+					q = language.ParseSearchQuery(strings.TrimSpace(rawQ))
+				}
+				if pr, ok := optObjStringProp(vm, obj, v, op, "project"); ok {
+					projRef = pr
+				}
+				if stRaw, ok := optFirstObjStringProp(vm, obj, v, op, "status", "state"); ok && strings.TrimSpace(stRaw) != "" {
+					statusFilt = parseJSObjectiveStatus(stRaw, "")
+					hasStatus = statusFilt != ""
+				}
+				if kRaw, ok := optObjStringProp(vm, obj, v, op, "kind"); ok && strings.TrimSpace(kRaw) != "" {
+					kindFilt = parseJSObjectiveKind(kRaw)
+					hasKind = true
+				}
+				applyBranchOptionsToQuery(vm, obj, v, op, &q)
+			default:
+				panic(vm.NewTypeError(op + ": filter must be a string or plain object"))
+			}
+		}
+		p, err := s.resolveProject(projRef)
 		if err != nil {
 			s.throwErr(vm, err)
 		}
-		objs, err := s.objSvc.ListObjectives(s.ctx, objective.ListObjectivesFilter{
-			WorkspaceID: s.wsID,
-			ProjectID:   p.ID,
-			Limit:       500,
-		})
+		branchFilter, unbranchedOnly := s.effectiveQueryBranch(q)
+		objFilter := objective.ListObjectivesFilter{
+			WorkspaceID:    s.wsID,
+			ProjectID:      p.ID,
+			GitBranch:      branchFilter,
+			UnbranchedOnly: unbranchedOnly,
+			Limit:          500,
+		}
+		if hasStatus {
+			objFilter.Status = &statusFilt
+		}
+		if hasKind {
+			objFilter.Kind = &kindFilt
+		}
+		objs, err := s.objSvc.ListObjectives(s.ctx, objFilter)
 		if err != nil {
 			s.throwErr(vm, err)
 		}
@@ -855,10 +917,9 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		if err != nil {
 			s.throwErr(vm, err)
 		}
-		q := language.ParseSearchQuery(rawFilter)
 		out := make([]map[string]any, 0, len(objs))
 		for _, o := range objs {
-			if !q.MatchesText(o.Slug, o.Title, o.Summary, string(o.Status)) {
+			if !q.MatchesText(o.Slug, o.Title, o.Summary, string(o.Status), o.GitBranch) {
 				continue
 			}
 			out = append(out, objectiveMap(o, tasks))
@@ -866,7 +927,8 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		return vm.ToValue(out)
 	}))
 	_ = goalsObj.Set("create", s.hostFn(func(call goja.FunctionCall) goja.Value {
-		m := argMap(vm, call, 0)
+		const op = "flowsk.goals.create"
+		obj, m := argPlainObject(vm, call, 0, op)
 		p, err := s.resolveProject(strField(m, "project"))
 		if err != nil {
 			s.throwErr(vm, err)
@@ -877,12 +939,16 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			slug = slugify(title)
 		}
 		prio := parseJSPriorityRank(m["priority"])
-		td, tdHas, tdErr := parseOptionalTargetDate("flowsk.goals.create", m, "targetDate", "target_date", "due")
+		td, tdHas, tdErr := parseOptionalTargetDate(op, m, "targetDate", "target_date", "due")
 		if tdErr != nil {
 			s.throwErr(vm, tdErr)
 		}
 		if tdHas && td != nil && td.IsZero() {
 			td = nil
+		}
+		branch := s.defaultBranch
+		if b, hasB := optWriteBranchProp(vm, obj, m, op); hasB {
+			branch = b
 		}
 		criteria, _ := optStrSliceField(m, "successCriteria", "criteria")
 		kind := parseJSObjectiveKind(strField(m, "kind"))
@@ -898,6 +964,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			Status:          status,
 			PriorityRank:    prio,
 			TargetDate:      td,
+			GitBranch:       branch,
 		})
 		if err != nil {
 			s.throwErr(vm, err)
@@ -906,8 +973,9 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		return vm.ToValue(objectiveMap(created, nil))
 	}))
 	_ = goalsObj.Set("update", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.goals.update"
 		ref := optArgString(call, 0)
-		m := argMap(vm, call, 1)
+		jsObj, m := argPlainObject(vm, call, 1, op)
 		p, err := s.resolveProject(strField(m, "project"))
 		if err != nil {
 			s.throwErr(vm, err)
@@ -942,7 +1010,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			pr := parseJSPriorityRank(m["priority"])
 			upd.PriorityRank = &pr
 		}
-		td, tdHas, tdErr := parseOptionalTargetDate("flowsk.goals.update", m, "targetDate", "target_date", "due")
+		td, tdHas, tdErr := parseOptionalTargetDate(op, m, "targetDate", "target_date", "due")
 		if tdErr != nil {
 			s.throwErr(vm, tdErr)
 		}
@@ -951,6 +1019,9 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		}
 		if criteria, hasCriteria := optStrSliceField(m, "successCriteria", "criteria"); hasCriteria {
 			upd.SuccessCriteria = criteria
+		}
+		if b, hasB := optWriteBranchProp(vm, jsObj, m, op); hasB {
+			upd.GitBranch = &b
 		}
 		updated, err := s.objSvc.UpdateObjective(s.ctx, upd)
 		if err != nil {
@@ -1007,6 +1078,43 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		}
 		return vm.ToValue(objectiveMap(updated, tasks))
 	}))
+	markPlanCompletedFn := s.hostFn(func(call goja.FunctionCall) goja.Value {
+		ref := optArgString(call, 0)
+		var note, projRef string
+		if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
+			switch v := exportJSValue(call.Arguments[1]).(type) {
+			case string:
+				note = strings.TrimSpace(v)
+			case map[string]any:
+				note = strField(v, "note", "reason", "summary")
+				projRef = strField(v, "project")
+			}
+		}
+		p, err := s.resolveProject(projRef)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		obj, err := s.resolveObjective(p.ID, ref)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		updated, err := s.objSvc.CompletePlan(s.ctx, objective.CompletePlanInput{
+			WorkspaceID: s.wsID,
+			ObjectiveID: obj.ID,
+			Note:        note,
+		})
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		tasks, err := s.listAllProjectTasks(p.ID)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		return vm.ToValue(objectiveMap(updated, tasks))
+	})
+	_ = goalsObj.Set("markPlanCompleted", markPlanCompletedFn)
+	_ = goalsObj.Set("completePlan", markPlanCompletedFn)
 
 	tasksObj := vm.NewObject()
 	searchTasksFn := s.hostFn(func(call goja.FunctionCall) goja.Value {
@@ -1023,7 +1131,8 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			case string:
 				q = language.ParseSearchQuery(v)
 			case map[string]any:
-				q = mapToSearchQuery(v)
+				obj := call.Arguments[0].ToObject(vm)
+				q = mapToSearchQuery(vm, obj, v, "flowsk.tasks.list")
 				projRef = strField(v, "project")
 				limit = intField(v, "limit", "max")
 				if inc, ok := v["includeCompleted"].(bool); ok {
@@ -1054,15 +1163,20 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 	_ = tasksObj.Set("list", searchTasksFn)
 	_ = tasksObj.Set("search", searchTasksFn)
 	_ = tasksObj.Set("ready", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.tasks.ready"
 		limit := int32(50)
-		var projRef, objRef string
+		var projRef, objRef, branchOpt string
+		var allBranches bool
 		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
 			if m, ok := exportJSValue(call.Arguments[0]).(map[string]any); ok {
+				obj := call.Arguments[0].ToObject(vm)
 				if n := intField(m, "limit", "max"); n > 0 {
 					limit = int32(n)
 				}
 				projRef = strField(m, "project")
 				objRef = strField(m, "objective", "goal")
+				branchOpt, _ = optFirstObjStringProp(vm, obj, m, op, "branch", "gitBranch")
+				allBranches, _ = optFirstObjBoolProp(vm, obj, m, op, "allBranches")
 			} else if n := call.Arguments[0].ToInteger(); n > 0 {
 				limit = int32(n)
 			}
@@ -1071,13 +1185,16 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		if err != nil {
 			s.throwErr(vm, err)
 		}
+		branchFilter, unbranchedOnly := s.effectiveReadBranch(branchOpt, allBranches)
 		filter := task.AgentWorkQueueFilter{
-			WorkspaceID:   s.wsID,
-			ProjectID:     p.ID,
-			Statuses:      []task.Status{task.StatusReady, task.StatusBacklog},
-			OnlyUnblocked: true,
-			OnlyUnclaimed: true,
-			Limit:         limit,
+			WorkspaceID:    s.wsID,
+			ProjectID:      p.ID,
+			GitBranch:      branchFilter,
+			UnbranchedOnly: unbranchedOnly,
+			Statuses:       []task.Status{task.StatusReady, task.StatusBacklog},
+			OnlyUnblocked:  true,
+			OnlyUnclaimed:  true,
+			Limit:          limit,
 		}
 		if objRef != "" {
 			o, oErr := s.resolveObjective(p.ID, objRef)
@@ -1123,29 +1240,38 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		return vm.ToValue(s.fullTaskMap(t))
 	}))
 	_ = tasksObj.Set("next", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.tasks.next"
 		p, err := s.resolveProject("")
 		if err != nil {
 			s.throwErr(vm, err)
 		}
 		claim := false
 		ttl := int64(1800)
+		var branchOpt string
+		var allBranches bool
 		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
 			if m, ok := exportJSValue(call.Arguments[0]).(map[string]any); ok {
+				obj := call.Arguments[0].ToObject(vm)
 				if b, okB := m["claim"].(bool); okB {
 					claim = b
 				}
 				if v := intField(m, "ttlSeconds", "ttl_seconds", "ttl"); v > 0 {
 					ttl = int64(v)
 				}
+				branchOpt, _ = optFirstObjStringProp(vm, obj, m, op, "branch", "gitBranch")
+				allBranches, _ = optFirstObjBoolProp(vm, obj, m, op, "allBranches")
 			}
 		}
+		branchFilter, unbranchedOnly := s.effectiveReadBranch(branchOpt, allBranches)
 		ready, err := s.taskSvc.PollWorkQueue(s.ctx, task.AgentWorkQueueFilter{
-			WorkspaceID:   s.wsID,
-			ProjectID:     p.ID,
-			Statuses:      []task.Status{task.StatusReady, task.StatusBacklog},
-			OnlyUnblocked: true,
-			OnlyUnclaimed: true,
-			Limit:         5,
+			WorkspaceID:    s.wsID,
+			ProjectID:      p.ID,
+			GitBranch:      branchFilter,
+			UnbranchedOnly: unbranchedOnly,
+			Statuses:       []task.Status{task.StatusReady, task.StatusBacklog},
+			OnlyUnblocked:  true,
+			OnlyUnclaimed:  true,
+			Limit:          5,
 		})
 		if err != nil {
 			s.throwErr(vm, err)
@@ -1180,7 +1306,8 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		return vm.ToValue(s.fullTaskMap(full))
 	}))
 	_ = tasksObj.Set("create", s.hostFn(func(call goja.FunctionCall) goja.Value {
-		m := argMap(vm, call, 0)
+		const op = "flowsk.tasks.create"
+		obj, m := argPlainObject(vm, call, 0, op)
 		p, err := s.resolveProject(strField(m, "project"))
 		if err != nil {
 			s.throwErr(vm, err)
@@ -1211,6 +1338,10 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		if parsedKind, ok := parseJSTaskKind(strField(m, "kind")); ok {
 			kind = parsedKind
 		}
+		branch := s.defaultBranch
+		if b, hasB := optWriteBranchProp(vm, obj, m, op); hasB {
+			branch = b
+		}
 		assigneeID := s.resolveAssigneeInput(strField(m, "assignee", "assigneeActorId"))
 		created, err := s.taskSvc.CreateTask(s.ctx, task.CreateTaskInput{
 			WorkspaceID:        s.wsID,
@@ -1229,6 +1360,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			Priority:           parseJSTaskPriority(m["priority"]),
 			AssigneeActorID:    assigneeID,
 			Tags:               strSliceField(m, "tags", "labels"),
+			GitBranch:          branch,
 		})
 		if err != nil {
 			s.throwErr(vm, err)
@@ -1260,11 +1392,13 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		return vm.ToValue(s.fullTaskMap(reloaded))
 	}))
 	_ = tasksObj.Set("upsertExternal", s.hostFn(func(call goja.FunctionCall) goja.Value {
-		m := argMap(vm, call, 0)
+		const op = "flowsk.tasks.upsertExternal"
+		obj, m := argPlainObject(vm, call, 0, op)
 		extID := strField(m, "externalId", "external_id")
 		if extID == "" {
-			s.throwErr(vm, errs.Validation("flowsk.tasks.upsertExternal", "externalId is required"))
+			s.throwErr(vm, errs.Validation(op, "externalId is required"))
 		}
+		branchVal, hasBranch := optWriteBranchProp(vm, obj, m, op)
 		p, err := s.resolveProject(strField(m, "project"))
 		if err != nil {
 			s.throwErr(vm, err)
@@ -1322,6 +1456,10 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 					}
 					upd.ParentTaskID = &pt.ID
 				}
+			}
+			if hasBranch {
+				bv := branchVal
+				upd.GitBranch = &bv
 			}
 			applyJSExternalPatchFields(&upd, m)
 			updated, uErr := s.taskSvc.UpdateTask(s.ctx, upd)
@@ -1392,6 +1530,10 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		if parsedKind, ok := parseJSTaskKind(strField(m, "kind")); ok {
 			kind = parsedKind
 		}
+		createBranch := s.defaultBranch
+		if hasBranch {
+			createBranch = branchVal
+		}
 		created, cErr := s.taskSvc.CreateTask(s.ctx, task.CreateTaskInput{
 			WorkspaceID:        s.wsID,
 			ProjectID:          p.ID,
@@ -1408,6 +1550,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			Status:             st,
 			Priority:           parseJSTaskPriority(m["priority"]),
 			Tags:               strSliceField(m, "tags", "labels"),
+			GitBranch:          createBranch,
 		})
 		if cErr != nil {
 			s.throwErr(vm, cErr)
@@ -1441,14 +1584,18 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		return vm.ToValue(res)
 	}))
 	_ = tasksObj.Set("update", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.tasks.update"
 		t, err := s.resolveTaskQuiet(optArgString(call, 0))
 		if err != nil {
 			s.throwErr(vm, err)
 		}
-		m := argMap(vm, call, 1)
+		obj, m := argPlainObject(vm, call, 1, op)
 		upd := task.UpdateTaskInput{
 			WorkspaceID: s.wsID,
 			TaskID:      t.ID,
+		}
+		if b, hasB := optWriteBranchProp(vm, obj, m, op); hasB {
+			upd.GitBranch = &b
 		}
 		if parsedKind, ok := parseJSTaskKind(strField(m, "kind")); ok {
 			upd.Kind = &parsedKind
@@ -1863,12 +2010,16 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		const op = "flowsk.questions.search"
 		queryStr := optStrictStringArg(vm, call, 0, op, "query")
 		var (
-			projRef   string
-			objRef    string
-			taskRef   string
-			statusRaw string
-			limit     int
-			hasLimit  bool
+			projRef     string
+			objRef      string
+			taskRef     string
+			statusRaw   string
+			branchOpt   string
+			hasBranch   bool
+			allBranches bool
+			hasAll      bool
+			limit       int
+			hasLimit    bool
 		)
 		if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 			obj, m := argPlainObject(vm, call, 1, op)
@@ -1876,9 +2027,22 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			objRef, _ = optObjStringProp(vm, obj, m, op, "objective")
 			taskRef, _ = optObjStringProp(vm, obj, m, op, "task")
 			statusRaw, _ = optObjStringProp(vm, obj, m, op, "status")
+			branchOpt, hasBranch = optFirstObjStringProp(vm, obj, m, op, "branch", "gitBranch")
+			allBranches, hasAll = optFirstObjBoolProp(vm, obj, m, op, "allBranches")
 			limit, hasLimit = optObjIntProp(vm, obj, m, op, "limit")
 		}
 		parsed := language.ParseSearchQuery(queryStr)
+		var (
+			branchFilter   string
+			unbranchedOnly bool
+		)
+		if hasAll && allBranches {
+			branchFilter, unbranchedOnly = "", false
+		} else if hasBranch && strings.TrimSpace(branchOpt) != "" {
+			branchFilter, unbranchedOnly = s.effectiveReadBranch(branchOpt, false)
+		} else {
+			branchFilter, unbranchedOnly = s.effectiveQueryBranch(parsed)
+		}
 		var statusPtr *question.Status
 		if trimmedStatus := strings.ToLower(strings.TrimSpace(statusRaw)); trimmedStatus != "" {
 			st := question.Status(trimmedStatus)
@@ -1894,9 +2058,11 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		}
 		s.ensureQuestionsReady(vm, op)
 		filter := question.ListQuestionsFilter{
-			WorkspaceID: s.wsID,
-			Status:      statusPtr,
-			SearchQuery: strings.Join(parsed.Terms, " "),
+			WorkspaceID:    s.wsID,
+			Status:         statusPtr,
+			SearchQuery:    strings.Join(parsed.Terms, " "),
+			GitBranch:      branchFilter,
+			UnbranchedOnly: unbranchedOnly,
 		}
 		if projRef != "" {
 			p, err := s.resolveProject(projRef)
@@ -1985,13 +2151,15 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 	_ = questionsObj.Set("list", s.hostFn(func(call goja.FunctionCall) goja.Value {
 		const op = "flowsk.questions.list"
 		var (
-			projRef   string
-			objRef    string
-			taskRef   string
-			statusRaw string
-			queryStr  string
-			limit     int
-			hasLimit  bool
+			projRef     string
+			objRef      string
+			taskRef     string
+			statusRaw   string
+			queryStr    string
+			branchOpt   string
+			allBranches bool
+			limit       int
+			hasLimit    bool
 		)
 		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
 			obj, m := argPlainObject(vm, call, 0, op)
@@ -2000,6 +2168,8 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			taskRef, _ = optObjStringProp(vm, obj, m, op, "task")
 			statusRaw, _ = optObjStringProp(vm, obj, m, op, "status")
 			queryStr, _ = optObjStringProp(vm, obj, m, op, "query")
+			branchOpt, _ = optFirstObjStringProp(vm, obj, m, op, "branch", "gitBranch")
+			allBranches, _ = optFirstObjBoolProp(vm, obj, m, op, "allBranches")
 			limit, hasLimit = optObjIntProp(vm, obj, m, op, "limit")
 		}
 
@@ -2013,11 +2183,14 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		}
 
 		s.ensureQuestionsReady(vm, op)
+		branchFilter, unbranchedOnly := s.effectiveReadBranch(branchOpt, allBranches)
 
 		filter := question.ListQuestionsFilter{
-			WorkspaceID: s.wsID,
-			Status:      statusPtr,
-			SearchQuery: strings.TrimSpace(queryStr),
+			WorkspaceID:    s.wsID,
+			Status:         statusPtr,
+			SearchQuery:    strings.TrimSpace(queryStr),
+			GitBranch:      branchFilter,
+			UnbranchedOnly: unbranchedOnly,
 		}
 		if projRef != "" {
 			p, err := s.resolveProject(projRef)
@@ -2173,6 +2346,9 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		}
 		if allowCustom, hasAllow := optFirstObjBoolProp(vm, obj, m, op, "allowCustom", "allowCustomAnswer"); hasAllow {
 			upd.AllowCustomAnswer = &allowCustom
+		}
+		if b, hasB := optWriteBranchProp(vm, obj, m, op); hasB {
+			upd.GitBranch = &b
 		}
 
 		s.ensureQuestionsReady(vm, op)
@@ -2608,6 +2784,131 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		})
 	}))
 
+	webhooksObj := vm.NewObject()
+	_ = webhooksObj.Set("events", s.hostFn(func(goja.FunctionCall) goja.Value {
+		catalog := webhook.EventCatalog()
+		out := make([]map[string]any, len(catalog))
+		for i, d := range catalog {
+			out[i] = map[string]any{
+				"eventType":   string(d.EventType),
+				"category":    d.Category,
+				"label":       d.Label,
+				"description": d.Description,
+				"featured":    d.Featured,
+			}
+		}
+		return vm.ToValue(out)
+	}))
+	_ = webhooksObj.Set("list", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		if s.webhookSvc == nil {
+			return vm.ToValue([]map[string]any{})
+		}
+		var projID *uuid.UUID
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			if m, ok := exportJSValue(call.Arguments[0]).(map[string]any); ok {
+				if ref := strField(m, "project"); ref != "" {
+					p, err := s.resolveProject(ref)
+					if err != nil {
+						s.throwErr(vm, err)
+					}
+					id := p.ID
+					projID = &id
+				}
+			} else if ref := strings.TrimSpace(optArgString(call, 0)); ref != "" {
+				p, err := s.resolveProject(ref)
+				if err != nil {
+					s.throwErr(vm, err)
+				}
+				id := p.ID
+				projID = &id
+			}
+		}
+		items, err := s.webhookSvc.ListWebhooks(s.ctx, s.wsID, projID)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		out := make([]map[string]any, len(items))
+		for i, w := range items {
+			entry := map[string]any{
+				"id":                 w.ID.String(),
+				"projectId":          w.ProjectID.String(),
+				"name":               w.Name,
+				"targetUrl":          w.TargetURL,
+				"events":             append([]string(nil), w.Events...),
+				"enabled":            w.Enabled,
+				"lastDeliveryStatus": w.LastDeliveryStatus,
+				"lastHttpStatus":     w.LastHTTPStatus,
+				"lastError":          w.LastError,
+			}
+			if w.LastDeliveredAt != nil {
+				entry["lastDeliveredAt"] = w.LastDeliveredAt.UTC().Format(time.RFC3339Nano)
+			}
+			out[i] = entry
+		}
+		return vm.ToValue(out)
+	}))
+	_ = webhooksObj.Set("deliveries", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		if s.webhookSvc == nil {
+			return vm.ToValue([]map[string]any{})
+		}
+		var (
+			projRef string
+			whID    *uuid.UUID
+			limit   int32 = 25
+		)
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			if m, ok := exportJSValue(call.Arguments[0]).(map[string]any); ok {
+				projRef = strField(m, "project")
+				if rawWID := strField(m, "webhookId", "webhook"); rawWID != "" {
+					parsed, err := uuid.Parse(rawWID)
+					if err != nil || parsed == uuid.Nil {
+						s.throwErr(vm, errs.Validation("flowsk.webhooks.deliveries", "webhookId must be a valid UUID"))
+					}
+					whID = &parsed
+				}
+				if rawLim := intField(m, "limit"); rawLim > 0 {
+					limit = int32(rawLim)
+				}
+			}
+		}
+		p, err := s.resolveProject(projRef)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		items, err := s.webhookSvc.ListDeliveries(s.ctx, webhook.ListDeliveriesFilter{
+			WorkspaceID: s.wsID,
+			ProjectID:   p.ID,
+			WebhookID:   whID,
+			Limit:       limit,
+		})
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		out := make([]map[string]any, len(items))
+		for i, d := range items {
+			entry := map[string]any{
+				"id":           d.ID.String(),
+				"projectId":    d.ProjectID.String(),
+				"webhookId":    d.WebhookID.String(),
+				"eventType":    d.EventType,
+				"resourceType": d.ResourceType,
+				"resourceId":   d.ResourceID,
+				"status":       string(d.Status),
+				"attemptCount": d.AttemptCount,
+				"maxAttempts":  d.MaxAttempts,
+				"httpStatus":   d.HTTPStatus,
+				"errorMessage": d.ErrorMessage,
+				"durationMs":   d.DurationMS,
+				"createdAt":    d.CreatedAt.UTC().Format(time.RFC3339Nano),
+			}
+			if d.DeliveredAt != nil {
+				entry["deliveredAt"] = d.DeliveredAt.UTC().Format(time.RFC3339Nano)
+			}
+			out[i] = entry
+		}
+		return vm.ToValue(out)
+	}))
+
 	root := vm.NewObject()
 	_ = root.Set("projects", projectsObj)
 	_ = root.Set("goals", goalsObj)
@@ -2615,7 +2916,11 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 	_ = root.Set("tasks", tasksObj)
 	_ = root.Set("questions", questionsObj)
 	_ = root.Set("integrations", integrationsObj)
+	_ = root.Set("webhooks", webhooksObj)
 	_ = root.Set("snapshots", snapshotsObj)
+	_ = root.Set("branch", s.hostFn(func(_ goja.FunctionCall) goja.Value {
+		return vm.ToValue(s.defaultBranch)
+	}))
 	_ = root.Set("search", s.hostFn(func(call goja.FunctionCall) goja.Value {
 		raw := optArgString(call, 0)
 		q := language.ParseSearchQuery(raw)
@@ -2626,6 +2931,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		if err != nil {
 			s.throwErr(vm, err)
 		}
+		branchFilter, unbranchedOnly := s.effectiveQueryBranch(q)
 		res := map[string]any{}
 		if q.Scope == language.SearchScopeAll || q.Scope == language.SearchScopeTasks {
 			tasks, tErr := s.searchProjectTasks(p.ID, q)
@@ -2636,9 +2942,11 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		}
 		if q.Scope == language.SearchScopeAll || q.Scope == language.SearchScopeGoals {
 			objs, oErr := s.objSvc.ListObjectives(s.ctx, objective.ListObjectivesFilter{
-				WorkspaceID: s.wsID,
-				ProjectID:   p.ID,
-				Limit:       500,
+				WorkspaceID:    s.wsID,
+				ProjectID:      p.ID,
+				GitBranch:      branchFilter,
+				UnbranchedOnly: unbranchedOnly,
+				Limit:          500,
 			})
 			if oErr != nil {
 				s.throwErr(vm, oErr)
@@ -2649,7 +2957,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			}
 			var matchedGoals []map[string]any
 			for _, o := range objs {
-				if q.MatchesText(o.Slug, o.Title, o.Summary, string(o.Status)) {
+				if q.MatchesText(o.Slug, o.Title, o.Summary, string(o.Status), o.GitBranch) {
 					matchedGoals = append(matchedGoals, objectiveMap(o, allTasks))
 				}
 			}
@@ -2665,18 +2973,22 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		return vm.ToValue(res)
 	}))
 	_ = root.Set("board", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.board"
 		var (
 			projRef          string
 			objRef           string
+			branchOpt        string
+			allBranches      bool
 			includeCompleted bool
 		)
 		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
-			if m, ok := exportJSValue(call.Arguments[0]).(map[string]any); ok {
-				projRef = strField(m, "project")
-				objRef = strField(m, "objective", "goal")
-				if inc, okInc := m["includeCompleted"].(bool); okInc {
-					includeCompleted = inc
-				}
+			obj, m := argPlainObject(vm, call, 0, op)
+			projRef = strField(m, "project")
+			objRef = strField(m, "objective", "goal")
+			branchOpt, _ = optFirstObjStringProp(vm, obj, m, op, "branch", "gitBranch")
+			allBranches, _ = optFirstObjBoolProp(vm, obj, m, op, "allBranches")
+			if inc, okInc := m["includeCompleted"].(bool); okInc {
+				includeCompleted = inc
 			}
 		}
 		p, err := s.resolveProject(projRef)
@@ -2691,11 +3003,18 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			}
 			targetObj = &resolvedObj
 		}
-		objs, err := s.objSvc.ListObjectives(s.ctx, objective.ListObjectivesFilter{WorkspaceID: s.wsID, ProjectID: p.ID, Limit: 500})
+		activeBranch, unbranchedOnly := s.effectiveReadBranch(branchOpt, allBranches)
+		objs, err := s.objSvc.ListObjectives(s.ctx, objective.ListObjectivesFilter{
+			WorkspaceID:    s.wsID,
+			ProjectID:      p.ID,
+			GitBranch:      activeBranch,
+			UnbranchedOnly: unbranchedOnly,
+			Limit:          500,
+		})
 		if err != nil {
 			s.throwErr(vm, err)
 		}
-		allTasks, err := s.listAllProjectTasks(p.ID)
+		scopedTasks, err := s.listAllProjectTasksFiltered(p.ID, activeBranch, unbranchedOnly)
 		if err != nil {
 			s.throwErr(vm, err)
 		}
@@ -2707,10 +3026,10 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			if targetObj == nil && !includeCompleted && (o.Status == objective.StatusAchieved || o.Status == objective.StatusDropped) {
 				continue
 			}
-			goals = append(goals, objectiveMap(o, allTasks))
+			goals = append(goals, objectiveMap(o, scopedTasks))
 		}
-		rows := make([]map[string]any, 0, len(allTasks))
-		for _, t := range allTasks {
+		rows := make([]map[string]any, 0, len(scopedTasks))
+		for _, t := range scopedTasks {
 			if targetObj != nil && !strings.EqualFold(t.ObjectiveSlug, targetObj.Slug) {
 				continue
 			}
@@ -2721,6 +3040,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		}
 		return vm.ToValue(map[string]any{
 			"project": projectMap(p),
+			"branch":  activeBranch,
 			"goals":   goals,
 			"tasks":   rows,
 		})
@@ -2949,6 +3269,11 @@ func (s *scriptSession) newAskQuestionFn(vm *goja.Runtime, op string) func(goja.
 			taskIDs = append(taskIDs, t.ID)
 		}
 
+		branch := s.defaultBranch
+		if b, hasB := optWriteBranchProp(vm, obj, m, op); hasB {
+			branch = b
+		}
+
 		created, err := s.questionSvc.CreateQuestion(s.ctx, question.CreateQuestionInput{
 			WorkspaceID:       s.wsID,
 			ProjectID:         p.ID,
@@ -2962,6 +3287,7 @@ func (s *scriptSession) newAskQuestionFn(vm *goja.Runtime, op string) func(goja.
 			Options:           options,
 			AllowCustomAnswer: allowCustomPtr,
 			Force:             force,
+			GitBranch:         branch,
 		})
 		if err != nil {
 			s.throwErr(vm, err)
@@ -3212,10 +3538,13 @@ func (s *scriptSession) searchProjectQuestions(projID uuid.UUID, q language.Sear
 	if q.HasTaskOnlyStatus || len(q.Tags) > 0 || q.Blocked != nil || q.Claimed != nil || q.Parent != "" || q.ExternalID != "" || q.HasMarkdownDoc != nil || q.Actor != "" {
 		return []map[string]any{}, nil
 	}
+	branchFilter, unbranchedOnly := s.effectiveQueryBranch(q)
 	filter := question.ListQuestionsFilter{
-		WorkspaceID: s.wsID,
-		ProjectID:   projID,
-		SearchQuery: strings.Join(q.Terms, " "),
+		WorkspaceID:    s.wsID,
+		ProjectID:      projID,
+		SearchQuery:    strings.Join(q.Terms, " "),
+		GitBranch:      branchFilter,
+		UnbranchedOnly: unbranchedOnly,
 	}
 	if len(q.QuestionStatuses) == 1 {
 		st := question.Status(q.QuestionStatuses[0])
@@ -3437,6 +3766,7 @@ func (s *scriptSession) buildQuestionMaps(
 			"externalCommentUrl":   q.ExternalCommentURL,
 			"externalReplies":      extReplies,
 			"externalLastSyncedAt": extLastSynced,
+			"gitBranch":            q.GitBranch,
 			"askedByActorId":       askedBy,
 			"answeredByActorId":    answeredBy,
 			"answeredAt":           answeredAt,
@@ -3515,11 +3845,17 @@ func defaultNonArchivedStatuses() []task.Status {
 }
 
 func (s *scriptSession) listAllProjectTasks(projID uuid.UUID) ([]task.CompactTaskSummary, error) {
+	return s.listAllProjectTasksFiltered(projID, "", false)
+}
+
+func (s *scriptSession) listAllProjectTasksFiltered(projID uuid.UUID, gitBranch string, unbranchedOnly bool) ([]task.CompactTaskSummary, error) {
 	return s.taskSvc.PollWorkQueue(s.ctx, task.AgentWorkQueueFilter{
-		WorkspaceID: s.wsID,
-		ProjectID:   projID,
-		Statuses:    defaultNonArchivedStatuses(),
-		Limit:       1000,
+		WorkspaceID:    s.wsID,
+		ProjectID:      projID,
+		GitBranch:      gitBranch,
+		UnbranchedOnly: unbranchedOnly,
+		Statuses:       defaultNonArchivedStatuses(),
+		Limit:          1000,
 	})
 }
 
@@ -3579,12 +3915,15 @@ func (s *scriptSession) searchProjectTasks(projID uuid.UUID, q language.SearchQu
 	if len(q.Statuses) > 0 {
 		statuses = append([]task.Status(nil), q.Statuses...)
 	}
+	branchFilter, unbranchedOnly := s.effectiveQueryBranch(q)
 	filter := task.AgentWorkQueueFilter{
-		WorkspaceID: s.wsID,
-		ProjectID:   projID,
-		Statuses:    statuses,
-		ExternalID:  q.ExternalID,
-		Limit:       1000,
+		WorkspaceID:    s.wsID,
+		ProjectID:      projID,
+		Statuses:       statuses,
+		ExternalID:     q.ExternalID,
+		GitBranch:      branchFilter,
+		UnbranchedOnly: unbranchedOnly,
+		Limit:          1000,
 	}
 	if len(q.Tags) > 0 {
 		filter.RequiredTags = append([]string(nil), q.Tags...)
@@ -3799,6 +4138,7 @@ func (s *scriptSession) fullTaskMap(t task.Task) map[string]any {
 		"externalUpdatedAt":       formatNullableTimeRFC3339(t.ExternalUpdatedAt),
 		"lastSyncedAt":            formatNullableTimeRFC3339(t.LastSyncedAt),
 		"externalUpstreamDrifted": t.ExternalUpstreamDrifted,
+		"gitBranch":               t.GitBranch,
 		"title":                   t.Title,
 		"description":             t.Description,
 		"markdown":                markdown,
@@ -3864,6 +4204,7 @@ func objectiveMap(o objective.Objective, tasks []task.CompactTaskSummary) map[st
 		"summary":         o.Summary,
 		"status":          string(o.Status),
 		"priority":        int(o.PriorityRank),
+		"gitBranch":       o.GitBranch,
 		"targetDate":      targetDate,
 		"successCriteria": criteria,
 		"totalTasks":      total,
@@ -3890,6 +4231,7 @@ func summaryMap(s task.CompactTaskSummary) map[string]any {
 		"externalUpdatedAt":       formatNullableTimeRFC3339(s.ExternalUpdatedAt),
 		"lastSyncedAt":            formatNullableTimeRFC3339(s.LastSyncedAt),
 		"externalUpstreamDrifted": s.ExternalUpstreamDrifted,
+		"gitBranch":               s.GitBranch,
 		"title":                   s.Title,
 		"status":                  string(s.Status),
 		"state":                   string(s.Status),
@@ -3904,7 +4246,77 @@ func summaryMap(s task.CompactTaskSummary) map[string]any {
 	}
 }
 
-func mapToSearchQuery(m map[string]any) language.SearchQuery {
+func (s *scriptSession) effectiveReadBranch(explicitBranch string, allBranches bool) (branch string, unbranchedOnly bool) {
+	if allBranches {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(explicitBranch)
+	if trimmed != "" {
+		switch strings.ToLower(trimmed) {
+		case "all", "*":
+			return "", false
+		case "none", "unassigned", "empty", "unbranched":
+			return "", true
+		default:
+			return gitref.EffectiveFilter(trimmed), false
+		}
+	}
+	return s.defaultBranch, false
+}
+
+func (s *scriptSession) effectiveQueryBranch(q language.SearchQuery) (branch string, unbranchedOnly bool) {
+	if q.UnbranchedOnly {
+		return "", true
+	}
+	return s.effectiveReadBranch(q.Branch, q.AllBranches)
+}
+
+func applyBranchOptionsToQuery(vm *goja.Runtime, obj *goja.Object, m map[string]any, op string, q *language.SearchQuery) {
+	if rawBranch, hasBranch := optFirstObjStringProp(vm, obj, m, op, "branch", "gitBranch"); hasBranch {
+		trimmed := strings.TrimSpace(rawBranch)
+		switch strings.ToLower(trimmed) {
+		case "":
+			// Empty string leaves query default branch scoping untouched.
+		case "all", "*":
+			q.AllBranches = true
+			q.Branch = ""
+			q.UnbranchedOnly = false
+		case "none", "unassigned", "empty", "unbranched":
+			q.UnbranchedOnly = true
+			q.Branch = ""
+			q.AllBranches = false
+		default:
+			q.Branch = trimmed
+			q.AllBranches = false
+			q.UnbranchedOnly = false
+		}
+	}
+	if all, hasAll := optFirstObjBoolProp(vm, obj, m, op, "allBranches"); hasAll && all {
+		q.AllBranches = true
+		q.Branch = ""
+		q.UnbranchedOnly = false
+	}
+}
+
+func optWriteBranchProp(vm *goja.Runtime, obj *goja.Object, m map[string]any, op string) (value string, present bool) {
+	for _, key := range []string{"branch", "gitBranch"} {
+		v, ok := jsObjProp(obj, m, key)
+		if !ok {
+			continue
+		}
+		if goja.IsNull(v) {
+			return "", true
+		}
+		s, isStr := v.Export().(string)
+		if !isStr {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string or null", op, key)))
+		}
+		return strings.TrimSpace(s), true
+	}
+	return "", false
+}
+
+func mapToSearchQuery(vm *goja.Runtime, obj *goja.Object, m map[string]any, op string) language.SearchQuery {
 	q := language.ParseSearchQuery(strField(m, "q", "query"))
 	if stRaw := strField(m, "state", "status"); stRaw != "" {
 		for _, part := range strings.Split(stRaw, ",") {
@@ -3942,6 +4354,7 @@ func mapToSearchQuery(m map[string]any) language.SearchQuery {
 	if md, ok := m["hasMarkdownDoc"].(bool); ok {
 		q.HasMarkdownDoc = &md
 	}
+	applyBranchOptionsToQuery(vm, obj, m, op, &q)
 	return q
 }
 

@@ -17,8 +17,10 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/audit"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/objective"
 	"github.com/mindmain/flowsk/internal/domain/project"
+	"github.com/mindmain/flowsk/internal/domain/question"
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
@@ -906,15 +908,28 @@ func SortAndSliceObjectives(items []objective.Objective, offset, limit int32) []
 func FilterAndSortCompactQueue(
 	tasks []task.Task,
 	objectiveSlugs map[uuid.UUID]string,
+	objectiveBranches map[uuid.UUID]string,
 	parentKeys map[uuid.UUID]string,
 	leases map[uuid.UUID]task.ClaimLease,
 	filter task.AgentWorkQueueFilter,
 	now time.Time,
 ) []task.CompactTaskSummary {
 	refNow := now.UTC()
+	effBranchFilter := gitref.EffectiveFilter(filter.GitBranch)
 	out := make([]task.CompactTaskSummary, 0, len(tasks))
 
 	for _, t := range tasks {
+		objBranch := ""
+		if t.ObjectiveID != nil && *t.ObjectiveID != uuid.Nil {
+			objBranch = objectiveBranches[*t.ObjectiveID]
+		}
+		effTaskBranch := gitref.EffectiveTaskBranch(t.GitBranch, objBranch)
+		if filter.UnbranchedOnly && effTaskBranch != "" {
+			continue
+		}
+		if !filter.UnbranchedOnly && effBranchFilter != "" && effTaskBranch != effBranchFilter {
+			continue
+		}
 		if filter.ObjectiveID != nil && (t.ObjectiveID == nil || *t.ObjectiveID != *filter.ObjectiveID) {
 			continue
 		}
@@ -1012,6 +1027,7 @@ func FilterAndSortCompactQueue(
 			ExternalUpdatedAt:       extUpdatedCopy,
 			LastSyncedAt:            lastSyncedCopy,
 			ExternalUpstreamDrifted: t.ExternalUpstreamDrifted,
+			GitBranch:               effTaskBranch,
 			UpdatedAt:               t.UpdatedAt,
 		})
 	}
@@ -1043,6 +1059,9 @@ func FilterAndSortCompactQueue(
 }
 
 // AssembleProjectDigest computes a complete ProjectDigest from hydrated domain entities.
+// When opts.GitBranch names a non-base feature branch, objectives are restricted strictly
+// to those assigned to that branch (excluding unassigned goals) and tasks are restricted
+// to those whose effective branch (task branch or inherited objective branch) matches.
 func AssembleProjectDigest(
 	proj project.Project,
 	objectives []objective.Objective,
@@ -1052,26 +1071,53 @@ func AssembleProjectDigest(
 	now time.Time,
 ) task.ProjectDigest {
 	refNow := now.UTC()
+	effBranch := gitref.EffectiveFilter(opts.GitBranch)
 	counts := make(map[task.Status]int32)
 	objSlugs := make(map[uuid.UUID]string, len(objectives))
+	objBranches := make(map[uuid.UUID]string, len(objectives))
 	parentKeys := make(map[uuid.UUID]string, len(tasks))
 
 	for _, o := range objectives {
 		objSlugs[o.ID] = o.Slug
+		objBranches[o.ID] = o.GitBranch
 	}
 	for _, t := range tasks {
-		counts[t.Status]++
 		parentKeys[t.ID] = t.Key
 	}
 
-	sortedObjs := SortAndSliceObjectives(objectives, 0, 0)
+	scopedObjs := objectives
+	scopedTasks := tasks
+	if effBranch != "" {
+		scopedObjs = make([]objective.Objective, 0, len(objectives))
+		for _, o := range objectives {
+			if o.GitBranch == effBranch {
+				scopedObjs = append(scopedObjs, o)
+			}
+		}
+		scopedTasks = make([]task.Task, 0, len(tasks))
+		for _, t := range tasks {
+			objBranch := ""
+			if t.ObjectiveID != nil && *t.ObjectiveID != uuid.Nil {
+				objBranch = objBranches[*t.ObjectiveID]
+			}
+			if gitref.EffectiveTaskBranch(t.GitBranch, objBranch) == effBranch {
+				scopedTasks = append(scopedTasks, t)
+			}
+		}
+	}
+
+	for _, t := range scopedTasks {
+		counts[t.Status]++
+	}
+
+	sortedObjs := SortAndSliceObjectives(scopedObjs, 0, 0)
 	var activeObjItems []task.ObjectiveDigestItem
 	for _, o := range sortedObjs {
 		if o.Status != objective.StatusActive {
 			continue
 		}
 		var openCnt, doneCnt int32
-		for _, t := range tasks {
+		for _, t := range scopedTasks {
 			if t.ObjectiveID != nil && *t.ObjectiveID == o.ID {
 				if t.Status == task.StatusDone {
 					doneCnt++
@@ -1099,7 +1145,7 @@ func AssembleProjectDigest(
 		maxBlocked = 10
 	}
 
-	readyQueue := FilterAndSortCompactQueue(tasks, objSlugs, parentKeys, leases, task.AgentWorkQueueFilter{
+	readyQueue := FilterAndSortCompactQueue(scopedTasks, objSlugs, objBranches, parentKeys, leases, task.AgentWorkQueueFilter{
 		WorkspaceID:   proj.WorkspaceID,
 		ProjectID:     proj.ID,
 		Statuses:      []task.Status{task.StatusReady},
@@ -1108,10 +1154,10 @@ func AssembleProjectDigest(
 		Limit:         maxReady,
 	}, refNow)
 
-	allSummaries := FilterAndSortCompactQueue(tasks, objSlugs, parentKeys, leases, task.AgentWorkQueueFilter{
+	allSummaries := FilterAndSortCompactQueue(scopedTasks, objSlugs, objBranches, parentKeys, leases, task.AgentWorkQueueFilter{
 		WorkspaceID: proj.WorkspaceID,
 		ProjectID:   proj.ID,
-		Limit:       int32(max(len(tasks), 1)),
+		Limit:       int32(max(len(scopedTasks), 1)),
 	}, refNow)
 
 	var activeLeaseItems []task.CompactTaskSummary
@@ -1132,6 +1178,7 @@ func AssembleProjectDigest(
 		ProjectID:        proj.ID,
 		ProjectSlug:      proj.Slug,
 		ProjectKeyPrefix: proj.KeyPrefix,
+		GitBranch:        effBranch,
 		GeneratedAt:      refNow,
 		CountsByStatus:   counts,
 		ActiveObjectives: activeObjItems,
@@ -1139,6 +1186,54 @@ func AssembleProjectDigest(
 		ActiveLeases:     activeLeaseItems,
 		BlockedTasks:     blockedItems,
 	}
+}
+
+// QuestionMatchesBranch reports whether q matches the requested branch filter
+// using direct assignment or inheritance from its linked objective or linked tasks.
+// When unbranchedOnly is true, q matches only if neither q nor any linked objective
+// or task resolves to a non-empty logical Git branch.
+func QuestionMatchesBranch(
+	q question.Question,
+	effFilter string,
+	unbranchedOnly bool,
+	objBranches map[uuid.UUID]string,
+	taskEffBranches map[uuid.UUID]string,
+) bool {
+	if unbranchedOnly {
+		if q.GitBranch != "" {
+			return false
+		}
+		if q.ObjectiveID != nil && *q.ObjectiveID != uuid.Nil && objBranches[*q.ObjectiveID] != "" {
+			return false
+		}
+		if q.TaskID != nil && *q.TaskID != uuid.Nil && taskEffBranches[*q.TaskID] != "" {
+			return false
+		}
+		for _, tid := range q.TaskIDs {
+			if tid != uuid.Nil && taskEffBranches[tid] != "" {
+				return false
+			}
+		}
+		return true
+	}
+	if effFilter == "" {
+		return true
+	}
+	if q.GitBranch != "" {
+		return q.GitBranch == effFilter
+	}
+	if q.ObjectiveID != nil && *q.ObjectiveID != uuid.Nil && objBranches[*q.ObjectiveID] == effFilter {
+		return true
+	}
+	if q.TaskID != nil && *q.TaskID != uuid.Nil && taskEffBranches[*q.TaskID] == effFilter {
+		return true
+	}
+	for _, tid := range q.TaskIDs {
+		if tid != uuid.Nil && taskEffBranches[tid] == effFilter {
+			return true
+		}
+	}
+	return false
 }
 
 // AuditQueryNeedsPostFilter reports whether filter carries predicates not evaluated

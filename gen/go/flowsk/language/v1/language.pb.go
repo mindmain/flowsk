@@ -491,8 +491,10 @@ type ExecuteScriptRequest struct {
 	Mode ExecutionMode `protobuf:"varint,5,opt,name=mode,proto3,enum=flowsk.language.v1.ExecutionMode" json:"mode,omitempty"`
 	// Desired verbosity of returned summaries (defaults to OUTPUT_DENSITY_MINIMAL_TOKENS).
 	OutputDensity OutputDensity `protobuf:"varint,6,opt,name=output_density,json=outputDensity,proto3,enum=flowsk.language.v1.OutputDensity" json:"output_density,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Optional logical Git branch scoping reads and defaulting creates inside the script execution.
+	DefaultGitBranch *string `protobuf:"bytes,7,opt,name=default_git_branch,json=defaultGitBranch,proto3,oneof" json:"default_git_branch,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ExecuteScriptRequest) Reset() {
@@ -565,6 +567,13 @@ func (x *ExecuteScriptRequest) GetOutputDensity() OutputDensity {
 		return x.OutputDensity
 	}
 	return OutputDensity_OUTPUT_DENSITY_UNSPECIFIED
+}
+
+func (x *ExecuteScriptRequest) GetDefaultGitBranch() string {
+	if x != nil && x.DefaultGitBranch != nil {
+		return *x.DefaultGitBranch
+	}
+	return ""
 }
 
 // ExecuteScriptResponse reports the transactional result of a Code Mode JavaScript run.
@@ -1072,15 +1081,17 @@ const file_flowsk_language_v1_language_proto_rawDesc = "" +
 	"\xbaH\ar\x05\x10\x01\x18\xa0\x01R\x05title\x12%\n" +
 	"\bcategory\x18\x03 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@R\bcategory\x12*\n" +
 	"\vdescription\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\xd0\x0fR\vdescription\x12#\n" +
-	"\x06script\x18\x05 \x01(\tB\v\xbaH\br\x06\x10\x01\x18\x80\xfa\x01R\x06script\"\xf6\x02\n" +
+	"\x06script\x18\x05 \x01(\tB\v\xbaH\br\x06\x10\x01\x18\x80\xfa\x01R\x06script\"\xca\x03\n" +
 	"\x14ExecuteScriptRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12;\n" +
 	"\x12default_project_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01H\x00R\x10defaultProjectId\x88\x01\x01\x12#\n" +
 	"\x06script\x18\x04 \x01(\tB\v\xbaH\br\x06\x10\x01\x18\x80\x80\bR\x06script\x12?\n" +
 	"\x04mode\x18\x05 \x01(\x0e2!.flowsk.language.v1.ExecutionModeB\b\xbaH\x05\x82\x01\x02\x10\x01R\x04mode\x12R\n" +
-	"\x0eoutput_density\x18\x06 \x01(\x0e2!.flowsk.language.v1.OutputDensityB\b\xbaH\x05\x82\x01\x02\x10\x01R\routputDensityB\x15\n" +
-	"\x13_default_project_id\"\xa4\x03\n" +
+	"\x0eoutput_density\x18\x06 \x01(\x0e2!.flowsk.language.v1.OutputDensityB\b\xbaH\x05\x82\x01\x02\x10\x01R\routputDensity\x12;\n" +
+	"\x12default_git_branch\x18\a \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01H\x01R\x10defaultGitBranch\x88\x01\x01B\x15\n" +
+	"\x13_default_project_idB\x15\n" +
+	"\x13_default_git_branch\"\xa4\x03\n" +
 	"\x15ExecuteScriptResponse\x12\x1c\n" +
 	"\tcommitted\x18\x01 \x01(\bR\tcommitted\x12H\n" +
 	"\x0eeffective_mode\x18\x02 \x01(\x0e2!.flowsk.language.v1.ExecutionModeR\reffectiveMode\x128\n" +

@@ -108,6 +108,9 @@ type Objective struct {
 	// TargetDate is an optional UTC target completion timestamp.
 	TargetDate *time.Time
 
+	// GitBranch is the optional logical Git branch name associated with this objective.
+	GitBranch string
+
 	// CreatedBy identifies the human or agent ActorID that authored the objective.
 	CreatedBy uuid.UUID
 
@@ -178,6 +181,9 @@ type CreateObjectiveInput struct {
 
 	// TargetDate is an optional UTC milestone deadline.
 	TargetDate *time.Time
+
+	// GitBranch optionally associates this objective with a logical Git branch or worktree.
+	GitBranch string
 }
 
 // UpdateObjectiveInput carries partial updates to an existing Objective.
@@ -208,6 +214,9 @@ type UpdateObjectiveInput struct {
 
 	// TargetDate updates the optional target date when non-nil.
 	TargetDate *time.Time
+
+	// GitBranch replaces the associated logical Git branch when non-nil (empty string clears it).
+	GitBranch *string
 }
 
 // ListObjectivesFilter constrains workspace- and project-scoped objective queries.
@@ -224,9 +233,44 @@ type ListObjectivesFilter struct {
 	// Status optionally filters objectives by lifecycle state.
 	Status *Status
 
+	// GitBranch optionally restricts results to objectives matching a logical feature branch
+	// (base branches main/master/dev/develop show all).
+	GitBranch string
+
+	// UnbranchedOnly restricts results to objectives without an assigned Git branch when true.
+	UnbranchedOnly bool
+
 	// Limit caps returned row count.
 	Limit int32
 
 	// Offset specifies pagination offset.
 	Offset int32
+}
+
+// CompletePlanInput carries parameters for explicitly marking an objective's
+// planning phase complete (promoting draft objectives to active and emitting a
+// plan.completed audit/webhook event).
+type CompletePlanInput struct {
+	// WorkspaceID is the mandatory tenant scope verified against caller identity.
+	WorkspaceID uuid.UUID
+
+	// ObjectiveID identifies the objective whose plan is ready.
+	ObjectiveID uuid.UUID
+
+	// Note is an optional summary or handoff note attached to the completion event.
+	Note string
+}
+
+// PlanCompletionSnapshot is serialized into the `objective_plan` audit entry
+// NewValues payload so downstream observers (such as the webhook outbox hook)
+// receive the promoted objective together with the operator note and prior status.
+type PlanCompletionSnapshot struct {
+	// Objective reflects the persisted objective state after plan completion.
+	Objective Objective
+
+	// Note holds the optional completion summary note.
+	Note string
+
+	// PreviousStatus captures the objective status prior to CompletePlan.
+	PreviousStatus Status
 }

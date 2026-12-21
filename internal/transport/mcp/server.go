@@ -155,6 +155,21 @@ type Config struct {
 	// to mutations in this MCP session.
 	DefaultActorID string
 
+	// DefaultBranch provides an optional default logical Git branch scope
+	// (for example, "feat/branch-views"). Base branches ("main", "master",
+	// "dev", "develop", "HEAD", "detached") impose no filter.
+	DefaultBranch string
+
+	// DynamicBranchCWD signals runtime wiring (such as internal/app) to attach
+	// a live working-directory BranchResolver for stdio MCP sessions when no
+	// explicit branch or --all-branches override was supplied.
+	DynamicBranchCWD bool
+
+	// BranchResolver optionally resolves the current logical Git branch
+	// dynamically per tool call when neither an explicit branch argument nor
+	// DefaultBranch is set.
+	BranchResolver func(ctx context.Context) string
+
 	// MaxTokensDefault caps serialized tool output budgets when a tool call omits
 	// an explicit max_tokens override (0 delegates to domain defaults).
 	MaxTokensDefault int
@@ -176,6 +191,8 @@ type ExecuteScriptInput struct {
 	WorkspaceID    string
 	ProjectID      string
 	ActorID        string
+	Branch         string
+	AllBranches    bool
 	Script         string
 	DryRun         bool
 	IdempotencyKey string
@@ -253,6 +270,8 @@ type DigestInput struct {
 	WorkspaceID    string
 	ProjectID      string
 	ObjectiveID    string
+	Branch         string
+	AllBranches    bool
 	IncludeBlocked bool
 	Limit          int
 	MaxTokens      int
@@ -280,6 +299,8 @@ type ProjectDigestProvider interface {
 type SearchInput struct {
 	WorkspaceID string
 	ProjectID   string
+	Branch      string
+	AllBranches bool
 	Query       string
 	Scope       string
 	State       string

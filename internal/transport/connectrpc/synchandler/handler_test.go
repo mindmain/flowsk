@@ -547,3 +547,117 @@ func TestSyncHandler_ValidationAndErrorMapping(t *testing.T) {
 		t.Fatalf("HandlerSet.Validate() with Sync!=nil failed: %v", err)
 	}
 }
+
+// TestSyncHandler_GitBranchRoundTrip verifies that SyncService preserves logical
+// git_branch metadata on objectives, tasks, and questions across ConnectRPC
+// snapshot export and import.
+func TestSyncHandler_GitBranchRoundTrip(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	src := startPeerNode(t, "branch-src", "")
+	dst := startPeerNode(t, "branch-dst", "")
+
+	wsID := uuid.New()
+	actorID := uuid.New()
+	projID := uuid.New()
+	objID := uuid.New()
+	taskID := uuid.New()
+	qID := uuid.New()
+
+	err := src.adapter.TxManager().WithNoAuditTransaction(ctx, func(txCtx context.Context, scope tx.Scope) error {
+		wTx := src.adapter.WorkspaceRepository().WithScope(scope)
+		if err := wTx.Create(txCtx, workspace.Workspace{ID: wsID, Slug: "ws-br", Name: "Branch WS"}); err != nil {
+			return err
+		}
+		if err := wTx.UpsertMember(txCtx, workspace.WorkspaceMember{
+			WorkspaceID: wsID,
+			ActorID:     actorID,
+			Kind:        authctx.ActorKindAgent,
+			Handle:      "sync-bot",
+			DisplayName: "Sync Bot",
+			Role:        workspace.MemberRoleOwner,
+		}); err != nil {
+			return err
+		}
+		if err := src.adapter.ProjectRepository().WithScope(scope).Create(txCtx, project.Project{
+			ID:          projID,
+			WorkspaceID: wsID,
+			Slug:        "br",
+			KeyPrefix:   "BR",
+			Name:        "Branch Project",
+			Status:      project.StatusActive,
+			CreatedBy:   actorID,
+		}); err != nil {
+			return err
+		}
+		if err := src.adapter.ObjectiveRepository().WithScope(scope).Create(txCtx, objective.Objective{
+			ID:          objID,
+			WorkspaceID: wsID,
+			ProjectID:   projID,
+			Slug:        "alpha-goal",
+			Title:       "Alpha Goal",
+			Kind:        objective.KindGoal,
+			Status:      objective.StatusActive,
+			GitBranch:   "feat/obj-branch",
+			CreatedBy:   actorID,
+		}); err != nil {
+			return err
+		}
+		if err := src.adapter.TaskRepository().WithScope(scope).Create(txCtx, task.Task{
+			ID:          taskID,
+			WorkspaceID: wsID,
+			ProjectID:   projID,
+			ObjectiveID: &objID,
+			Key:         "BR-1",
+			Kind:        task.KindFeature,
+			Title:       "Branch Task",
+			Status:      task.StatusReady,
+			Priority:    task.PriorityHigh,
+			GitBranch:   "feat/task-branch",
+			CreatedBy:   actorID,
+		}); err != nil {
+			return err
+		}
+		return src.adapter.QuestionRepository().WithScope(scope).Create(txCtx, question.Question{
+			ID:             qID,
+			WorkspaceID:    wsID,
+			ProjectID:      projID,
+			ObjectiveID:    &objID,
+			TaskID:         &taskID,
+			Identifier:     "BR-Q1",
+			SequenceNumber: 1,
+			Title:          "Branch question?",
+			Status:         question.StatusOpen,
+			PriorityRank:   2,
+			GitBranch:      "feat/q-branch",
+			AskedByActorID: actorID,
+		})
+	})
+	if err != nil {
+		t.Fatalf("seed branch source: %v", err)
+	}
+
+	expResp, err := src.client.ExportSnapshot(ctx, connect.NewRequest(&flowsk_sync_pb.ExportSnapshotRequest{}))
+	if err != nil {
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	if _, err := dst.client.ImportSnapshot(ctx, connect.NewRequest(&flowsk_sync_pb.ImportSnapshotRequest{
+		Snapshot: expResp.Msg.GetSnapshot(),
+	})); err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
+	}
+
+	gotObj, err := dst.adapter.ObjectiveRepository().GetByID(ctx, wsID, objID)
+	if err != nil || gotObj.GitBranch != "feat/obj-branch" {
+		t.Fatalf("imported objective GitBranch=%q err=%v, want feat/obj-branch", gotObj.GitBranch, err)
+	}
+	gotTask, err := dst.adapter.TaskRepository().GetByID(ctx, wsID, taskID)
+	if err != nil || gotTask.GitBranch != "feat/task-branch" {
+		t.Fatalf("imported task GitBranch=%q err=%v, want feat/task-branch", gotTask.GitBranch, err)
+	}
+	gotQ, err := dst.adapter.QuestionRepository().GetByID(ctx, wsID, qID)
+	if err != nil || gotQ.GitBranch != "feat/q-branch" {
+		t.Fatalf("imported question GitBranch=%q err=%v, want feat/q-branch", gotQ.GitBranch, err)
+	}
+}

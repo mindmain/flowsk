@@ -595,14 +595,14 @@ func exportSQLiteSnapshotFiltered(
 	}
 
 	// 7. objectives
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at FROM objectives`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at, git_branch FROM objectives`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
 	for rows.Next() {
-		var idStr, wsStr, projStr, title, desc, kind, status, createdStr, updatedStr string
+		var idStr, wsStr, projStr, title, desc, kind, status, createdStr, updatedStr, gitBranch string
 		var parentPtr, startsPtr, targetPtr, createdByPtr, delPtr *string
-		if sErr := rows.Scan(&idStr, &wsStr, &projStr, &parentPtr, &title, &desc, &kind, &status, &startsPtr, &targetPtr, &createdByPtr, &createdStr, &updatedStr, &delPtr); sErr != nil {
+		if sErr := rows.Scan(&idStr, &wsStr, &projStr, &parentPtr, &title, &desc, &kind, &status, &startsPtr, &targetPtr, &createdByPtr, &createdStr, &updatedStr, &delPtr, &gitBranch); sErr != nil {
 			_ = rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan objective: %w", op, sErr)
 		}
@@ -621,6 +621,7 @@ func exportSQLiteSnapshotFiltered(
 			StartsAt:          parseNullableSQLiteTime(startsPtr),
 			TargetDate:        parseNullableSQLiteTime(targetPtr),
 			CreatedByActorID:  parseOptionalUUID(createdByPtr),
+			GitBranch:         gitBranch,
 			CreatedAt:         db.ParseSQLiteTime(createdStr),
 			UpdatedAt:         db.ParseSQLiteTime(updatedStr),
 			DeletedAt:         parseNullableSQLiteTime(delPtr),
@@ -631,25 +632,25 @@ func exportSQLiteSnapshotFiltered(
 	}
 
 	// 8. tasks
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted FROM tasks`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, parent_task_id, state_id, sequence_number, identifier, kind, priority, title, description, acceptance_criteria, estimate_points, reporter_actor_id, assignee_actor_id, claimed_by_actor_id, claim_token, claim_expires_at, completed_at, created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at, external_provider, external_url, external_status, external_updated_at, last_synced_at, external_content_hash, external_upstream_drifted, git_branch FROM tasks`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
 	for rows.Next() {
 		var (
-			idStr, wsStr, projStr, stateStr, ident, kind, title, desc, ac, createdStr, updatedStr string
-			seq, prio, hasMD, extDrifted                                                          int64
-			objPtr, parentPtr, repPtr, assPtr, claimedPtr, claimTokPtr                            *string
-			claimExpPtr, compPtr, delPtr, extIDPtr, lastSigPtr                                    *string
-			extProvPtr, extURLPtr, extStatusPtr, extUpdPtr, lastSyncPtr, extHashPtr               *string
-			estPtr                                                                                *int64
+			idStr, wsStr, projStr, stateStr, ident, kind, title, desc, ac, createdStr, updatedStr, gitBranch string
+			seq, prio, hasMD, extDrifted                                                                     int64
+			objPtr, parentPtr, repPtr, assPtr, claimedPtr, claimTokPtr                                       *string
+			claimExpPtr, compPtr, delPtr, extIDPtr, lastSigPtr                                               *string
+			extProvPtr, extURLPtr, extStatusPtr, extUpdPtr, lastSyncPtr, extHashPtr                          *string
+			estPtr                                                                                           *int64
 		)
 		if sErr := rows.Scan(
 			&idStr, &wsStr, &projStr, &objPtr, &parentPtr, &stateStr,
 			&seq, &ident, &kind, &prio, &title, &desc, &ac, &estPtr,
 			&repPtr, &assPtr, &claimedPtr, &claimTokPtr, &claimExpPtr, &compPtr,
 			&createdStr, &updatedStr, &delPtr, &hasMD, &extIDPtr, &lastSigPtr,
-			&extProvPtr, &extURLPtr, &extStatusPtr, &extUpdPtr, &lastSyncPtr, &extHashPtr, &extDrifted,
+			&extProvPtr, &extURLPtr, &extStatusPtr, &extUpdPtr, &lastSyncPtr, &extHashPtr, &extDrifted, &gitBranch,
 		); sErr != nil {
 			_ = rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan task: %w", op, sErr)
@@ -694,6 +695,7 @@ func exportSQLiteSnapshotFiltered(
 			LastSyncedAt:            parseNullableSQLiteTime(lastSyncPtr),
 			ExternalContentHash:     extHashPtr,
 			ExternalUpstreamDrifted: extDrifted != 0,
+			GitBranch:               gitBranch,
 			CreatedAt:               db.ParseSQLiteTime(createdStr),
 			UpdatedAt:          db.ParseSQLiteTime(updatedStr),
 			DeletedAt:          parseNullableSQLiteTime(delPtr),
@@ -792,18 +794,18 @@ func exportSQLiteSnapshotFiltered(
 	}
 
 	// 12. questions
-	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at, created_at, updated_at, deleted_at FROM questions`, wsFilterClause)
+	rows, err = queryRows(`SELECT id, workspace_id, project_id, objective_id, task_id, sequence_number, identifier, title, context, status, priority_rank, answer, answer_mode, options_json, allow_custom_answer, selected_option_ids_json, asked_by_actor_id, answered_by_actor_id, answered_at, submitted_at, submitted_note, external_provider, external_task_id, external_comment_id, external_comment_url, external_replies_json, external_last_synced_at, created_at, updated_at, deleted_at, git_branch FROM questions`, wsFilterClause)
 	if err != nil {
 		return domainsync.InstanceSnapshot{}, db.MapSQLDriverError(op, err)
 	}
 	for rows.Next() {
 		var (
-			idStr, wsStr, projStr, ident, title, ctxBody, status, answer, createdStr, updatedStr string
-			answerMode, optionsJSON, selectedOptionIDsJSON, submittedNote                        string
-			extProvider, extTaskID, extCommentID, extCommentURL, extRepliesJSON                  string
-			seq, prio, allowCustomInt                                                            int64
-			objPtr, taskPtr, askedByPtr, answeredByPtr, answeredAtPtr, submittedAtPtr            *string
-			extLastSyncedPtr, delPtr                                                             *string
+			idStr, wsStr, projStr, ident, title, ctxBody, status, answer, createdStr, updatedStr, gitBranch string
+			answerMode, optionsJSON, selectedOptionIDsJSON, submittedNote                                   string
+			extProvider, extTaskID, extCommentID, extCommentURL, extRepliesJSON                             string
+			seq, prio, allowCustomInt                                                                       int64
+			objPtr, taskPtr, askedByPtr, answeredByPtr, answeredAtPtr, submittedAtPtr                       *string
+			extLastSyncedPtr, delPtr                                                                        *string
 		)
 		if sErr := rows.Scan(
 			&idStr, &wsStr, &projStr, &objPtr, &taskPtr, &seq, &ident,
@@ -812,7 +814,7 @@ func exportSQLiteSnapshotFiltered(
 			&askedByPtr, &answeredByPtr,
 			&answeredAtPtr, &submittedAtPtr, &submittedNote,
 			&extProvider, &extTaskID, &extCommentID, &extCommentURL, &extRepliesJSON, &extLastSyncedPtr,
-			&createdStr, &updatedStr, &delPtr,
+			&createdStr, &updatedStr, &delPtr, &gitBranch,
 		); sErr != nil {
 			_ = rows.Close()
 			return domainsync.InstanceSnapshot{}, fmt.Errorf("%s: scan question: %w", op, sErr)
@@ -848,6 +850,7 @@ func exportSQLiteSnapshotFiltered(
 			ExternalCommentURL:    extCommentURL,
 			ExternalRepliesJSON:   extRepliesJSON,
 			ExternalLastSyncedAt:  parseNullableSQLiteTime(extLastSyncedPtr),
+			GitBranch:             gitBranch,
 			CreatedAt:             db.ParseSQLiteTime(createdStr),
 			UpdatedAt:             db.ParseSQLiteTime(updatedStr),
 			DeletedAt:             parseNullableSQLiteTime(delPtr),
@@ -1348,12 +1351,12 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 	// 7. objectives (2-pass so arbitrary parent trees succeed regardless of order).
 	for _, r := range s.Objectives {
 		if _, err := sqlTx.ExecContext(ctx, `
-			INSERT INTO objectives (id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at)
-			VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO objectives (id, workspace_id, project_id, parent_objective_id, title, description, kind, status, starts_at, target_date, created_by_actor_id, created_at, updated_at, deleted_at, git_branch)
+			VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			r.ID.String(), r.WorkspaceID.String(), r.ProjectID.String(), r.Title, r.Description, r.Kind, r.Status,
 			formatSQLiteTimePtr(r.StartsAt), formatSQLiteTimePtr(r.TargetDate), formatUUIDPtr(r.CreatedByActorID),
-			formatSQLiteTimeReq(r.CreatedAt), formatSQLiteTimeReq(r.UpdatedAt), formatSQLiteTimePtr(r.DeletedAt),
+			formatSQLiteTimeReq(r.CreatedAt), formatSQLiteTimeReq(r.UpdatedAt), formatSQLiteTimePtr(r.DeletedAt), r.GitBranch,
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}
@@ -1381,8 +1384,8 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 				claimed_by_actor_id, claim_token, claim_expires_at, completed_at,
 				created_at, updated_at, deleted_at, has_markdown_doc, external_id, last_signal_at,
 				external_provider, external_url, external_status, external_updated_at,
-				last_synced_at, external_content_hash, external_upstream_drifted
-			) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				last_synced_at, external_content_hash, external_upstream_drifted, git_branch
+			) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			r.ID.String(), r.WorkspaceID.String(), r.ProjectID.String(), formatUUIDPtr(r.ObjectiveID),
 			r.StateID.String(), r.SequenceNumber, r.Identifier, r.Kind, int64(r.Priority), r.Title, r.Description,
@@ -1391,7 +1394,7 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 			formatSQLiteTimeReq(r.CreatedAt), formatSQLiteTimeReq(r.UpdatedAt), formatSQLiteTimePtr(r.DeletedAt),
 			boolToSQLiteInt(r.HasMarkdownDoc), r.ExternalID, formatSQLiteTimePtr(r.LastSignalAt),
 			r.ExternalProvider, r.ExternalURL, r.ExternalStatus, formatSQLiteTimePtr(r.ExternalUpdatedAt),
-			formatSQLiteTimePtr(r.LastSyncedAt), r.ExternalContentHash, boolToSQLiteInt(r.ExternalUpstreamDrifted),
+			formatSQLiteTimePtr(r.LastSyncedAt), r.ExternalContentHash, boolToSQLiteInt(r.ExternalUpstreamDrifted), r.GitBranch,
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}
@@ -1474,8 +1477,8 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 				answered_at, submitted_at, submitted_note,
 				external_provider, external_task_id, external_comment_id,
 				external_comment_url, external_replies_json, external_last_synced_at,
-				created_at, updated_at, deleted_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				created_at, updated_at, deleted_at, git_branch
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			r.ID.String(), r.WorkspaceID.String(), r.ProjectID.String(),
 			formatUUIDPtr(r.ObjectiveID), formatUUIDPtr(r.TaskID), r.SequenceNumber, r.Identifier,
@@ -1486,7 +1489,7 @@ func insertSQLiteSnapshotData(ctx context.Context, op string, sqlTx *sql.Tx, s d
 			formatSQLiteTimePtr(r.SubmittedAt), r.SubmittedNote,
 			r.ExternalProvider, r.ExternalTaskID, r.ExternalCommentID,
 			r.ExternalCommentURL, extRepliesJSON, formatSQLiteTimePtr(r.ExternalLastSyncedAt),
-			formatSQLiteTimeReq(r.CreatedAt), formatSQLiteTimeReq(r.UpdatedAt), formatSQLiteTimePtr(r.DeletedAt),
+			formatSQLiteTimeReq(r.CreatedAt), formatSQLiteTimeReq(r.UpdatedAt), formatSQLiteTimePtr(r.DeletedAt), r.GitBranch,
 		); err != nil {
 			return db.MapSQLDriverError(op, err)
 		}

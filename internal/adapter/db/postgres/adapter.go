@@ -30,6 +30,7 @@ import (
 	"github.com/mindmain/flowsk/internal/domain/task"
 	"github.com/mindmain/flowsk/internal/domain/tracker"
 	"github.com/mindmain/flowsk/internal/domain/tx"
+	"github.com/mindmain/flowsk/internal/domain/webhook"
 	"github.com/mindmain/flowsk/internal/domain/workspace"
 	"github.com/pressly/goose/v3"
 )
@@ -97,8 +98,12 @@ type Adapter struct {
 	taskRepo      task.Repository
 	questionRepo  question.Repository
 	trackerRepo   tracker.Repository
+	webhookRepo   webhook.Repository
 	auditRepo     audit.Repository
 	instanceRepo  db.InstanceRepository
+
+	hookMu     sync.RWMutex
+	commitHook tx.TxCommitHook
 }
 
 // Compile-time check ensuring *Adapter satisfies db.DatabaseAdapter.
@@ -155,6 +160,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 	a.taskRepo = &TaskRepository{adapter: a}
 	a.questionRepo = &QuestionRepository{adapter: a}
 	a.trackerRepo = &TrackerRepository{adapter: a}
+	a.webhookRepo = &WebhookRepository{adapter: a}
 	a.auditRepo = &AuditRepository{adapter: a}
 	a.instanceRepo = &InstanceRepository{adapter: a}
 	return a, nil
@@ -260,6 +266,26 @@ func (a *Adapter) TrackerRepository() tracker.Repository {
 	return a.trackerRepo
 }
 
+// WebhookRepository returns the PostgreSQL `webhook.Repository` implementation.
+func (a *Adapter) WebhookRepository() webhook.Repository {
+	return a.webhookRepo
+}
+
+// SetCommitHook registers or clears the transactional `tx.TxCommitHook` invoked
+// for audited transactions on this PostgreSQL adapter.
+func (a *Adapter) SetCommitHook(hook tx.TxCommitHook) {
+	a.hookMu.Lock()
+	a.commitHook = hook
+	a.hookMu.Unlock()
+}
+
+func (a *Adapter) getCommitHook() tx.TxCommitHook {
+	a.hookMu.RLock()
+	hook := a.commitHook
+	a.hookMu.RUnlock()
+	return hook
+}
+
 // AuditRepository returns the PostgreSQL `audit.Repository` implementation.
 func (a *Adapter) AuditRepository() audit.Repository {
 	return a.auditRepo
@@ -326,22 +352,41 @@ func (m *postgresTxManager) runTx(ctx context.Context, op string, auditEnabled b
 	}
 
 	queries := bridge.QueriesForTx(pgxTx)
+	recorder := &postgresAuditRecorder{
+		queries:      queries,
+		auditEnabled: auditEnabled,
+	}
 	scope := &postgresTxScope{
 		pgxTx:        pgxTx,
 		auditEnabled: auditEnabled,
-		recorder: &postgresAuditRecorder{
-			queries:      queries,
-			auditEnabled: auditEnabled,
-		},
+		recorder:     recorder,
 	}
 
 	if err := fn(ctx, scope); err != nil {
 		return err
 	}
+
+	var (
+		hook     tx.TxCommitHook
+		enqueued int
+	)
+	if auditEnabled && len(recorder.entries) > 0 {
+		hook = m.adapter.getCommitHook()
+		if hook != nil {
+			enqueued, err = hook.BeforeCommit(ctx, scope, recorder.entries)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	if err := pgxTx.Commit(ctx); err != nil {
 		return fmt.Errorf("%s: commit tx: %w", op, db.MapSQLDriverError(op, err))
 	}
 	committed = true
+	if hook != nil {
+		hook.AfterCommit(enqueued)
+	}
 	return nil
 }
 
@@ -368,6 +413,7 @@ func (s *postgresTxScope) TxHandle() tx.DialectTxHandle {
 type postgresAuditRecorder struct {
 	queries      sqlcgen.Querier
 	auditEnabled bool
+	entries      []tx.AuditEntry
 }
 
 func (r *postgresAuditRecorder) Record(ctx context.Context, entry tx.AuditEntry) error {
@@ -409,7 +455,12 @@ func (r *postgresAuditRecorder) Record(ctx context.Context, entry tx.AuditEntry)
 		OldValuesJson: cloned.OldValues,
 		NewValuesJson: cloned.NewValues,
 	})
-	return db.MapSQLDriverError(op, err)
+	if err != nil {
+		return db.MapSQLDriverError(op, err)
+	}
+	cloned.ID = recordID
+	r.entries = append(r.entries, cloned)
+	return nil
 }
 
 // postgresMigrationRunner executes embedded Goose PostgreSQL migrations via `stdlib.OpenDBFromPool`.

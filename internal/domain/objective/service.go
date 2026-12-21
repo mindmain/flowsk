@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mindmain/flowsk/internal/domain/authctx"
 	"github.com/mindmain/flowsk/internal/domain/errs"
+	"github.com/mindmain/flowsk/internal/domain/gitref"
 	"github.com/mindmain/flowsk/internal/domain/tx"
 )
 
@@ -45,6 +46,11 @@ type Service interface {
 
 	// DeleteObjective soft-deletes an Objective inside an atomic audited transaction.
 	DeleteObjective(ctx context.Context, workspaceID, objectiveID uuid.UUID) error
+
+	// CompletePlan marks planning complete on a draft or active Objective inside an
+	// atomic audited transaction, promoting draft objectives to active and emitting
+	// an `objective_plan` audit record.
+	CompletePlan(ctx context.Context, in CompletePlanInput) (Objective, error)
 }
 
 // ServiceSkeleton implements Service with multi-tenant workspace isolation,
@@ -134,6 +140,10 @@ func (s *ServiceSkeleton) CreateObjective(ctx context.Context, in CreateObjectiv
 	if critViolation != nil {
 		violations = append(violations, *critViolation)
 	}
+	gitBranch, branchViolation := gitref.NormalizeBranch(in.GitBranch)
+	if branchViolation != nil {
+		violations = append(violations, *branchViolation)
+	}
 	if len(violations) > 0 {
 		return Objective{}, errs.Validation(op, "invalid objective creation parameters", violations...)
 	}
@@ -157,6 +167,7 @@ func (s *ServiceSkeleton) CreateObjective(ctx context.Context, in CreateObjectiv
 		Status:          status,
 		PriorityRank:    in.PriorityRank,
 		TargetDate:      targetDate,
+		GitBranch:       gitBranch,
 		CreatedBy:       caller.ActorID,
 		CreatedAt:       now,
 		UpdatedAt:       now,
@@ -283,11 +294,16 @@ func (s *ServiceSkeleton) ListObjectives(ctx context.Context, filter ListObjecti
 			Description: "offset must be >= 0",
 		})
 	}
+	normBranch, branchViolation := gitref.NormalizeBranch(filter.GitBranch)
+	if branchViolation != nil {
+		violations = append(violations, *branchViolation)
+	}
 	if len(violations) > 0 {
 		return nil, errs.Validation(op, "invalid objective list filter", violations...)
 	}
 
 	normalized := filter
+	normalized.GitBranch = gitref.EffectiveFilter(normBranch)
 	if normalized.Limit <= 0 {
 		normalized.Limit = defaultListObjectivesLimit
 	} else if normalized.Limit > maxListObjectivesLimit {
@@ -369,6 +385,14 @@ func (s *ServiceSkeleton) UpdateObjective(ctx context.Context, in UpdateObjectiv
 			violations = append(violations, *critViolation)
 		}
 	}
+	var nextBranch string
+	if in.GitBranch != nil {
+		var branchViolation *errs.FieldViolation
+		nextBranch, branchViolation = gitref.NormalizeBranch(*in.GitBranch)
+		if branchViolation != nil {
+			violations = append(violations, *branchViolation)
+		}
+	}
 	if len(violations) > 0 {
 		return Objective{}, errs.Validation(op, "invalid objective update parameters", violations...)
 	}
@@ -418,6 +442,9 @@ func (s *ServiceSkeleton) UpdateObjective(ctx context.Context, in UpdateObjectiv
 				next.TargetDate = &td
 			}
 		}
+		if in.GitBranch != nil {
+			next.GitBranch = nextBranch
+		}
 		next.UpdatedAt = now
 
 		if err := scopedRepo.Update(ctx, next.Clone()); err != nil {
@@ -446,6 +473,93 @@ func (s *ServiceSkeleton) UpdateObjective(ctx context.Context, in UpdateObjectiv
 		return Objective{}, err
 	}
 
+	return updated.Clone(), nil
+}
+
+// CompletePlan marks planning complete on a draft or active Objective inside an
+// atomic audited transaction, promoting draft objectives to active and emitting
+// an `objective_plan` audit record so webhooks receive `plan.completed`.
+func (s *ServiceSkeleton) CompletePlan(ctx context.Context, in CompletePlanInput) (Objective, error) {
+	const op = "objective.Service.CompletePlan"
+	if err := checkContext(ctx, op); err != nil {
+		return Objective{}, err
+	}
+	caller, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID)
+	if err != nil {
+		return Objective{}, err
+	}
+	if err := s.ensureWriteReady(op); err != nil {
+		return Objective{}, err
+	}
+
+	note := strings.TrimSpace(in.Note)
+	var violations []errs.FieldViolation
+	if in.ObjectiveID == uuid.Nil {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "objective_id",
+			Description: "objective_id must be a non-nil UUID",
+		})
+	}
+	if utf8.RuneCountInString(note) > 4000 {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "note",
+			Description: "note must not exceed 4000 characters",
+		})
+	}
+	if len(violations) > 0 {
+		return Objective{}, errs.Validation(op, "invalid complete plan parameters", violations...)
+	}
+
+	var updated Objective
+	if err := s.txMgr.WithTransaction(ctx, func(ctx context.Context, scope tx.Scope) error {
+		scopedRepo := s.repo.WithScope(scope)
+		current, err := scopedRepo.GetByID(ctx, in.WorkspaceID, in.ObjectiveID)
+		if err != nil {
+			return err
+		}
+		if current.Status == StatusAchieved || current.Status == StatusDropped {
+			return errs.New(errs.ErrPreconditionFailed, op, "achieved or dropped objective cannot be marked plan completed")
+		}
+		oldSnapshot, err := marshalSnapshot(op, current)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		next := current.Clone()
+		if current.Status == StatusDraft {
+			next.Status = StatusActive
+			next.UpdatedAt = now
+			if err := scopedRepo.Update(ctx, next.Clone()); err != nil {
+				return err
+			}
+		}
+		planSnap := PlanCompletionSnapshot{
+			Objective:      next.Clone(),
+			Note:           note,
+			PreviousStatus: current.Status,
+		}
+		newSnapshot, err := marshalSnapshot(op, planSnap)
+		if err != nil {
+			return err
+		}
+		if err := scope.Audit().Record(ctx, tx.AuditEntry{
+			ID:           newUUID(),
+			WorkspaceID:  in.WorkspaceID,
+			ActorID:      caller.ActorID,
+			Action:       tx.AuditActionTransition,
+			ResourceType: "objective_plan",
+			ResourceID:   current.ID.String(),
+			OldValues:    oldSnapshot,
+			NewValues:    newSnapshot,
+			OccurredAt:   now,
+		}); err != nil {
+			return err
+		}
+		updated = next
+		return nil
+	}); err != nil {
+		return Objective{}, err
+	}
 	return updated.Clone(), nil
 }
 
