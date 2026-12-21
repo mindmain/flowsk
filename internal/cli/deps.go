@@ -1207,6 +1207,9 @@ type TaskView struct {
 	// Comments holds recent structured timeline comments when requested.
 	Comments []CommentView `json:"comments,omitempty"`
 
+	// Questions holds active non-dismissed clarification questions linked to this task.
+	Questions []QuestionView `json:"questions,omitempty"`
+
 	// HasMarkdownDoc reports whether an extended Markdown document exists for this task.
 	HasMarkdownDoc bool `json:"has_markdown_doc,omitempty"`
 
@@ -2393,6 +2396,24 @@ type AnswerQuestionInput struct {
 	Actor string `json:"actor,omitempty"`
 }
 
+// SubmitQuestionInput carries parameters for `flowsk question submit`.
+type SubmitQuestionInput struct {
+	// Workspace identifies the owning workspace UUID or slug.
+	Workspace string `json:"workspace"`
+
+	// Project optionally scopes lookup.
+	Project string `json:"project,omitempty"`
+
+	// Question identifies the target question UUID or compact key.
+	Question string `json:"question"`
+
+	// Note records an optional external tracking reference (e.g., ClickUp ticket/comment link).
+	Note string `json:"note,omitempty"`
+
+	// Actor identifies the principal marking the question as submitted externally.
+	Actor string `json:"actor,omitempty"`
+}
+
 // ReopenQuestionInput carries parameters for `flowsk question reopen`.
 type ReopenQuestionInput struct {
 	// Workspace identifies the owning workspace UUID or slug.
@@ -2444,7 +2465,7 @@ type DeleteQuestionInput struct {
 	Actor string `json:"actor,omitempty"`
 }
 
-// QuestionView represents an open, answered, or dismissed clarification question.
+// QuestionView represents an open, submitted, answered, or dismissed clarification question.
 type QuestionView struct {
 	// ID is the immutable question UUID or identifier.
 	ID string `json:"id"`
@@ -2476,7 +2497,7 @@ type QuestionView struct {
 	// Context holds the optional Markdown background details.
 	Context string `json:"context,omitempty"`
 
-	// Status tracks the resolution lifecycle ("open", "answered", "dismissed").
+	// Status tracks the resolution lifecycle ("open", "submitted", "answered", "dismissed").
 	Status string `json:"status"`
 
 	// Priority ranks urgency (0=none, 1=urgent .. 4=low).
@@ -2496,6 +2517,12 @@ type QuestionView struct {
 
 	// Answer holds the authoritative Markdown answer or dismissal rationale once resolved.
 	Answer string `json:"answer,omitempty"`
+
+	// SubmittedAt is the UTC timestamp when the question was marked externally submitted.
+	SubmittedAt *time.Time `json:"submitted_at,omitempty"`
+
+	// SubmittedNote records an optional external tracking note (e.g., ClickUp reference).
+	SubmittedNote string `json:"submitted_note,omitempty"`
 
 	// AskedBy identifies the actor handle or UUID that raised the question.
 	AskedBy string `json:"asked_by,omitempty"`
@@ -3720,7 +3747,10 @@ type QuestionClient interface {
 	// AnswerQuestion records an authoritative answer and marks the question answered.
 	AnswerQuestion(ctx context.Context, in AnswerQuestionInput) (QuestionView, error)
 
-	// ReopenQuestion returns a resolved or dismissed question to open status.
+	// SubmitQuestion marks a question as externally submitted (awaiting client reply).
+	SubmitQuestion(ctx context.Context, in SubmitQuestionInput) (QuestionView, error)
+
+	// ReopenQuestion returns a submitted, answered, or dismissed question to open status.
 	ReopenQuestion(ctx context.Context, in ReopenQuestionInput) (QuestionView, error)
 
 	// DismissQuestion closes a question as dismissed with an optional rationale.

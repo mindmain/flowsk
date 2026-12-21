@@ -47,7 +47,7 @@ type SearchQuery struct {
 	// Statuses restricts tasks to one or more canonical workflow states.
 	Statuses []task.Status
 
-	// QuestionStatuses restricts questions to one or more lifecycle statuses ("open", "answered", "dismissed").
+	// QuestionStatuses restricts questions to one or more lifecycle statuses ("open", "submitted", "answered", "dismissed").
 	QuestionStatuses []string
 
 	// HasTaskOnlyStatus reports whether a task-only state filter (done, in_progress, todo, blocked, etc.) was specified.
@@ -272,13 +272,14 @@ declare const flowsk: {
   questions: {
     ask(in: { title: string; context?: string; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string; tasks?: string[]; force?: boolean }): Question;
     create(in: { title: string; context?: string; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean; priority?: 0 | 1 | 2 | 3 | 4 | "none" | "urgent" | "high" | "medium" | "low"; project?: string; objective?: string; task?: string; tasks?: string[]; force?: boolean }): Question;
-    search(query: string, opts?: { project?: string; objective?: string; task?: string; status?: "open" | "answered" | "dismissed"; limit?: number }): Question[];
+    search(query: string, opts?: { project?: string; objective?: string; task?: string; status?: "open" | "submitted" | "answered" | "dismissed"; limit?: number }): Question[];
     get(idOrKey: string): Question;
-    list(filter?: { project?: string; objective?: string; task?: string; status?: "open" | "answered" | "dismissed"; query?: string; limit?: number }): Question[];
+    list(filter?: { project?: string; objective?: string; task?: string; status?: "open" | "submitted" | "answered" | "dismissed"; query?: string; limit?: number }): Question[];
     update(idOrKey: string, patch: { title?: string; context?: string; priority?: number | string; objective?: string | null; task?: string | null; tasks?: string[]; addTasks?: string[]; removeTasks?: string[]; mode?: "text" | "single_select" | "multi_select"; options?: Array<string | { id?: string; label: string; description?: string; recommended?: boolean }>; allowCustom?: boolean }): Question;
     linkTask(idOrKey: string, taskOrTasks: string | string[]): Question;
     unlinkTask(idOrKey: string, taskOrTasks: string | string[]): Question;
     answer(idOrKey: string, answerOrInput: string | { selected?: string | string[]; selectedOptionIds?: string[]; answer?: string; note?: string }): Question;
+    submit(idOrKey: string, note?: string): Question;
     reopen(idOrKey: string, note?: string): Question;
     dismiss(idOrKey: string, reason?: string): Question;
     delete(idOrKey: string): { id: string; key: string; identifier: string; deleted: boolean };
@@ -295,8 +296,8 @@ declare const flowsk: {
     prune(keepLatest?: number): { kept: number; removed: number; dryRun: boolean };
   };
 };
-// Task & TaskDetail expose externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, and externalUpstreamDrifted.
-// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
+// Task & TaskDetail expose externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, externalUpstreamDrifted, markdown (when hasMarkdownDoc is true), and questions (linked non-dismissed Question[] on TaskDetail).
+// Question exposes id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "submitted" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, submittedAt, submittedNote, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
 // Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).`
 }
 
@@ -385,7 +386,7 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Name:      "flowsk.projects.bundle",
 			Category:  "projects",
 			Signature: "flowsk.projects.bundle(slugOrKeyOrOpts?: string | { project?, includeDone?, includeProjectDoc?, includeComments?, includeQuestions? }, opts?): ProjectBundle",
-			Summary:   "Composes the complete Project Markdown blueprint (project charter, open/answered questions, all goals & success criteria, DAG dependency table, and every task's .md specification) in one call.",
+			Summary:   "Composes the complete Project Markdown blueprint (project charter, open/submitted/answered questions, all goals & success criteria, DAG dependency table, and every task's .md specification) in one call.",
 			Example:   `return flowsk.projects.bundle("CORE", { includeDone: false }).markdown;`,
 		},
 		{
@@ -406,7 +407,7 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Name:      "flowsk.goals.bundle",
 			Category:  "goals",
 			Signature: "flowsk.goals.bundle(slugOrId: string, opts?: { project?, includeDone?, includeProjectDoc?, includeComments?, includeQuestions? }): GoalBundle",
-			Summary:   "Composes a supervisor-ready Markdown blueprint for a goal (project charter + goal criteria + open/answered questions + task execution table + DAG blockers + every task's .md spec & handoff notes) in one call.",
+			Summary:   "Composes a supervisor-ready Markdown blueprint for a goal (project charter + goal criteria + goal- and task-linked open/submitted/answered questions + task execution table + DAG blockers + every task's .md spec & handoff notes) in one call.",
 			Example:   `return flowsk.goals.bundle("launch-v1").markdown;`,
 		},
 		{
@@ -462,14 +463,14 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Name:      "flowsk.tasks.next",
 			Category:  "tasks",
 			Signature: "flowsk.tasks.next({ claim?: boolean, ttlSeconds?: number }?): TaskDetail | null",
-			Summary:   "Returns (and optionally claims with an exclusive lease) the highest-priority unblocked ready task.",
+			Summary:   "Returns (and optionally claims with an exclusive lease) the highest-priority unblocked ready task, including inline non-dismissed linked questions.",
 			Example:   `const next = flowsk.tasks.next({ claim: true, ttlSeconds: 1800 });`,
 		},
 		{
 			Name:      "flowsk.tasks.get",
 			Category:  "tasks",
 			Signature: "flowsk.tasks.get(keyOrId: string): TaskDetail",
-			Summary:   "Fetches full task details including description, acceptance criteria, lease holder, and blocker status.",
+			Summary:   "Fetches full task details including description, acceptance criteria, lease holder, blocker status, markdown spec, and inline non-dismissed linked questions.",
 			Example:   `return flowsk.tasks.get("FLW-1");`,
 		},
 		{
@@ -588,7 +589,7 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Name:      "flowsk.questions.search",
 			Category:  "questions",
 			Signature: "flowsk.questions.search(query: string, opts?: { project?, objective?, task?, status?, limit? }): Question[]",
-			Summary:   "Runs full-text search (FTS5/GIN) across open, answered, and dismissed questions to avoid duplicates before asking.",
+			Summary:   "Runs full-text search (FTS5/GIN) across open, submitted, answered, and dismissed questions to avoid duplicates before asking.",
 			Example:   `return flowsk.questions.search("token rotation");`,
 		},
 		{
@@ -602,7 +603,7 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Name:      "flowsk.questions.list",
 			Category:  "questions",
 			Signature: "flowsk.questions.list(filter?: { project?, objective?, task?, status?, query?, limit? }): Question[]",
-			Summary:   "Lists clarification questions filtered by project, goal/objective, task, status (open, answered, dismissed), and search text.",
+			Summary:   "Lists clarification questions filtered by project, goal/objective, task, status (open, submitted, answered, dismissed), and search text.",
 			Example:   `return flowsk.questions.list({ objective: "auth-v1", status: "open" });`,
 		},
 		{
@@ -630,8 +631,15 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Name:      "flowsk.questions.answer",
 			Category:  "questions",
 			Signature: "flowsk.questions.answer(idOrKey: string, answer: string | { selected?, selectedOptionIds?, answer?, note? }): Question",
-			Summary:   "Records an authoritative Markdown or structured option answer and transitions a question to answered status.",
+			Summary:   "Records an authoritative Markdown or structured option answer and transitions an open, submitted, or answered question to answered status.",
 			Example:   `flowsk.questions.answer("FLW-Q1", { selected: ["opt-1"], note: "Apply to mobile too" });`,
+		},
+		{
+			Name:      "flowsk.questions.submit",
+			Category:  "questions",
+			Signature: "flowsk.questions.submit(idOrKey: string, note?: string): Question",
+			Summary:   "Marks a question as externally submitted (for example, posted on ClickUp and awaiting a client reply) with an optional tracking note.",
+			Example:   `flowsk.questions.submit("FLW-Q1", "Posted on ClickUp #CU-881");`,
 		},
 		{
 			Name:      "flowsk.questions.reopen",
@@ -772,8 +780,10 @@ func applyQualifier(q *SearchQuery, key, val string) bool {
 		for _, part := range strings.Split(val, ",") {
 			norm := strings.ToLower(strings.TrimSpace(part))
 			switch norm {
-			case "open", "answered", "dismissed":
+			case "open", "submitted", "answered", "dismissed":
 				addUniqueString(&q.QuestionStatuses, norm)
+			case "sent", "pending_external", "external":
+				addUniqueString(&q.QuestionStatuses, "submitted")
 			default:
 				if st, ok := NormalizeStatusToken(part); ok {
 					addUniqueStatus(&q.Statuses, st)
@@ -786,6 +796,8 @@ func applyQualifier(q *SearchQuery, key, val string) bool {
 		for _, part := range strings.Split(strings.ToLower(val), ",") {
 			norm := strings.ReplaceAll(strings.TrimSpace(part), "-", "_")
 			switch norm {
+			case "submitted", "sent", "pending_external", "external":
+				addUniqueString(&q.QuestionStatuses, "submitted")
 			case "answered", "dismissed":
 				addUniqueString(&q.QuestionStatuses, norm)
 			case "open", "active", "unfinished":

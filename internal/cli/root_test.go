@@ -267,6 +267,9 @@ func (c captureQuestionClient) UpdateQuestion(context.Context, cli.UpdateQuestio
 func (c captureQuestionClient) AnswerQuestion(context.Context, cli.AnswerQuestionInput) (cli.QuestionView, error) {
 	return cli.QuestionView{}, nil
 }
+func (c captureQuestionClient) SubmitQuestion(context.Context, cli.SubmitQuestionInput) (cli.QuestionView, error) {
+	return cli.QuestionView{}, nil
+}
 func (c captureQuestionClient) ReopenQuestion(context.Context, cli.ReopenQuestionInput) (cli.QuestionView, error) {
 	return cli.QuestionView{}, nil
 }

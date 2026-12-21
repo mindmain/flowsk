@@ -2003,3 +2003,95 @@ func TestCodeModeEngine_QuestionsV2ModesSearchLinkingAndDedup(t *testing.T) {
 		}
 	}
 }
+
+// TestCodeModeEngine_InlineTaskQuestionsBundleTaskLinksAndSubmit verifies that
+// task detail payloads expose linked non-dismissed questions inline, goal bundles
+// include task-linked questions even when objective is unset, and
+// flowsk.questions.submit enforces strict typing and renders cleanly in bundles/search.
+func TestCodeModeEngine_InlineTaskQuestionsBundleTaskLinksAndSubmit(t *testing.T) {
+	t.Parallel()
+	eng, _, authCtx, wsID, projID := setupCodeModeTestEnv(t)
+
+	res, err := eng.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script: `
+			const g = flowsk.goals.create({ title: "Billing Sync", slug: "billing-sync" });
+			const t1 = flowsk.tasks.create({ title: "Sync invoice cutoffs", objective: g.slug, state: "ready" });
+
+			// Task-only question (no objective set!) marked submitted externally.
+			const qSub = flowsk.questions.ask({
+				title: "Confirm invoice cutoff timezone",
+				tasks: [t1.key],
+				context: "Needs client confirmation on ClickUp."
+			});
+			let submitTypeErr = false;
+			try {
+				flowsk.questions.submit(qSub.key, 123);
+			} catch (e) {
+				submitTypeErr = String(e).includes("TypeError");
+			}
+			const submitted = flowsk.questions.submit(qSub.key, "Posted in ClickUp #CU-701");
+
+			// Answered question linked only to task.
+			const qAns = flowsk.questions.ask({
+				title: "Use half-up rounding?",
+				tasks: [t1.key]
+			});
+			flowsk.questions.answer(qAns.key, "Yes, round half-up per line.");
+
+			// Dismissed question must NOT appear inline on task detail.
+			const qDis = flowsk.questions.ask({
+				title: "Legacy CSV delimiter?",
+				tasks: [t1.key]
+			});
+			flowsk.questions.dismiss(qDis.key, "Superseded");
+
+			const got = flowsk.tasks.get(t1.key);
+			const claimed = flowsk.tasks.claim(t1.key, 600);
+			const bundle = flowsk.goals.bundle(g.slug);
+			const foundSub = flowsk.questions.search("status:submitted cutoff");
+			const foundExternal = flowsk.questions.search("status:external ClickUp");
+			return {
+				submitTypeErr,
+				submittedStatus: submitted.status,
+				submittedNote: submitted.submittedNote,
+				hasSubmittedAt: Boolean(submitted.submittedAt),
+				gotQuestionKeys: got.questions.map(q => q.key).sort(),
+				claimedQuestionCount: claimed.questions.length,
+				bundleQuestionKeys: bundle.questions.map(q => q.key).sort(),
+				bundleMD: bundle.markdown,
+				foundSubLen: foundSub.length,
+				foundExternalLen: foundExternal.length,
+			};
+		`,
+	})
+	if err != nil {
+		t.Fatalf("Execute delivery/submitted workflow failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	if m["submitTypeErr"] != true {
+		t.Fatalf("expected TypeError for non-string submit note, got %+v", m)
+	}
+	if m["submittedStatus"] != "submitted" || m["submittedNote"] != "Posted in ClickUp #CU-701" || m["hasSubmittedAt"] != true {
+		t.Fatalf("unexpected submitted question fields: %+v", m)
+	}
+	if m["claimedQuestionCount"] != int64(2) {
+		t.Fatalf("expected 2 inline active questions on claimed task (excluding dismissed), got %+v", m)
+	}
+	if m["foundSubLen"] != int64(1) || m["foundExternalLen"] != int64(1) {
+		t.Fatalf("expected status:submitted and status:external search hits, got %+v", m)
+	}
+	bundleMD, _ := m["bundleMD"].(string)
+	for _, want := range []string{
+		"`0` open, `1` submitted, `1` answered",
+		"## Submitted Questions (Awaiting External Reply)",
+		"**External Note:** Posted in ClickUp #CU-701",
+		"Confirm invoice cutoff timezone",
+		"Yes, round half-up per line.",
+	} {
+		if !strings.Contains(bundleMD, want) {
+			t.Fatalf("expected %q in bundleMD:\n%s", want, bundleMD)
+		}
+	}
+}

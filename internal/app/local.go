@@ -2899,6 +2899,9 @@ func parseCLIQuestionStatus(raw string) (*question.Status, error) {
 	case question.StatusOpen:
 		st := question.StatusOpen
 		return &st, nil
+	case question.StatusSubmitted:
+		st := question.StatusSubmitted
+		return &st, nil
 	case question.StatusAnswered:
 		st := question.StatusAnswered
 		return &st, nil
@@ -2906,7 +2909,7 @@ func parseCLIQuestionStatus(raw string) (*question.Status, error) {
 		st := question.StatusDismissed
 		return &st, nil
 	default:
-		return nil, errs.Validation("app.ListQuestions", fmt.Sprintf("invalid question status %q: expected open, answered, or dismissed", raw))
+		return nil, errs.Validation("app.ListQuestions", fmt.Sprintf("invalid question status %q: expected open, submitted, answered, or dismissed", raw))
 	}
 }
 
@@ -3228,7 +3231,33 @@ func (c *dualModeClient) AnswerQuestion(ctx context.Context, in cli.AnswerQuesti
 	return eng.buildQuestionView(authCtx, ws.ID, answered), nil
 }
 
-// ReopenQuestion transitions a resolved or dismissed question back to open status.
+// SubmitQuestion marks a question as externally submitted (awaiting client reply).
+func (c *dualModeClient) SubmitQuestion(ctx context.Context, in cli.SubmitQuestionInput) (cli.QuestionView, error) {
+	opts := c.rt.optionsFromCtx(ctx)
+	if opts.IsRemoteMode() {
+		return c.remoteSubmitQuestion(ctx, opts, in)
+	}
+	eng, err := c.rt.openOrGetLocalEngine(ctx, opts.DBPath)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	authCtx, ws, _ := eng.ensureWorkspaceAndActor(ctx, firstNonEmpty(in.Workspace, opts.Workspace), firstNonEmpty(in.Actor, opts.Actor), "")
+	target, err := eng.resolveQuestionInProjectRef(authCtx, ws.ID, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	submitted, err := eng.questionSvc.SubmitQuestion(authCtx, question.SubmitQuestionInput{
+		WorkspaceID: ws.ID,
+		QuestionID:  target.ID,
+		Note:        in.Note,
+	})
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return eng.buildQuestionView(authCtx, ws.ID, submitted), nil
+}
+
+// ReopenQuestion transitions a submitted, resolved, or dismissed question back to open status.
 func (c *dualModeClient) ReopenQuestion(ctx context.Context, in cli.ReopenQuestionInput) (cli.QuestionView, error) {
 	opts := c.rt.optionsFromCtx(ctx)
 	if opts.IsRemoteMode() {
@@ -3394,6 +3423,11 @@ func (e *localEngine) buildQuestionViews(ctx context.Context, wsID uuid.UUID, it
 		if len(q.SelectedOptionIDs) > 0 {
 			selectedIDs = append([]string(nil), q.SelectedOptionIDs...)
 		}
+		var submittedAtCopy *time.Time
+		if q.SubmittedAt != nil && !q.SubmittedAt.IsZero() {
+			ts := q.SubmittedAt.UTC()
+			submittedAtCopy = &ts
+		}
 		var answeredAtCopy *time.Time
 		if q.AnsweredAt != nil && !q.AnsweredAt.IsZero() {
 			ts := q.AnsweredAt.UTC()
@@ -3417,6 +3451,8 @@ func (e *localEngine) buildQuestionViews(ctx context.Context, wsID uuid.UUID, it
 			AllowCustomAnswer: q.AllowCustomAnswer,
 			SelectedOptionIDs: selectedIDs,
 			Answer:            q.Answer,
+			SubmittedAt:       submittedAtCopy,
+			SubmittedNote:     q.SubmittedNote,
 			AskedBy:           askedBy,
 			AnsweredBy:        answeredBy,
 			AnsweredAt:        answeredAtCopy,
@@ -3603,6 +3639,26 @@ func (e *localEngine) buildTaskView(
 					Body:      cm.Body,
 					CreatedAt: cm.CreatedAt,
 				})
+			}
+		}
+	}
+	if e.questionSvc != nil {
+		taskIDCopy := t.ID
+		if linked, err := e.questionSvc.ListQuestions(ctx, question.ListQuestionsFilter{
+			WorkspaceID: wsID,
+			ProjectID:   t.ProjectID,
+			TaskID:      &taskIDCopy,
+			Limit:       100,
+		}); err == nil && len(linked) > 0 {
+			active := make([]question.Question, 0, len(linked))
+			for _, q := range linked {
+				if q.Status == question.StatusDismissed {
+					continue
+				}
+				active = append(active, q)
+			}
+			if len(active) > 0 {
+				v.Questions = e.buildQuestionViews(ctx, wsID, active)
 			}
 		}
 	}

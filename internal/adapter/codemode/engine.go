@@ -1880,7 +1880,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		if trimmedStatus := strings.ToLower(strings.TrimSpace(statusRaw)); trimmedStatus != "" {
 			st := question.Status(trimmedStatus)
 			if !st.Valid() {
-				panic(vm.NewTypeError(op + ": status must be open, answered, or dismissed"))
+				panic(vm.NewTypeError(op + ": status must be open, submitted, answered, or dismissed"))
 			}
 			statusPtr = &st
 		} else if len(parsed.QuestionStatuses) == 1 {
@@ -2004,7 +2004,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		if trimmedStatus := strings.ToLower(strings.TrimSpace(statusRaw)); trimmedStatus != "" {
 			st := question.Status(trimmedStatus)
 			if !st.Valid() {
-				panic(vm.NewTypeError(op + ": status must be open, answered, or dismissed"))
+				panic(vm.NewTypeError(op + ": status must be open, submitted, answered, or dismissed"))
 			}
 			statusPtr = &st
 		}
@@ -2271,6 +2271,26 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 			QuestionID:        q.ID,
 			Answer:            ansText,
 			SelectedOptionIDs: selectedIDs,
+		})
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(s.questionMap(updated))
+	}))
+	_ = questionsObj.Set("submit", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.questions.submit"
+		ref := requireNonEmptyStringArg(vm, call, 0, op, "idOrKey")
+		note := optStrictStringArg(vm, call, 1, op, "note")
+		s.ensureQuestionsReady(vm, op)
+		q, err := s.resolveQuestion(ref)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		updated, err := s.questionSvc.SubmitQuestion(s.ctx, question.SubmitQuestionInput{
+			WorkspaceID: s.wsID,
+			QuestionID:  q.ID,
+			Note:        note,
 		})
 		if err != nil {
 			s.throwErr(vm, err)
@@ -3334,6 +3354,10 @@ func (s *scriptSession) buildQuestionMaps(
 		if q.AskedByActorID != uuid.Nil {
 			askedBy = q.AskedByActorID.String()
 		}
+		var submittedAt any
+		if q.SubmittedAt != nil && !q.SubmittedAt.IsZero() {
+			submittedAt = q.SubmittedAt.UTC().Format(time.RFC3339Nano)
+		}
 		var answeredBy any
 		if q.AnsweredByActorID != nil && *q.AnsweredByActorID != uuid.Nil {
 			answeredBy = q.AnsweredByActorID.String()
@@ -3372,6 +3396,8 @@ func (s *scriptSession) buildQuestionMaps(
 			"allowCustom":       allowCustom,
 			"selectedOptionIds": selIDs,
 			"answer":            q.Answer,
+			"submittedAt":       submittedAt,
+			"submittedNote":     q.SubmittedNote,
 			"askedByActorId":    askedBy,
 			"answeredByActorId": answeredBy,
 			"answeredAt":        answeredAt,
@@ -3704,6 +3730,25 @@ func (s *scriptSession) fullTaskMap(t task.Task) map[string]any {
 			markdown = md
 		}
 	}
+	questionMaps := []map[string]any{}
+	if s.questionSvc != nil {
+		if linked, qErr := s.listAllQuestions(question.ListQuestionsFilter{
+			WorkspaceID: s.wsID,
+			ProjectID:   t.ProjectID,
+			TaskID:      &t.ID,
+		}); qErr == nil && len(linked) > 0 {
+			active := make([]question.Question, 0, len(linked))
+			for _, q := range linked {
+				if q.Status == question.StatusDismissed {
+					continue
+				}
+				active = append(active, q)
+			}
+			if len(active) > 0 {
+				questionMaps = s.buildQuestionMaps(active, nil, nil, map[uuid.UUID]string{t.ID: t.Key})
+			}
+		}
+	}
 	return map[string]any{
 		"id":                      t.ID.String(),
 		"key":                     t.Key,
@@ -3730,6 +3775,7 @@ func (s *scriptSession) fullTaskMap(t task.Task) map[string]any {
 		"hasMarkdownDoc":          t.HasMarkdownDoc,
 		"lastSignalAt":            lastSignalAt,
 		"acceptance":              acc,
+		"questions":               questionMaps,
 	}
 }
 

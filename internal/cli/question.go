@@ -71,6 +71,7 @@ authoritative decisions persist alongside execution state.`,
 		h.newLinkTaskSubcommand(),
 		h.newUnlinkTaskSubcommand(),
 		h.newAnswerSubcommand(),
+		h.newSubmitSubcommand(),
 		h.newReopenSubcommand(),
 		h.newDismissSubcommand(),
 		h.newDeleteSubcommand(),
@@ -248,7 +249,7 @@ func (h *questionHandler) newListSubcommand() *cobra.Command {
 	flags := cmd.Flags()
 	flags.StringVar(&objective, "objective", "", "Filter by linked objective UUID, slug, or key")
 	flags.StringVar(&taskRef, "task", "", "Filter by linked task UUID or key")
-	flags.StringVar(&status, "status", "", "Filter by status: open|answered|dismissed")
+	flags.StringVar(&status, "status", "", "Filter by status: open|submitted|answered|dismissed")
 	flags.StringVarP(&query, "query", "q", "", "Search across question key, title, context, and answer")
 	flags.IntVar(&limit, "limit", 50, "Maximum questions to return")
 	flags.StringVar(&cursor, "cursor", "", "Opaque pagination cursor")
@@ -362,7 +363,7 @@ func (h *questionHandler) newSearchSubcommand() *cobra.Command {
 	flags := cmd.Flags()
 	flags.StringVar(&objective, "objective", "", "Filter by linked objective UUID, slug, or key")
 	flags.StringVar(&taskRef, "task", "", "Filter by linked task UUID or key")
-	flags.StringVar(&status, "status", "", "Optional status filter: open|answered|dismissed (searches all states by default)")
+	flags.StringVar(&status, "status", "", "Optional status filter: open|submitted|answered|dismissed (searches all states by default)")
 	flags.IntVar(&limit, "limit", 50, "Maximum questions to return")
 	return cmd
 }
@@ -668,12 +669,52 @@ func (h *questionHandler) newAnswerSubcommand() *cobra.Command {
 	return cmd
 }
 
+func (h *questionHandler) newSubmitSubcommand() *cobra.Command {
+	var note string
+
+	cmd := &cobra.Command{
+		Use:     "submit <question-id-or-key>",
+		Aliases: []string{"mark-submitted"},
+		Short:   "Mark a question as externally submitted (e.g., posted on ClickUp, awaiting client reply)",
+		Example: `  flowsk question submit FLW-Q1 --note "Posted on ClickUp #CU-881"`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("question submit context canceled: %w", err)
+			}
+			ref := strings.TrimSpace(args[0])
+			if ref == "" {
+				return errors.New("question identifier must not be empty")
+			}
+			if h.client == nil {
+				return ErrNotImplemented
+			}
+			ws, proj := resolveOptionalProject(ctx, h.opts, h.localPaths)
+			qv, err := h.client.SubmitQuestion(ctx, SubmitQuestionInput{
+				Workspace: ws,
+				Project:   proj,
+				Question:  ref,
+				Note:      strings.TrimSpace(note),
+				Actor:     strings.TrimSpace(h.opts.Actor),
+			})
+			if err != nil {
+				return err
+			}
+			return renderPayload(cmd.OutOrStdout(), h.formatter, h.opts, qv)
+		},
+	}
+
+	cmd.Flags().StringVar(&note, "note", "", "Optional external tracking note (e.g., ClickUp ticket or comment reference)")
+	return cmd
+}
+
 func (h *questionHandler) newReopenSubcommand() *cobra.Command {
 	var note string
 
 	cmd := &cobra.Command{
 		Use:   "reopen <question-id-or-key>",
-		Short: "Reopen an answered or dismissed question",
+		Short: "Reopen a submitted, answered, or dismissed question",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -780,10 +821,10 @@ func (h *questionHandler) newDeleteSubcommand() *cobra.Command {
 func validateQuestionStatus(status string) (string, error) {
 	norm := strings.ToLower(strings.TrimSpace(status))
 	switch norm {
-	case "open", "answered", "dismissed":
+	case "open", "submitted", "answered", "dismissed":
 		return norm, nil
 	default:
-		return "", fmt.Errorf("invalid question --status %q: must be open, answered, or dismissed", status)
+		return "", fmt.Errorf("invalid question --status %q: must be open, submitted, answered, or dismissed", status)
 	}
 }
 

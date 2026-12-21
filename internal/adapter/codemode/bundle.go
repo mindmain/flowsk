@@ -316,15 +316,37 @@ func (s *scriptSession) buildGoalBundle(ref string, opts bundleOptions) (map[str
 	projCache := map[uuid.UUID]string{p.ID: p.KeyPrefix}
 	objSlugCache := map[uuid.UUID]string{obj.ID: obj.Slug}
 
+	goalTaskIDSet := make(map[uuid.UUID]struct{}, len(allGoalTasks))
+	for _, gt := range allGoalTasks {
+		goalTaskIDSet[gt.ID] = struct{}{}
+	}
 	var questions []question.Question
 	if opts.includeQuestions && s.questionSvc != nil {
-		questions, err = s.listAllQuestions(question.ListQuestionsFilter{
+		projQuestions, qErr := s.listAllQuestions(question.ListQuestionsFilter{
 			WorkspaceID: s.wsID,
 			ProjectID:   p.ID,
-			ObjectiveID: &obj.ID,
 		})
-		if err != nil {
-			return nil, err
+		if qErr != nil {
+			return nil, qErr
+		}
+		for _, q := range projQuestions {
+			matches := q.ObjectiveID != nil && *q.ObjectiveID == obj.ID
+			if !matches && q.TaskID != nil {
+				if _, ok := goalTaskIDSet[*q.TaskID]; ok {
+					matches = true
+				}
+			}
+			if !matches {
+				for _, tid := range q.TaskIDs {
+					if _, ok := goalTaskIDSet[tid]; ok {
+						matches = true
+						break
+					}
+				}
+			}
+			if matches {
+				questions = append(questions, q)
+			}
 		}
 	}
 	questionMaps := s.buildQuestionMaps(questions, projCache, objSlugCache, taskKeyByID)
@@ -573,16 +595,18 @@ func countOpenQuestions(items []question.Question) int {
 	return n
 }
 
-func splitBundleQuestions(items []question.Question) (openQ, answeredQ []question.Question) {
+func splitBundleQuestions(items []question.Question) (openQ, submittedQ, answeredQ []question.Question) {
 	for _, q := range items {
 		switch q.Status {
 		case question.StatusOpen:
 			openQ = append(openQ, q)
+		case question.StatusSubmitted:
+			submittedQ = append(submittedQ, q)
 		case question.StatusAnswered:
 			answeredQ = append(answeredQ, q)
 		}
 	}
-	return openQ, answeredQ
+	return openQ, submittedQ, answeredQ
 }
 
 func writeBundleQuestionMeta(b *strings.Builder, q question.Question, objSlugByID, taskKeyByID map[uuid.UUID]string) {
@@ -619,6 +643,9 @@ func writeBundleQuestionMeta(b *strings.Builder, q question.Question, objSlugByI
 	}
 	if q.AnswerMode == question.AnswerModeSingleSelect || q.AnswerMode == question.AnswerModeMultiSelect {
 		parts = append(parts, fmt.Sprintf("**Mode**: `%s`", q.AnswerMode))
+	}
+	if q.Status == question.StatusSubmitted && q.SubmittedAt != nil && !q.SubmittedAt.IsZero() {
+		parts = append(parts, fmt.Sprintf("**Submitted**: `%s`", q.SubmittedAt.UTC().Format(time.RFC3339)))
 	}
 	if q.Status == question.StatusAnswered && q.AnsweredAt != nil && !q.AnsweredAt.IsZero() {
 		parts = append(parts, fmt.Sprintf("**Answered**: `%s`", q.AnsweredAt.UTC().Format(time.RFC3339)))
@@ -666,12 +693,26 @@ func writeBundleQuestionsSections(
 	objSlugByID map[uuid.UUID]string,
 	taskKeyByID map[uuid.UUID]string,
 ) {
-	openQ, answeredQ := splitBundleQuestions(questions)
+	openQ, submittedQ, answeredQ := splitBundleQuestions(questions)
 	if len(openQ) > 0 {
 		b.WriteString("## Open Questions\n\n")
 		for _, q := range openQ {
 			fmt.Fprintf(b, "### `%s` — %s [`%s`]\n\n", q.Identifier, strings.TrimSpace(q.Title), formatBundlePriority(int(q.PriorityRank)))
 			writeBundleQuestionMeta(b, q, objSlugByID, taskKeyByID)
+			if ctx := strings.TrimSpace(q.Context); ctx != "" {
+				fmt.Fprintf(b, "%s\n\n", ctx)
+			}
+			writeBundleQuestionOptions(b, q)
+		}
+	}
+	if len(submittedQ) > 0 {
+		b.WriteString("## Submitted Questions (Awaiting External Reply)\n\n")
+		for _, q := range submittedQ {
+			fmt.Fprintf(b, "### `%s` — %s [`%s`]\n\n", q.Identifier, strings.TrimSpace(q.Title), formatBundlePriority(int(q.PriorityRank)))
+			writeBundleQuestionMeta(b, q, objSlugByID, taskKeyByID)
+			if note := strings.TrimSpace(q.SubmittedNote); note != "" {
+				fmt.Fprintf(b, "**External Note:** %s\n\n", note)
+			}
 			if ctx := strings.TrimSpace(q.Context); ctx != "" {
 				fmt.Fprintf(b, "%s\n\n", ctx)
 			}
@@ -716,8 +757,10 @@ func composeGoalBundleMarkdown(
 	fmt.Fprintf(&b, "- **Progress**: `%v/%v` done (`%v` in progress, `%v` in review, `%v` ready, `%v` backlog, `%v` blocked)\n",
 		stats["done"], stats["total"], stats["inProgress"], stats["inReview"], stats["ready"], stats["backlog"], stats["blocked"])
 	if opts.includeQuestions {
-		openQ, answeredQ := splitBundleQuestions(questions)
-		if len(openQ)+len(answeredQ) > 0 {
+		openQ, submittedQ, answeredQ := splitBundleQuestions(questions)
+		if len(submittedQ) > 0 {
+			fmt.Fprintf(&b, "- **Questions**: `%d` open, `%d` submitted, `%d` answered\n", len(openQ), len(submittedQ), len(answeredQ))
+		} else if len(openQ)+len(answeredQ) > 0 {
 			fmt.Fprintf(&b, "- **Questions**: `%d` open, `%d` answered\n", len(openQ), len(answeredQ))
 		}
 	}
@@ -781,8 +824,10 @@ func composeProjectBundleMarkdown(
 	fmt.Fprintf(&b, "- **Tasks Overview**: `%v/%v` done (`%v` in progress, `%v` in review, `%v` ready, `%v` backlog, `%v` blocked)\n",
 		stats["done"], stats["total"], stats["inProgress"], stats["inReview"], stats["ready"], stats["backlog"], stats["blocked"])
 	if opts.includeQuestions {
-		openQ, answeredQ := splitBundleQuestions(questions)
-		if len(openQ)+len(answeredQ) > 0 {
+		openQ, submittedQ, answeredQ := splitBundleQuestions(questions)
+		if len(submittedQ) > 0 {
+			fmt.Fprintf(&b, "- **Questions**: `%d` open, `%d` submitted, `%d` answered\n", len(openQ), len(submittedQ), len(answeredQ))
+		} else if len(openQ)+len(answeredQ) > 0 {
 			fmt.Fprintf(&b, "- **Questions**: `%d` open, `%d` answered\n", len(openQ), len(answeredQ))
 		}
 	}

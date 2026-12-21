@@ -1075,7 +1075,28 @@ func (c *dualModeClient) remoteGetTask(ctx context.Context, opts cli.GlobalOptio
 	if err != nil {
 		return cli.TaskView{}, err
 	}
-	return protoTaskToCLIWithRelations(sess, t, rels), nil
+	v := protoTaskToCLIWithRelations(sess, t, rels)
+	projID := t.GetProjectId()
+	taskID := t.GetId()
+	if qResp, qErr := sess.prov.QuestionClient().ListQuestions(sess.ctx, connect.NewRequest(&flowsk_question_pb.ListQuestionsRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ActorId:     sess.actorID.String(),
+		ProjectId:   &projID,
+		TaskId:      &taskID,
+		PageSize:    100,
+	})); qErr == nil && len(qResp.Msg.GetQuestions()) > 0 {
+		active := make([]*flowsk_question_pb.Question, 0, len(qResp.Msg.GetQuestions()))
+		for _, q := range qResp.Msg.GetQuestions() {
+			if q == nil || q.GetStatus() == flowsk_question_pb.QuestionStatus_QUESTION_STATUS_DISMISSED {
+				continue
+			}
+			active = append(active, q)
+		}
+		if len(active) > 0 {
+			v.Questions = sess.protoQuestionsToCLI(active)
+		}
+	}
+	return v, nil
 }
 
 func (c *dualModeClient) remoteUpdateTask(ctx context.Context, opts cli.GlobalOptions, in cli.UpdateTaskInput) (cli.TaskView, error) {
@@ -1982,13 +2003,15 @@ func mapCLIQuestionStatusToProto(raw string) (flowsk_question_pb.QuestionStatus,
 		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_UNSPECIFIED, nil
 	case "open":
 		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_OPEN, nil
+	case "submitted":
+		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_SUBMITTED, nil
 	case "answered":
 		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_ANSWERED, nil
 	case "dismissed":
 		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_DISMISSED, nil
 	default:
 		return flowsk_question_pb.QuestionStatus_QUESTION_STATUS_UNSPECIFIED,
-			errs.Validation("app.ListQuestions", fmt.Sprintf("invalid question status %q: expected open, answered, or dismissed", raw))
+			errs.Validation("app.ListQuestions", fmt.Sprintf("invalid question status %q: expected open, submitted, answered, or dismissed", raw))
 	}
 }
 
@@ -2323,6 +2346,27 @@ func (c *dualModeClient) remoteAnswerQuestion(ctx context.Context, opts cli.Glob
 	return sess.protoQuestionToCLI(resp.Msg.GetQuestion()), nil
 }
 
+func (c *dualModeClient) remoteSubmitQuestion(ctx context.Context, opts cli.GlobalOptions, in cli.SubmitQuestionInput) (cli.QuestionView, error) {
+	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	target, err := sess.resolveRemoteQuestion(in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	resp, err := sess.prov.QuestionClient().SubmitQuestion(sess.ctx, connect.NewRequest(&flowsk_question_pb.SubmitQuestionRequest{
+		WorkspaceId: sess.workspaceID.String(),
+		ActorId:     sess.actorID.String(),
+		QuestionId:  target.GetId(),
+		Note:        in.Note,
+	}))
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	return sess.protoQuestionToCLI(resp.Msg.GetQuestion()), nil
+}
+
 func (c *dualModeClient) remoteReopenQuestion(ctx context.Context, opts cli.GlobalOptions, in cli.ReopenQuestionInput) (cli.QuestionView, error) {
 	sess, err := c.openRemoteSession(ctx, opts, in.Workspace, firstNonEmpty(in.Actor, opts.Actor))
 	if err != nil {
@@ -2427,6 +2471,8 @@ func (s *remoteSession) protoQuestionsToCLI(items []*flowsk_question_pb.Question
 		}
 		status := "open"
 		switch q.GetStatus() {
+		case flowsk_question_pb.QuestionStatus_QUESTION_STATUS_SUBMITTED:
+			status = "submitted"
 		case flowsk_question_pb.QuestionStatus_QUESTION_STATUS_ANSWERED:
 			status = "answered"
 		case flowsk_question_pb.QuestionStatus_QUESTION_STATUS_DISMISSED:
@@ -2507,6 +2553,11 @@ func (s *remoteSession) protoQuestionsToCLI(items []*flowsk_question_pb.Question
 		if len(q.GetSelectedOptionIds()) > 0 {
 			selectedIDs = append([]string(nil), q.GetSelectedOptionIds()...)
 		}
+		var submittedAt *time.Time
+		if q.GetSubmittedAt() != nil && !q.GetSubmittedAt().AsTime().IsZero() {
+			ts := q.GetSubmittedAt().AsTime().UTC()
+			submittedAt = &ts
+		}
 		var answeredAt *time.Time
 		if q.GetAnsweredAt() != nil && !q.GetAnsweredAt().AsTime().IsZero() {
 			ts := q.GetAnsweredAt().AsTime().UTC()
@@ -2530,6 +2581,8 @@ func (s *remoteSession) protoQuestionsToCLI(items []*flowsk_question_pb.Question
 			AllowCustomAnswer: q.GetAllowCustomAnswer(),
 			SelectedOptionIDs: selectedIDs,
 			Answer:            q.GetAnswer(),
+			SubmittedAt:       submittedAt,
+			SubmittedNote:     q.GetSubmittedNote(),
 			AskedBy:           askedBy,
 			AnsweredBy:        answeredBy,
 			AnsweredAt:        answeredAt,

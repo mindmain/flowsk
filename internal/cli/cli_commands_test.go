@@ -864,6 +864,32 @@ func (e *inMemoryEnv) GetTask(_ context.Context, in cli.GetTaskInput) (cli.TaskV
 		out.BlockedBy = nil
 		out.Blocks = nil
 	}
+	for _, qKey := range e.questionOrder {
+		qv := e.questions[qKey]
+		if qv == nil || qv.Status == "dismissed" {
+			continue
+		}
+		linked := strings.EqualFold(qv.TaskKey, tv.Key) || strings.EqualFold(qv.TaskKey, tv.ID)
+		if !linked {
+			for _, tk := range qv.TaskKeys {
+				if strings.EqualFold(tk, tv.Key) || strings.EqualFold(tk, tv.ID) {
+					linked = true
+					break
+				}
+			}
+		}
+		if !linked {
+			for _, tid := range qv.TaskIDs {
+				if strings.EqualFold(tid, tv.ID) {
+					linked = true
+					break
+				}
+			}
+		}
+		if linked {
+			out.Questions = append(out.Questions, *qv)
+		}
+	}
 	return out, nil
 }
 
@@ -1569,6 +1595,29 @@ func (e *inMemoryEnv) AnswerQuestion(_ context.Context, in cli.AnswerQuestionInp
 	return *qv, nil
 }
 
+func (e *inMemoryEnv) SubmitQuestion(_ context.Context, in cli.SubmitQuestionInput) (cli.QuestionView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checkNoHostPath(in.Project)
+	e.checkNoHostPath(in.Question)
+	qv, _, err := e.lookupQuestionLocked(in.Workspace, in.Project, in.Question)
+	if err != nil {
+		return cli.QuestionView{}, err
+	}
+	if qv.Status == "answered" || qv.Status == "dismissed" {
+		return cli.QuestionView{}, fmt.Errorf("question %s must be reopened before marking submitted", qv.Key)
+	}
+	subAt := e.now.Add(90 * time.Second)
+	if qv.SubmittedAt == nil {
+		qv.SubmittedAt = &subAt
+	}
+	qv.Status = "submitted"
+	qv.SubmittedNote = strings.TrimSpace(in.Note)
+	qv.UpdatedAt = subAt
+	e.recordAudit(in.Workspace, qv.ProjectID, in.Actor, "question.submitted", "question", qv.Key, qv.SubmittedNote)
+	return *qv, nil
+}
+
 func (e *inMemoryEnv) ReopenQuestion(_ context.Context, in cli.ReopenQuestionInput) (cli.QuestionView, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1582,6 +1631,8 @@ func (e *inMemoryEnv) ReopenQuestion(_ context.Context, in cli.ReopenQuestionInp
 		return cli.QuestionView{}, fmt.Errorf("question %s is already open", qv.Key)
 	}
 	qv.Status = "open"
+	qv.SubmittedAt = nil
+	qv.SubmittedNote = ""
 	qv.AnsweredBy = ""
 	qv.AnsweredAt = nil
 	if strings.TrimSpace(in.Note) != "" {
@@ -2830,5 +2881,82 @@ func TestConfigProfilesAndPrecedence(t *testing.T) {
 	}
 	if altShow.Profile != "alt" || altShow.ServerURL != "https://alt.example.com" {
 		t.Fatalf("unexpected alt --config show view: %+v", altShow)
+	}
+}
+
+func TestCLIQuestionSubmitTaskGetInlineAndGoalBundleTaskLinks(t *testing.T) {
+	env := newInMemoryEnv()
+	mustExecCLI(t, env, "", "workspace", "create", "acme", "--name", "Acme")
+	mustExecCLI(t, env, "", "project", "create", "CORE", "--name", "Core")
+	mustExecCLI(t, env, "", "--project", "CORE", "goal", "create", "External Client Handshake", "--slug", "client-handshake")
+	mustExecCLI(t, env, "", "--project", "CORE", "task", "create", "Confirm webhook cutoff", "--objective", "client-handshake", "--state", "ready")
+
+	// Task-only submitted question (no --objective flag).
+	subAskJSON := mustExecCLI(t, env, "", "--project", "CORE", "--format", "json", "question", "ask", "Confirm webhook cutoff timezone", "--task", "CORE-1")
+	var subAsk cli.QuestionView
+	if err := json.Unmarshal([]byte(subAskJSON), &subAsk); err != nil {
+		t.Fatalf("unmarshal subAsk: %v", err)
+	}
+	subJSON := mustExecCLI(t, env, "", "--project", "CORE", "--format", "json", "question", "submit", subAsk.Key, "--note", "ClickUp #CU-512")
+	var submitted cli.QuestionView
+	if err := json.Unmarshal([]byte(subJSON), &submitted); err != nil {
+		t.Fatalf("unmarshal submitted: %v", err)
+	}
+	if submitted.Status != "submitted" || submitted.SubmittedNote != "ClickUp #CU-512" || submitted.SubmittedAt == nil {
+		t.Fatalf("unexpected submitted question view: %+v", submitted)
+	}
+
+	// Verify human rendering of question submit details.
+	subHuman := mustExecCLI(t, env, "", "--project", "CORE", "--format", "human", "question", "get", subAsk.Key)
+	if !strings.Contains(subHuman, "SUBMITTED") || !strings.Contains(subHuman, "ClickUp #CU-512") {
+		t.Fatalf("expected SUBMITTED and note in human question detail:\n%s", subHuman)
+	}
+
+	// Task-only answered question (no --objective flag).
+	ansAskJSON := mustExecCLI(t, env, "", "--project", "CORE", "--format", "json", "question", "ask", "Retry policy for 429?", "--task", "CORE-1")
+	var ansAsk cli.QuestionView
+	if err := json.Unmarshal([]byte(ansAskJSON), &ansAsk); err != nil {
+		t.Fatalf("unmarshal ansAsk: %v", err)
+	}
+	mustExecCLI(t, env, "", "--project", "CORE", "question", "answer", ansAsk.Key, "-a", "Exponential backoff capped at 30s.")
+
+	// Dismissed question must stay excluded from task get inline questions.
+	disAskJSON := mustExecCLI(t, env, "", "--project", "CORE", "--format", "json", "question", "ask", "Legacy XML export?", "--task", "CORE-1")
+	var disAsk cli.QuestionView
+	if err := json.Unmarshal([]byte(disAskJSON), &disAsk); err != nil {
+		t.Fatalf("unmarshal disAsk: %v", err)
+	}
+	mustExecCLI(t, env, "", "--project", "CORE", "question", "dismiss", disAsk.Key, "--reason", "Out of scope")
+
+	// task get compact and human outputs must show linked submitted & answered questions.
+	taskCompact := mustExecCLI(t, env, "", "--project", "CORE", "--format", "compact", "task", "get", "CORE-1")
+	for _, want := range []string{"q: " + subAsk.Key, "q-sub: ClickUp #CU-512", "q: " + ansAsk.Key, "q-ans: Exponential backoff capped at 30s."} {
+		if !strings.Contains(taskCompact, want) {
+			t.Fatalf("expected %q in compact task get:\n%s", want, taskCompact)
+		}
+	}
+	if strings.Contains(taskCompact, disAsk.Key) {
+		t.Fatalf("expected dismissed question %s excluded from task get:\n%s", disAsk.Key, taskCompact)
+	}
+
+	taskHuman := mustExecCLI(t, env, "", "--project", "CORE", "--format", "human", "task", "get", "CORE-1")
+	for _, want := range []string{"Questions:", "[SUBMITTED]", "[ANSWERED]", "ClickUp #CU-512", "Exponential backoff capped at 30s."} {
+		if !strings.Contains(taskHuman, want) {
+			t.Fatalf("expected %q in human task get:\n%s", want, taskHuman)
+		}
+	}
+
+	// goal bundle must include task-only questions and render Submitted section.
+	bundleMD := mustExecCLI(t, env, "", "--project", "CORE", "--format", "human", "goal", "bundle", "client-handshake")
+	for _, want := range []string{
+		"`0` open, `1` submitted, `1` answered",
+		"## Submitted Questions (Awaiting External Reply)",
+		"**External Note:** ClickUp #CU-512",
+		"Confirm webhook cutoff timezone",
+		"Exponential backoff capped at 30s.",
+	} {
+		if !strings.Contains(bundleMD, want) {
+			t.Fatalf("expected %q in goal bundle:\n%s", want, bundleMD)
+		}
 	}
 }

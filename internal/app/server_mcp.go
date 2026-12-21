@@ -1066,7 +1066,7 @@ func (b *mcpDepsBridge) Search(ctx context.Context, in mcp.SearchInput) (mcp.Sea
 		if len(parsed.QuestionStatuses) == 1 {
 			qStatus = parsed.QuestionStatuses[0]
 		} else if isQuestionStatusAlias(in.State) {
-			qStatus = strings.ToLower(strings.TrimSpace(in.State))
+			qStatus = normalizeQuestionStatusAlias(in.State)
 		}
 		qRes, err := b.client.ListQuestions(ctx, cli.ListQuestionsInput{
 			Workspace: in.WorkspaceID,
@@ -1100,13 +1100,19 @@ func (b *mcpDepsBridge) Search(ctx context.Context, in mcp.SearchInput) (mcp.Sea
 	}, nil
 }
 
-func isQuestionStatusAlias(raw string) bool {
+func normalizeQuestionStatusAlias(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "submitted", "sent", "pending_external", "external":
+		return "submitted"
 	case "open", "answered", "dismissed":
-		return true
+		return strings.ToLower(strings.TrimSpace(raw))
 	default:
-		return false
+		return ""
 	}
+}
+
+func isQuestionStatusAlias(raw string) bool {
+	return normalizeQuestionStatusAlias(raw) != ""
 }
 
 func sliceContainsFold(list []string, target string) bool {

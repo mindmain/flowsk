@@ -833,6 +833,14 @@ func renderCompactTaskDetailAt(w io.Writer, v TaskView, now time.Time) error {
 	for _, st := range v.Subtasks {
 		_, _ = fmt.Fprintf(w, "  sub: %s\n", compactTaskLineAt(st, now))
 	}
+	for _, q := range v.Questions {
+		_, _ = fmt.Fprintf(w, "  q: %s\n", compactQuestionLine(q))
+		if strings.EqualFold(q.Status, "answered") && strings.TrimSpace(q.Answer) != "" {
+			_, _ = fmt.Fprintf(w, "  q-ans: %s\n", singleLine(q.Answer))
+		} else if strings.EqualFold(q.Status, "submitted") && strings.TrimSpace(q.SubmittedNote) != "" {
+			_, _ = fmt.Fprintf(w, "  q-sub: %s\n", singleLine(q.SubmittedNote))
+		}
+	}
 	return nil
 }
 
@@ -1780,6 +1788,19 @@ func renderHumanTaskDetailAt(w io.Writer, v TaskView, now time.Time) error {
 			_, _ = fmt.Fprintf(w, "  - %s\n", compactTaskLineAt(st, now))
 		}
 	}
+	if len(v.Questions) > 0 {
+		_, _ = fmt.Fprintln(w, "Questions:")
+		for _, q := range v.Questions {
+			status := strings.ToUpper(firstNonEmptyCLI(q.Status, "open"))
+			key := firstNonEmptyCLI(q.Key, q.ID, "-")
+			_, _ = fmt.Fprintf(w, "  - [%s] %s — %s\n", status, key, q.Title)
+			if strings.EqualFold(q.Status, "answered") && strings.TrimSpace(q.Answer) != "" {
+				_, _ = fmt.Fprintf(w, "    Answer: %s\n", strings.TrimSpace(q.Answer))
+			} else if strings.EqualFold(q.Status, "submitted") && strings.TrimSpace(q.SubmittedNote) != "" {
+				_, _ = fmt.Fprintf(w, "    Submitted: %s\n", strings.TrimSpace(q.SubmittedNote))
+			}
+		}
+	}
 	if len(v.Comments) > 0 {
 		_, _ = fmt.Fprintln(w, "Comments:")
 		for _, c := range v.Comments {
@@ -1806,6 +1827,20 @@ func renderHumanQuestionDetail(w io.Writer, v QuestionView) error {
 	}
 	if v.AskedBy != "" {
 		_, _ = fmt.Fprintf(w, "Asked By:    @%s\n", v.AskedBy)
+	}
+	if (v.SubmittedAt != nil && !v.SubmittedAt.IsZero()) || strings.TrimSpace(v.SubmittedNote) != "" {
+		var parts []string
+		if v.SubmittedAt != nil && !v.SubmittedAt.IsZero() {
+			parts = append(parts, v.SubmittedAt.UTC().Format("2006-01-02 15:04:05Z"))
+		}
+		if note := strings.TrimSpace(v.SubmittedNote); note != "" {
+			if len(parts) > 0 {
+				parts = append(parts, "("+note+")")
+			} else {
+				parts = append(parts, note)
+			}
+		}
+		_, _ = fmt.Fprintf(w, "Submitted:   %s\n", strings.Join(parts, " "))
 	}
 	if v.AnsweredBy != "" || (v.AnsweredAt != nil && !v.AnsweredAt.IsZero()) {
 		var parts []string

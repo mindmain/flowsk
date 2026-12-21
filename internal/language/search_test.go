@@ -142,6 +142,7 @@ func TestCodeModeSDKCatalogAndSpecCompleteness(t *testing.T) {
 		"flowsk.questions.linkTask",
 		"flowsk.questions.unlinkTask",
 		"flowsk.questions.answer",
+		"flowsk.questions.submit",
 		"flowsk.questions.reopen",
 		"flowsk.questions.dismiss",
 		"flowsk.questions.delete",
@@ -210,6 +211,7 @@ func TestSearchCodeModeSDK_QuestionsDiscovery(t *testing.T) {
 		"flowsk.questions.linkTask",
 		"flowsk.questions.unlinkTask",
 		"flowsk.questions.answer",
+		"flowsk.questions.submit",
 		"flowsk.questions.reopen",
 		"flowsk.questions.dismiss",
 		"flowsk.questions.delete",
@@ -219,18 +221,27 @@ func TestSearchCodeModeSDK_QuestionsDiscovery(t *testing.T) {
 		}
 	}
 
-	qType := language.ParseSearchQuery("type:questions status:open,answered task:FLW-12 obj:auth-v2 token rotation")
+	qType := language.ParseSearchQuery("type:questions status:open,submitted,answered task:FLW-12 obj:auth-v2 token rotation")
 	if qType.Scope != language.SearchScopeQuestions {
 		t.Fatalf("expected SearchScopeQuestions, got %q", qType.Scope)
 	}
-	if !slices.Equal(qType.QuestionStatuses, []string{"open", "answered"}) {
-		t.Fatalf("expected QuestionStatuses [open answered], got %v", qType.QuestionStatuses)
+	if !slices.Equal(qType.QuestionStatuses, []string{"open", "submitted", "answered"}) {
+		t.Fatalf("expected QuestionStatuses [open submitted answered], got %v", qType.QuestionStatuses)
 	}
 	if qType.Task != "FLW-12" || qType.Objective != "auth-v2" {
 		t.Fatalf("expected task=FLW-12 objective=auth-v2, got task=%q obj=%q", qType.Task, qType.Objective)
 	}
 	if !slices.Equal(qType.Terms, []string{"token", "rotation"}) {
 		t.Fatalf("expected Terms [token rotation], got %v", qType.Terms)
+	}
+
+	qAlias := language.ParseSearchQuery("type:q status:external clickup")
+	if qAlias.Scope != language.SearchScopeQuestions || !slices.Equal(qAlias.QuestionStatuses, []string{"submitted"}) {
+		t.Fatalf("expected status:external alias to map to [submitted], got %+v", qAlias)
+	}
+	qIsSub := language.ParseSearchQuery("type:q is:submitted client")
+	if !slices.Equal(qIsSub.QuestionStatuses, []string{"submitted"}) {
+		t.Fatalf("expected is:submitted to map to [submitted], got %+v", qIsSub)
 	}
 
 	qShort := language.ParseSearchQuery("type:q status:dismissed legacy")
