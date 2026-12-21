@@ -45,6 +45,17 @@ func TestEmbeddedSkillIntegrityAndContent(t *testing.T) {
 		"flowsk-review",
 		"externalId",
 		"upsertExternal",
+		"markPlanCompleted",
+		"git branch --show-current",
+		"all_branches",
+		"allBranches",
+		"main",
+		"master",
+		"dev",
+		"develop",
+		"N:1",
+		"--branch",
+		"--all-branches",
 	} {
 		if !strings.Contains(planMD, required) {
 			t.Fatalf("embedded flowsk-plan/SKILL.md missing required token %q", required)
@@ -69,6 +80,15 @@ func TestEmbeddedSkillIntegrityAndContent(t *testing.T) {
 		"flowsk-review",
 		"in_review",
 		"externalId",
+		"git branch --show-current",
+		"all_branches",
+		"allBranches",
+		"main",
+		"master",
+		"dev",
+		"develop",
+		"--branch",
+		"--all-branches",
 	} {
 		if !strings.Contains(devMD, required) {
 			t.Fatalf("embedded flowsk-dev/SKILL.md missing required token %q", required)
@@ -97,6 +117,15 @@ func TestEmbeddedSkillIntegrityAndContent(t *testing.T) {
 		"flowsk.tasks.release",
 		"in_review",
 		"in_progress",
+		"git branch --show-current",
+		"all_branches",
+		"allBranches",
+		"main",
+		"master",
+		"dev",
+		"develop",
+		"--branch",
+		"--all-branches",
 	} {
 		if !strings.Contains(reviewMD, required) {
 			t.Fatalf("embedded flowsk-review/SKILL.md missing required token %q", required)

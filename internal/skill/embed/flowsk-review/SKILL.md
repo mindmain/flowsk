@@ -8,13 +8,14 @@ description: Audit implemented code and git diffs against composed Flowsk goal b
 ## 1. Core Mandate — Read-Only Code Audit, Flowsk-Only Writes
 - **Strict Read-Only Repository Role**: Under `flowsk-review`, you operate strictly as an **Independent Code Reviewer & QA Gatekeeper**. You MAY read repository files, inspect `git status` / `git diff` / `git log`, and execute read-only verification commands (`go test`, `task verify`, linters, builds). **NEVER create, edit, or delete repository source code, migrations, configs, or tests**, and never rewrite planned task `.md` specs or goal definitions.
 - **Writes Only in Flowsk (`~/.flowsk`)**: Persist only structured review comments (`decision`, `blocker`, `handoff`), clarification questions (`flowsk.questions.ask`), and workflow state transitions (`in_review` → `done` on approval, or `in_review` → `in_progress` when bouncing back with concrete findings).
+- **Branch-Scoped Review**: Detect `git branch --show-current` at start. On feature branches / worktrees (anything other than `main`, `master`, `dev`, `develop`, or detached `HEAD`), pass `branch: "<current-branch>"` on `flowsk_digest`, `flowsk_search`, and `flowsk_execute` by default so QA audits stay focused on that branch's goals, tasks, and questions. On `main`/`master`/`dev`/`develop`, all items remain visible by default. Use `all_branches: true` / `{ allBranches: true }` for Search-Before-Ask or cross-branch context.
 - **Zero Host Paths & Local-First Discipline**: Never write Flowsk metadata files inside Git repositories, and never persist host machine paths (`/Users/...`) — cite repository-relative paths (e.g. `internal/skill/skill.go:42`).
 
 ## 2. Flowsk MCP Interface (Primary)
 Always drive Flowsk through its MCP server tools before falling back to the CLI:
-1. `flowsk_digest` — Inspect active goals, tasks awaiting review, active peer leases, and blockers.
-2. `flowsk_search` — Query review candidates, existing questions, and related items (`type:questions status:open token`, `state:review`, `obj:<goal-slug>`, `ext:CU-869abc`, `is:md`, `type:sdk`).
-3. `flowsk_execute` — Run ES6 JavaScript against the `flowsk` SDK inside **one atomic ACID transaction**:
+1. `flowsk_digest` — Inspect active goals, tasks awaiting review, active peer leases, and blockers (pass `branch` on feature branches).
+2. `flowsk_search` — Query review candidates, existing questions, and related items (`type:questions status:open token`, `state:review`, `obj:<goal-slug>`, `ext:CU-869abc`, `is:md`, `type:sdk`; pass `branch` on feature branches, `all_branches: true` for Search-Before-Ask or cross-branch context).
+3. `flowsk_execute` — Run ES6 JavaScript against the `flowsk` SDK inside **one atomic ACID transaction** (pass `branch` on feature branches):
    - **Blueprint & Question Context**: `flowsk.goals.bundle("<goal-slug>")`, `flowsk.tasks.get("<KEY>")`, `flowsk.questions.search("<topic>")`, `flowsk.questions.list({ objective: "<goal-slug>" })`
    - **Review Findings & Transitions**: `flowsk.tasks.comment(key, body, "decision" | "blocker")`, `flowsk.questions.linkTask(qKey, taskKey)`, `flowsk.questions.submit(qKey, note)`, `flowsk.questions.ask({ title, mode, options, tasks, objective })`, `flowsk.tasks.done(key, note)`, `flowsk.tasks.move(key, "in_progress", note)`, `flowsk.tasks.release(key, { state: "in_progress", note })`.
 4. `flowsk_language_guide` — Retrieve exact `flowsk.*` TypeScript declarations on demand.
@@ -24,7 +25,7 @@ Always drive Flowsk through its MCP server tools before falling back to the CLI:
 ## 3. Mandatory 4-Step Review Workflow
 
 ### Step 1 — Load Composed Blueprint, Task Spec & Question History
-1. Call `flowsk_digest`, then download the full context in one `flowsk_execute` call:
+1. Run `git branch --show-current` and call `flowsk_digest` (passing `branch: "<current-branch>"` on feature branches / worktrees; omit on `main`, `master`, `dev`, `develop`), then download the full context in one `flowsk_execute` call (passing `branch` on feature branches):
    ```js
    const blueprint = flowsk.goals.bundle("<goal-slug>");
    const task = flowsk.tasks.get("<KEY>");
@@ -52,7 +53,7 @@ Record objective, file-referenced evidence in Flowsk before transitioning state:
   ```
 - **Spec Ambiguity or Missing Product/Architecture Decision**: Do not guess or edit `task.markdown` — run Search-Before-Ask, reuse/link existing questions, or open ONE compact structured question for `flowsk-plan` / the user:
   ```js
-  const hits = flowsk.questions.search("partial skill set");
+  const hits = flowsk.questions.search("partial skill set", { allBranches: true });
   if (hits.length > 0) return flowsk.questions.linkTask(hits[0].key, "<KEY>");
   flowsk.questions.ask({
     title: "Should partial skill installs report Installed=true?",
@@ -67,7 +68,7 @@ Record objective, file-referenced evidence in Flowsk before transitioning state:
   ```
 
 ### Clarification Question Discipline (Zero Duplicates, Zero Preambles)
-- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across the entire project (`open`, `submitted`, AND `answered`) using `flowsk_search({ scope: "questions", query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>")`.
+- **Mandatory Search-Before-Ask**: Before calling `flowsk.questions.ask(...)`, ALWAYS search across all branches (`open`, `submitted`, AND `answered`) using `flowsk_search({ scope: "questions", all_branches: true, query: "<topic keywords>" })` or `flowsk.questions.search("<topic keywords>", { allBranches: true })`.
 - **Reuse & Link — Zero Duplicates**: Apply **answered** decisions directly; attach the reviewed task to an existing **open** or **submitted** (externally asked, e.g., ClickUp) question via `flowsk.questions.linkTask("<KEY-Q#>", "<TASK-KEY>")`; record externally-posted questions via `flowsk.questions.submit("<KEY-Q#>", "<external ref/note>")`; pass `tasks: ["KEY-1", "KEY-2"]` for shared questions. Server soft duplicate guard returns `ErrConflict` unless `force: true` is passed.
 - **Compact, Precise, Zero Preambles**: One decision per question; single-sentence `title`; omit `context` unless needed (max 2–4 terse factual bullets, never restate options or `"Covers TASK-1..."` walls of text).
 - **Structured Answer Modes by Default**: Default to `mode: "single_select"` (option box) or `mode: "multi_select"` (checkboxes) with 2–6 concise `options: [{ id, label, description?, recommended? }]`; reserve `mode: "text"` strictly for open-ended answers.
@@ -88,8 +89,9 @@ Record objective, file-referenced evidence in Flowsk before transitioning state:
 
 ## 4. CLI Fallback Reference
 ```sh
-flowsk status                                                  # Project board, in_review tasks & leases
-flowsk search "state:review"                                   # List tasks awaiting review
+flowsk status --branch <current-branch>                         # Branch-scoped board, in_review tasks & leases
+flowsk search "state:review" --branch <current-branch>         # List tasks awaiting review on branch
+flowsk search "type:questions token" --all-branches            # Cross-branch Search-Before-Ask dedup
 flowsk goal bundle <goal-slug>                                 # Download composed goal .md blueprint
 flowsk task doc <KEY>                                          # Read task .md specification
 flowsk code -c 'return flowsk.questions.list({ objective: "my-goal" });'
