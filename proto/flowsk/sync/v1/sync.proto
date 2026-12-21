@@ -556,7 +556,7 @@ message SyncQuestion {
   string title = 8 [(buf.validate.field).string.min_len = 1];
   // Markdown background context and options.
   string context = 9;
-  // Resolution lifecycle status (`open`, `answered`, `dismissed`).
+  // Resolution lifecycle status (`open`, `submitted`, `answered`, `dismissed`).
   string status = 10 [(buf.validate.field).string.min_len = 1];
   // Urgency rank (`0` = none, `1` = urgent .. `4` = low).
   int32 priority_rank = 11 [(buf.validate.field).int32 = {
@@ -585,6 +585,10 @@ message SyncQuestion {
   bool allow_custom_answer = 21;
   // Canonicalized JSON array of selected option identifiers.
   string selected_option_ids_json = 22;
+  // Optional UTC timestamp when the question was marked as externally submitted.
+  google.protobuf.Timestamp submitted_at = 23;
+  // Optional external tracking note recorded when marked submitted.
+  string submitted_note = 24;
 }
 
 // SyncQuestionTask represents one row from the `question_tasks` join table.

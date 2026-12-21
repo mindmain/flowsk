@@ -20,6 +20,8 @@ enum QuestionStatus {
   QUESTION_STATUS_ANSWERED = 2;
   // Question was closed as no longer relevant, duplicate, or superseded.
   QUESTION_STATUS_DISMISSED = 3;
+  // Question was posted externally (for example on ClickUp) and is awaiting a client reply.
+  QUESTION_STATUS_SUBMITTED = 4;
 }
 
 // QuestionAnswerMode defines how a Question expects to be answered in UI, CLI, and agent flows.
@@ -80,7 +82,7 @@ message Question {
   }];
   // Detailed Markdown background, options considered, and impact context.
   string context = 9 [(buf.validate.field).string.max_len = 16000];
-  // Current lifecycle state of the question (OPEN, ANSWERED, or DISMISSED).
+  // Current lifecycle state of the question (OPEN, SUBMITTED, ANSWERED, or DISMISSED).
   QuestionStatus status = 10 [(buf.validate.field).enum = {
     defined_only: true
     not_in: [0]
@@ -112,6 +114,10 @@ message Question {
   bool allow_custom_answer = 21;
   // Option identifiers selected when the question was answered in a structured mode.
   repeated string selected_option_ids = 22 [(buf.validate.field).repeated.max_items = 12];
+  // Optional UTC timestamp when the question was marked as externally submitted.
+  google.protobuf.Timestamp submitted_at = 23;
+  // Optional external tracking note recorded when marked submitted (e.g., ClickUp ticket reference).
+  string submitted_note = 24 [(buf.validate.field).string.max_len = 1000];
 }
 
 // QuestionService manages open questions, answers, dismissals, and reopenings
@@ -145,7 +151,13 @@ service QuestionService {
   // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already dismissed).
   rpc AnswerQuestion(AnswerQuestionRequest) returns (AnswerQuestionResponse);
 
-  // ReopenQuestion transitions an ANSWERED or DISMISSED Question back to QUESTION_STATUS_OPEN
+  // SubmitQuestion marks an OPEN or SUBMITTED Question as QUESTION_STATUS_SUBMITTED,
+  // recording that it was sent externally (for example to ClickUp) while awaiting a reply.
+  // Authorization: requires authenticated actor_id belonging to workspace_id.
+  // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (answered or dismissed).
+  rpc SubmitQuestion(SubmitQuestionRequest) returns (SubmitQuestionResponse);
+
+  // ReopenQuestion transitions a SUBMITTED, ANSWERED, or DISMISSED Question back to QUESTION_STATUS_OPEN
   // with an optional explanatory note.
   // Authorization: requires authenticated actor_id belonging to workspace_id.
   // Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already open).
@@ -325,7 +337,25 @@ message AnswerQuestionResponse {
   Question question = 1;
 }
 
-// ReopenQuestionRequest transitions a resolved or dismissed Question back to OPEN.
+// SubmitQuestionRequest marks a Question as externally submitted and awaiting a client reply.
+message SubmitQuestionRequest {
+  // Owning workspace UUID.
+  string workspace_id = 1 [(buf.validate.field).string.uuid = true];
+  // Authenticated actor UUID marking the question submitted.
+  string actor_id = 2 [(buf.validate.field).string.uuid = true];
+  // Target question UUID to mark submitted.
+  string question_id = 3 [(buf.validate.field).string.uuid = true];
+  // Optional external reference note (for example a ClickUp task link or comment summary).
+  string note = 4 [(buf.validate.field).string.max_len = 1000];
+}
+
+// SubmitQuestionResponse wraps the externally submitted Question entity.
+message SubmitQuestionResponse {
+  // Question updated with status QUESTION_STATUS_SUBMITTED, submitted_at, and submitted_note.
+  Question question = 1;
+}
+
+// ReopenQuestionRequest transitions a submitted, resolved, or dismissed Question back to OPEN.
 message ReopenQuestionRequest {
   // Owning workspace UUID.
   string workspace_id = 1 [(buf.validate.field).string.uuid = true];

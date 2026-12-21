@@ -2659,7 +2659,7 @@ type SyncQuestion struct {
 	Title string `protobuf:"bytes,8,opt,name=title,proto3" json:"title,omitempty"`
 	// Markdown background context and options.
 	Context string `protobuf:"bytes,9,opt,name=context,proto3" json:"context,omitempty"`
-	// Resolution lifecycle status (`open`, `answered`, `dismissed`).
+	// Resolution lifecycle status (`open`, `submitted`, `answered`, `dismissed`).
 	Status string `protobuf:"bytes,10,opt,name=status,proto3" json:"status,omitempty"`
 	// Urgency rank (`0` = none, `1` = urgent .. `4` = low).
 	PriorityRank int32 `protobuf:"varint,11,opt,name=priority_rank,json=priorityRank,proto3" json:"priority_rank,omitempty"`
@@ -2685,8 +2685,12 @@ type SyncQuestion struct {
 	AllowCustomAnswer bool `protobuf:"varint,21,opt,name=allow_custom_answer,json=allowCustomAnswer,proto3" json:"allow_custom_answer,omitempty"`
 	// Canonicalized JSON array of selected option identifiers.
 	SelectedOptionIdsJson string `protobuf:"bytes,22,opt,name=selected_option_ids_json,json=selectedOptionIdsJson,proto3" json:"selected_option_ids_json,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Optional UTC timestamp when the question was marked as externally submitted.
+	SubmittedAt *timestamppb.Timestamp `protobuf:"bytes,23,opt,name=submitted_at,json=submittedAt,proto3" json:"submitted_at,omitempty"`
+	// Optional external tracking note recorded when marked submitted.
+	SubmittedNote string `protobuf:"bytes,24,opt,name=submitted_note,json=submittedNote,proto3" json:"submitted_note,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SyncQuestion) Reset() {
@@ -2869,6 +2873,20 @@ func (x *SyncQuestion) GetAllowCustomAnswer() bool {
 func (x *SyncQuestion) GetSelectedOptionIdsJson() string {
 	if x != nil {
 		return x.SelectedOptionIdsJson
+	}
+	return ""
+}
+
+func (x *SyncQuestion) GetSubmittedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SubmittedAt
+	}
+	return nil
+}
+
+func (x *SyncQuestion) GetSubmittedNote() string {
+	if x != nil {
+		return x.SubmittedNote
 	}
 	return ""
 }
@@ -3469,7 +3487,7 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"updated_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x129\n" +
 	"\n" +
 	"deleted_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt\"\xb6\b\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt\"\x9c\t\n" +
 	"\fSyncQuestion\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -3501,7 +3519,9 @@ const file_flowsk_sync_v1_sync_proto_rawDesc = "" +
 	"answerMode\x12!\n" +
 	"\foptions_json\x18\x14 \x01(\tR\voptionsJson\x12.\n" +
 	"\x13allow_custom_answer\x18\x15 \x01(\bR\x11allowCustomAnswer\x127\n" +
-	"\x18selected_option_ids_json\x18\x16 \x01(\tR\x15selectedOptionIdsJsonB\x0f\n" +
+	"\x18selected_option_ids_json\x18\x16 \x01(\tR\x15selectedOptionIdsJson\x12=\n" +
+	"\fsubmitted_at\x18\x17 \x01(\v2\x1a.google.protobuf.TimestampR\vsubmittedAt\x12%\n" +
+	"\x0esubmitted_note\x18\x18 \x01(\tR\rsubmittedNoteB\x0f\n" +
 	"\r_objective_idB\n" +
 	"\n" +
 	"\b_task_idB\x14\n" +
@@ -3657,37 +3677,38 @@ var file_flowsk_sync_v1_sync_proto_depIdxs = []int32{
 	26, // 61: flowsk.sync.v1.SyncQuestion.created_at:type_name -> google.protobuf.Timestamp
 	26, // 62: flowsk.sync.v1.SyncQuestion.updated_at:type_name -> google.protobuf.Timestamp
 	26, // 63: flowsk.sync.v1.SyncQuestion.deleted_at:type_name -> google.protobuf.Timestamp
-	26, // 64: flowsk.sync.v1.SyncQuestionTask.created_at:type_name -> google.protobuf.Timestamp
-	26, // 65: flowsk.sync.v1.InstanceSnapshot.exported_at:type_name -> google.protobuf.Timestamp
-	8,  // 66: flowsk.sync.v1.InstanceSnapshot.counts:type_name -> flowsk.sync.v1.InstanceEntityCounts
-	12, // 67: flowsk.sync.v1.InstanceSnapshot.workspaces:type_name -> flowsk.sync.v1.SyncWorkspace
-	13, // 68: flowsk.sync.v1.InstanceSnapshot.actors:type_name -> flowsk.sync.v1.SyncActor
-	14, // 69: flowsk.sync.v1.InstanceSnapshot.projects:type_name -> flowsk.sync.v1.SyncProject
-	15, // 70: flowsk.sync.v1.InstanceSnapshot.project_bindings:type_name -> flowsk.sync.v1.SyncProjectBinding
-	16, // 71: flowsk.sync.v1.InstanceSnapshot.workflow_states:type_name -> flowsk.sync.v1.SyncWorkflowState
-	17, // 72: flowsk.sync.v1.InstanceSnapshot.labels:type_name -> flowsk.sync.v1.SyncLabel
-	18, // 73: flowsk.sync.v1.InstanceSnapshot.objectives:type_name -> flowsk.sync.v1.SyncObjective
-	19, // 74: flowsk.sync.v1.InstanceSnapshot.tasks:type_name -> flowsk.sync.v1.SyncTask
-	20, // 75: flowsk.sync.v1.InstanceSnapshot.task_labels:type_name -> flowsk.sync.v1.SyncTaskLabel
-	21, // 76: flowsk.sync.v1.InstanceSnapshot.task_relations:type_name -> flowsk.sync.v1.SyncTaskRelation
-	22, // 77: flowsk.sync.v1.InstanceSnapshot.task_comments:type_name -> flowsk.sync.v1.SyncTaskComment
-	23, // 78: flowsk.sync.v1.InstanceSnapshot.questions:type_name -> flowsk.sync.v1.SyncQuestion
-	11, // 79: flowsk.sync.v1.InstanceSnapshot.project_docs:type_name -> flowsk.sync.v1.MarkdownDocRecord
-	11, // 80: flowsk.sync.v1.InstanceSnapshot.task_docs:type_name -> flowsk.sync.v1.MarkdownDocRecord
-	24, // 81: flowsk.sync.v1.InstanceSnapshot.question_tasks:type_name -> flowsk.sync.v1.SyncQuestionTask
-	0,  // 82: flowsk.sync.v1.SyncService.GetInstanceInfo:input_type -> flowsk.sync.v1.GetInstanceInfoRequest
-	2,  // 83: flowsk.sync.v1.SyncService.GetSyncFingerprint:input_type -> flowsk.sync.v1.GetSyncFingerprintRequest
-	4,  // 84: flowsk.sync.v1.SyncService.ExportSnapshot:input_type -> flowsk.sync.v1.ExportSnapshotRequest
-	6,  // 85: flowsk.sync.v1.SyncService.ImportSnapshot:input_type -> flowsk.sync.v1.ImportSnapshotRequest
-	1,  // 86: flowsk.sync.v1.SyncService.GetInstanceInfo:output_type -> flowsk.sync.v1.GetInstanceInfoResponse
-	3,  // 87: flowsk.sync.v1.SyncService.GetSyncFingerprint:output_type -> flowsk.sync.v1.GetSyncFingerprintResponse
-	5,  // 88: flowsk.sync.v1.SyncService.ExportSnapshot:output_type -> flowsk.sync.v1.ExportSnapshotResponse
-	7,  // 89: flowsk.sync.v1.SyncService.ImportSnapshot:output_type -> flowsk.sync.v1.ImportSnapshotResponse
-	86, // [86:90] is the sub-list for method output_type
-	82, // [82:86] is the sub-list for method input_type
-	82, // [82:82] is the sub-list for extension type_name
-	82, // [82:82] is the sub-list for extension extendee
-	0,  // [0:82] is the sub-list for field type_name
+	26, // 64: flowsk.sync.v1.SyncQuestion.submitted_at:type_name -> google.protobuf.Timestamp
+	26, // 65: flowsk.sync.v1.SyncQuestionTask.created_at:type_name -> google.protobuf.Timestamp
+	26, // 66: flowsk.sync.v1.InstanceSnapshot.exported_at:type_name -> google.protobuf.Timestamp
+	8,  // 67: flowsk.sync.v1.InstanceSnapshot.counts:type_name -> flowsk.sync.v1.InstanceEntityCounts
+	12, // 68: flowsk.sync.v1.InstanceSnapshot.workspaces:type_name -> flowsk.sync.v1.SyncWorkspace
+	13, // 69: flowsk.sync.v1.InstanceSnapshot.actors:type_name -> flowsk.sync.v1.SyncActor
+	14, // 70: flowsk.sync.v1.InstanceSnapshot.projects:type_name -> flowsk.sync.v1.SyncProject
+	15, // 71: flowsk.sync.v1.InstanceSnapshot.project_bindings:type_name -> flowsk.sync.v1.SyncProjectBinding
+	16, // 72: flowsk.sync.v1.InstanceSnapshot.workflow_states:type_name -> flowsk.sync.v1.SyncWorkflowState
+	17, // 73: flowsk.sync.v1.InstanceSnapshot.labels:type_name -> flowsk.sync.v1.SyncLabel
+	18, // 74: flowsk.sync.v1.InstanceSnapshot.objectives:type_name -> flowsk.sync.v1.SyncObjective
+	19, // 75: flowsk.sync.v1.InstanceSnapshot.tasks:type_name -> flowsk.sync.v1.SyncTask
+	20, // 76: flowsk.sync.v1.InstanceSnapshot.task_labels:type_name -> flowsk.sync.v1.SyncTaskLabel
+	21, // 77: flowsk.sync.v1.InstanceSnapshot.task_relations:type_name -> flowsk.sync.v1.SyncTaskRelation
+	22, // 78: flowsk.sync.v1.InstanceSnapshot.task_comments:type_name -> flowsk.sync.v1.SyncTaskComment
+	23, // 79: flowsk.sync.v1.InstanceSnapshot.questions:type_name -> flowsk.sync.v1.SyncQuestion
+	11, // 80: flowsk.sync.v1.InstanceSnapshot.project_docs:type_name -> flowsk.sync.v1.MarkdownDocRecord
+	11, // 81: flowsk.sync.v1.InstanceSnapshot.task_docs:type_name -> flowsk.sync.v1.MarkdownDocRecord
+	24, // 82: flowsk.sync.v1.InstanceSnapshot.question_tasks:type_name -> flowsk.sync.v1.SyncQuestionTask
+	0,  // 83: flowsk.sync.v1.SyncService.GetInstanceInfo:input_type -> flowsk.sync.v1.GetInstanceInfoRequest
+	2,  // 84: flowsk.sync.v1.SyncService.GetSyncFingerprint:input_type -> flowsk.sync.v1.GetSyncFingerprintRequest
+	4,  // 85: flowsk.sync.v1.SyncService.ExportSnapshot:input_type -> flowsk.sync.v1.ExportSnapshotRequest
+	6,  // 86: flowsk.sync.v1.SyncService.ImportSnapshot:input_type -> flowsk.sync.v1.ImportSnapshotRequest
+	1,  // 87: flowsk.sync.v1.SyncService.GetInstanceInfo:output_type -> flowsk.sync.v1.GetInstanceInfoResponse
+	3,  // 88: flowsk.sync.v1.SyncService.GetSyncFingerprint:output_type -> flowsk.sync.v1.GetSyncFingerprintResponse
+	5,  // 89: flowsk.sync.v1.SyncService.ExportSnapshot:output_type -> flowsk.sync.v1.ExportSnapshotResponse
+	7,  // 90: flowsk.sync.v1.SyncService.ImportSnapshot:output_type -> flowsk.sync.v1.ImportSnapshotResponse
+	87, // [87:91] is the sub-list for method output_type
+	83, // [83:87] is the sub-list for method input_type
+	83, // [83:83] is the sub-list for extension type_name
+	83, // [83:83] is the sub-list for extension extendee
+	0,  // [0:83] is the sub-list for field type_name
 }
 
 func init() { file_flowsk_sync_v1_sync_proto_init() }

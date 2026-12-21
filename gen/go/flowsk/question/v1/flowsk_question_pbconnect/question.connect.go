@@ -52,6 +52,9 @@ const (
 	// QuestionServiceAnswerQuestionProcedure is the fully-qualified name of the QuestionService's
 	// AnswerQuestion RPC.
 	QuestionServiceAnswerQuestionProcedure = "/flowsk.question.v1.QuestionService/AnswerQuestion"
+	// QuestionServiceSubmitQuestionProcedure is the fully-qualified name of the QuestionService's
+	// SubmitQuestion RPC.
+	QuestionServiceSubmitQuestionProcedure = "/flowsk.question.v1.QuestionService/SubmitQuestion"
 	// QuestionServiceReopenQuestionProcedure is the fully-qualified name of the QuestionService's
 	// ReopenQuestion RPC.
 	QuestionServiceReopenQuestionProcedure = "/flowsk.question.v1.QuestionService/ReopenQuestion"
@@ -88,7 +91,12 @@ type QuestionServiceClient interface {
 	// Authorization: requires authenticated actor_id belonging to workspace_id.
 	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already dismissed).
 	AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error)
-	// ReopenQuestion transitions an ANSWERED or DISMISSED Question back to QUESTION_STATUS_OPEN
+	// SubmitQuestion marks an OPEN or SUBMITTED Question as QUESTION_STATUS_SUBMITTED,
+	// recording that it was sent externally (for example to ClickUp) while awaiting a reply.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (answered or dismissed).
+	SubmitQuestion(context.Context, *connect.Request[v1.SubmitQuestionRequest]) (*connect.Response[v1.SubmitQuestionResponse], error)
+	// ReopenQuestion transitions a SUBMITTED, ANSWERED, or DISMISSED Question back to QUESTION_STATUS_OPEN
 	// with an optional explanatory note.
 	// Authorization: requires authenticated actor_id belonging to workspace_id.
 	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already open).
@@ -144,6 +152,12 @@ func NewQuestionServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(questionServiceMethods.ByName("AnswerQuestion")),
 			connect.WithClientOptions(opts...),
 		),
+		submitQuestion: connect.NewClient[v1.SubmitQuestionRequest, v1.SubmitQuestionResponse](
+			httpClient,
+			baseURL+QuestionServiceSubmitQuestionProcedure,
+			connect.WithSchema(questionServiceMethods.ByName("SubmitQuestion")),
+			connect.WithClientOptions(opts...),
+		),
 		reopenQuestion: connect.NewClient[v1.ReopenQuestionRequest, v1.ReopenQuestionResponse](
 			httpClient,
 			baseURL+QuestionServiceReopenQuestionProcedure,
@@ -172,6 +186,7 @@ type questionServiceClient struct {
 	listQuestions   *connect.Client[v1.ListQuestionsRequest, v1.ListQuestionsResponse]
 	updateQuestion  *connect.Client[v1.UpdateQuestionRequest, v1.UpdateQuestionResponse]
 	answerQuestion  *connect.Client[v1.AnswerQuestionRequest, v1.AnswerQuestionResponse]
+	submitQuestion  *connect.Client[v1.SubmitQuestionRequest, v1.SubmitQuestionResponse]
 	reopenQuestion  *connect.Client[v1.ReopenQuestionRequest, v1.ReopenQuestionResponse]
 	dismissQuestion *connect.Client[v1.DismissQuestionRequest, v1.DismissQuestionResponse]
 	deleteQuestion  *connect.Client[v1.DeleteQuestionRequest, v1.DeleteQuestionResponse]
@@ -200,6 +215,11 @@ func (c *questionServiceClient) UpdateQuestion(ctx context.Context, req *connect
 // AnswerQuestion calls flowsk.question.v1.QuestionService.AnswerQuestion.
 func (c *questionServiceClient) AnswerQuestion(ctx context.Context, req *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error) {
 	return c.answerQuestion.CallUnary(ctx, req)
+}
+
+// SubmitQuestion calls flowsk.question.v1.QuestionService.SubmitQuestion.
+func (c *questionServiceClient) SubmitQuestion(ctx context.Context, req *connect.Request[v1.SubmitQuestionRequest]) (*connect.Response[v1.SubmitQuestionResponse], error) {
+	return c.submitQuestion.CallUnary(ctx, req)
 }
 
 // ReopenQuestion calls flowsk.question.v1.QuestionService.ReopenQuestion.
@@ -242,7 +262,12 @@ type QuestionServiceHandler interface {
 	// Authorization: requires authenticated actor_id belonging to workspace_id.
 	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already dismissed).
 	AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error)
-	// ReopenQuestion transitions an ANSWERED or DISMISSED Question back to QUESTION_STATUS_OPEN
+	// SubmitQuestion marks an OPEN or SUBMITTED Question as QUESTION_STATUS_SUBMITTED,
+	// recording that it was sent externally (for example to ClickUp) while awaiting a reply.
+	// Authorization: requires authenticated actor_id belonging to workspace_id.
+	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (answered or dismissed).
+	SubmitQuestion(context.Context, *connect.Request[v1.SubmitQuestionRequest]) (*connect.Response[v1.SubmitQuestionResponse], error)
+	// ReopenQuestion transitions a SUBMITTED, ANSWERED, or DISMISSED Question back to QUESTION_STATUS_OPEN
 	// with an optional explanatory note.
 	// Authorization: requires authenticated actor_id belonging to workspace_id.
 	// Errors: INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, FAILED_PRECONDITION (already open).
@@ -294,6 +319,12 @@ func NewQuestionServiceHandler(svc QuestionServiceHandler, opts ...connect.Handl
 		connect.WithSchema(questionServiceMethods.ByName("AnswerQuestion")),
 		connect.WithHandlerOptions(opts...),
 	)
+	questionServiceSubmitQuestionHandler := connect.NewUnaryHandler(
+		QuestionServiceSubmitQuestionProcedure,
+		svc.SubmitQuestion,
+		connect.WithSchema(questionServiceMethods.ByName("SubmitQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
 	questionServiceReopenQuestionHandler := connect.NewUnaryHandler(
 		QuestionServiceReopenQuestionProcedure,
 		svc.ReopenQuestion,
@@ -324,6 +355,8 @@ func NewQuestionServiceHandler(svc QuestionServiceHandler, opts ...connect.Handl
 			questionServiceUpdateQuestionHandler.ServeHTTP(w, r)
 		case QuestionServiceAnswerQuestionProcedure:
 			questionServiceAnswerQuestionHandler.ServeHTTP(w, r)
+		case QuestionServiceSubmitQuestionProcedure:
+			questionServiceSubmitQuestionHandler.ServeHTTP(w, r)
 		case QuestionServiceReopenQuestionProcedure:
 			questionServiceReopenQuestionHandler.ServeHTTP(w, r)
 		case QuestionServiceDismissQuestionProcedure:
@@ -357,6 +390,10 @@ func (UnimplementedQuestionServiceHandler) UpdateQuestion(context.Context, *conn
 
 func (UnimplementedQuestionServiceHandler) AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("flowsk.question.v1.QuestionService.AnswerQuestion is not implemented"))
+}
+
+func (UnimplementedQuestionServiceHandler) SubmitQuestion(context.Context, *connect.Request[v1.SubmitQuestionRequest]) (*connect.Response[v1.SubmitQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("flowsk.question.v1.QuestionService.SubmitQuestion is not implemented"))
 }
 
 func (UnimplementedQuestionServiceHandler) ReopenQuestion(context.Context, *connect.Request[v1.ReopenQuestionRequest]) (*connect.Response[v1.ReopenQuestionResponse], error) {

@@ -39,6 +39,8 @@ const (
 	QuestionStatus_QUESTION_STATUS_ANSWERED QuestionStatus = 2
 	// Question was closed as no longer relevant, duplicate, or superseded.
 	QuestionStatus_QUESTION_STATUS_DISMISSED QuestionStatus = 3
+	// Question was posted externally (for example on ClickUp) and is awaiting a client reply.
+	QuestionStatus_QUESTION_STATUS_SUBMITTED QuestionStatus = 4
 )
 
 // Enum value maps for QuestionStatus.
@@ -48,12 +50,14 @@ var (
 		1: "QUESTION_STATUS_OPEN",
 		2: "QUESTION_STATUS_ANSWERED",
 		3: "QUESTION_STATUS_DISMISSED",
+		4: "QUESTION_STATUS_SUBMITTED",
 	}
 	QuestionStatus_value = map[string]int32{
 		"QUESTION_STATUS_UNSPECIFIED": 0,
 		"QUESTION_STATUS_OPEN":        1,
 		"QUESTION_STATUS_ANSWERED":    2,
 		"QUESTION_STATUS_DISMISSED":   3,
+		"QUESTION_STATUS_SUBMITTED":   4,
 	}
 )
 
@@ -236,7 +240,7 @@ type Question struct {
 	Title string `protobuf:"bytes,8,opt,name=title,proto3" json:"title,omitempty"`
 	// Detailed Markdown background, options considered, and impact context.
 	Context string `protobuf:"bytes,9,opt,name=context,proto3" json:"context,omitempty"`
-	// Current lifecycle state of the question (OPEN, ANSWERED, or DISMISSED).
+	// Current lifecycle state of the question (OPEN, SUBMITTED, ANSWERED, or DISMISSED).
 	Status QuestionStatus `protobuf:"varint,10,opt,name=status,proto3,enum=flowsk.question.v1.QuestionStatus" json:"status,omitempty"`
 	// Relative urgency rank within the project (0 = none, 1 = urgent .. 4 = low).
 	PriorityRank int32 `protobuf:"varint,11,opt,name=priority_rank,json=priorityRank,proto3" json:"priority_rank,omitempty"`
@@ -262,8 +266,12 @@ type Question struct {
 	AllowCustomAnswer bool `protobuf:"varint,21,opt,name=allow_custom_answer,json=allowCustomAnswer,proto3" json:"allow_custom_answer,omitempty"`
 	// Option identifiers selected when the question was answered in a structured mode.
 	SelectedOptionIds []string `protobuf:"bytes,22,rep,name=selected_option_ids,json=selectedOptionIds,proto3" json:"selected_option_ids,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Optional UTC timestamp when the question was marked as externally submitted.
+	SubmittedAt *timestamppb.Timestamp `protobuf:"bytes,23,opt,name=submitted_at,json=submittedAt,proto3" json:"submitted_at,omitempty"`
+	// Optional external tracking note recorded when marked submitted (e.g., ClickUp ticket reference).
+	SubmittedNote string `protobuf:"bytes,24,opt,name=submitted_note,json=submittedNote,proto3" json:"submitted_note,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Question) Reset() {
@@ -448,6 +456,20 @@ func (x *Question) GetSelectedOptionIds() []string {
 		return x.SelectedOptionIds
 	}
 	return nil
+}
+
+func (x *Question) GetSubmittedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SubmittedAt
+	}
+	return nil
+}
+
+func (x *Question) GetSubmittedNote() string {
+	if x != nil {
+		return x.SubmittedNote
+	}
+	return ""
 }
 
 // CreateQuestionRequest carries fields required to open a new Question in a Project.
@@ -1306,7 +1328,126 @@ func (x *AnswerQuestionResponse) GetQuestion() *Question {
 	return nil
 }
 
-// ReopenQuestionRequest transitions a resolved or dismissed Question back to OPEN.
+// SubmitQuestionRequest marks a Question as externally submitted and awaiting a client reply.
+type SubmitQuestionRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Owning workspace UUID.
+	WorkspaceId string `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
+	// Authenticated actor UUID marking the question submitted.
+	ActorId string `protobuf:"bytes,2,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
+	// Target question UUID to mark submitted.
+	QuestionId string `protobuf:"bytes,3,opt,name=question_id,json=questionId,proto3" json:"question_id,omitempty"`
+	// Optional external reference note (for example a ClickUp task link or comment summary).
+	Note          string `protobuf:"bytes,4,opt,name=note,proto3" json:"note,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubmitQuestionRequest) Reset() {
+	*x = SubmitQuestionRequest{}
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubmitQuestionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubmitQuestionRequest) ProtoMessage() {}
+
+func (x *SubmitQuestionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubmitQuestionRequest.ProtoReflect.Descriptor instead.
+func (*SubmitQuestionRequest) Descriptor() ([]byte, []int) {
+	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *SubmitQuestionRequest) GetWorkspaceId() string {
+	if x != nil {
+		return x.WorkspaceId
+	}
+	return ""
+}
+
+func (x *SubmitQuestionRequest) GetActorId() string {
+	if x != nil {
+		return x.ActorId
+	}
+	return ""
+}
+
+func (x *SubmitQuestionRequest) GetQuestionId() string {
+	if x != nil {
+		return x.QuestionId
+	}
+	return ""
+}
+
+func (x *SubmitQuestionRequest) GetNote() string {
+	if x != nil {
+		return x.Note
+	}
+	return ""
+}
+
+// SubmitQuestionResponse wraps the externally submitted Question entity.
+type SubmitQuestionResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Question updated with status QUESTION_STATUS_SUBMITTED, submitted_at, and submitted_note.
+	Question      *Question `protobuf:"bytes,1,opt,name=question,proto3" json:"question,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubmitQuestionResponse) Reset() {
+	*x = SubmitQuestionResponse{}
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubmitQuestionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubmitQuestionResponse) ProtoMessage() {}
+
+func (x *SubmitQuestionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubmitQuestionResponse.ProtoReflect.Descriptor instead.
+func (*SubmitQuestionResponse) Descriptor() ([]byte, []int) {
+	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *SubmitQuestionResponse) GetQuestion() *Question {
+	if x != nil {
+		return x.Question
+	}
+	return nil
+}
+
+// ReopenQuestionRequest transitions a submitted, resolved, or dismissed Question back to OPEN.
 type ReopenQuestionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Owning workspace UUID.
@@ -1323,7 +1464,7 @@ type ReopenQuestionRequest struct {
 
 func (x *ReopenQuestionRequest) Reset() {
 	*x = ReopenQuestionRequest{}
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[12]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1335,7 +1476,7 @@ func (x *ReopenQuestionRequest) String() string {
 func (*ReopenQuestionRequest) ProtoMessage() {}
 
 func (x *ReopenQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[12]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1348,7 +1489,7 @@ func (x *ReopenQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReopenQuestionRequest.ProtoReflect.Descriptor instead.
 func (*ReopenQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{12}
+	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ReopenQuestionRequest) GetWorkspaceId() string {
@@ -1390,7 +1531,7 @@ type ReopenQuestionResponse struct {
 
 func (x *ReopenQuestionResponse) Reset() {
 	*x = ReopenQuestionResponse{}
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[13]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1402,7 +1543,7 @@ func (x *ReopenQuestionResponse) String() string {
 func (*ReopenQuestionResponse) ProtoMessage() {}
 
 func (x *ReopenQuestionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[13]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1415,7 +1556,7 @@ func (x *ReopenQuestionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReopenQuestionResponse.ProtoReflect.Descriptor instead.
 func (*ReopenQuestionResponse) Descriptor() ([]byte, []int) {
-	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{13}
+	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ReopenQuestionResponse) GetQuestion() *Question {
@@ -1442,7 +1583,7 @@ type DismissQuestionRequest struct {
 
 func (x *DismissQuestionRequest) Reset() {
 	*x = DismissQuestionRequest{}
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[14]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1454,7 +1595,7 @@ func (x *DismissQuestionRequest) String() string {
 func (*DismissQuestionRequest) ProtoMessage() {}
 
 func (x *DismissQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[14]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1467,7 +1608,7 @@ func (x *DismissQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DismissQuestionRequest.ProtoReflect.Descriptor instead.
 func (*DismissQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{14}
+	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *DismissQuestionRequest) GetWorkspaceId() string {
@@ -1509,7 +1650,7 @@ type DismissQuestionResponse struct {
 
 func (x *DismissQuestionResponse) Reset() {
 	*x = DismissQuestionResponse{}
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[15]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1521,7 +1662,7 @@ func (x *DismissQuestionResponse) String() string {
 func (*DismissQuestionResponse) ProtoMessage() {}
 
 func (x *DismissQuestionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[15]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1534,7 +1675,7 @@ func (x *DismissQuestionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DismissQuestionResponse.ProtoReflect.Descriptor instead.
 func (*DismissQuestionResponse) Descriptor() ([]byte, []int) {
-	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{15}
+	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *DismissQuestionResponse) GetQuestion() *Question {
@@ -1559,7 +1700,7 @@ type DeleteQuestionRequest struct {
 
 func (x *DeleteQuestionRequest) Reset() {
 	*x = DeleteQuestionRequest{}
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[16]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1571,7 +1712,7 @@ func (x *DeleteQuestionRequest) String() string {
 func (*DeleteQuestionRequest) ProtoMessage() {}
 
 func (x *DeleteQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[16]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1584,7 +1725,7 @@ func (x *DeleteQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteQuestionRequest.ProtoReflect.Descriptor instead.
 func (*DeleteQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{16}
+	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *DeleteQuestionRequest) GetWorkspaceId() string {
@@ -1621,7 +1762,7 @@ type DeleteQuestionResponse struct {
 
 func (x *DeleteQuestionResponse) Reset() {
 	*x = DeleteQuestionResponse{}
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[17]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1633,7 +1774,7 @@ func (x *DeleteQuestionResponse) String() string {
 func (*DeleteQuestionResponse) ProtoMessage() {}
 
 func (x *DeleteQuestionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flowsk_question_v1_question_proto_msgTypes[17]
+	mi := &file_flowsk_question_v1_question_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1646,7 +1787,7 @@ func (x *DeleteQuestionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteQuestionResponse.ProtoReflect.Descriptor instead.
 func (*DeleteQuestionResponse) Descriptor() ([]byte, []int) {
-	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{17}
+	return file_flowsk_question_v1_question_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *DeleteQuestionResponse) GetDeletedQuestionId() string {
@@ -1673,7 +1814,8 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"\x05label\x18\x02 \x01(\tB\n" +
 	"\xbaH\ar\x05\x10\x01\x18\xa0\x01R\x05label\x12*\n" +
 	"\vdescription\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\x90\x03R\vdescription\x12 \n" +
-	"\vrecommended\x18\x04 \x01(\bR\vrecommended\"\xc1\t\n" +
+	"\vrecommended\x18\x04 \x01(\bR\vrecommended\"\xb1\n" +
+	"\n" +
 	"\bQuestion\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x02id\x12+\n" +
 	"\fworkspace_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12'\n" +
@@ -1707,7 +1849,9 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"answerMode\x12F\n" +
 	"\aoptions\x18\x14 \x03(\v2\".flowsk.question.v1.QuestionOptionB\b\xbaH\x05\x92\x01\x02\x10\fR\aoptions\x12.\n" +
 	"\x13allow_custom_answer\x18\x15 \x01(\bR\x11allowCustomAnswer\x128\n" +
-	"\x13selected_option_ids\x18\x16 \x03(\tB\b\xbaH\x05\x92\x01\x02\x10\fR\x11selectedOptionIdsB\x0f\n" +
+	"\x13selected_option_ids\x18\x16 \x03(\tB\b\xbaH\x05\x92\x01\x02\x10\fR\x11selectedOptionIds\x12=\n" +
+	"\fsubmitted_at\x18\x17 \x01(\v2\x1a.google.protobuf.TimestampR\vsubmittedAt\x12/\n" +
+	"\x0esubmitted_note\x18\x18 \x01(\tB\b\xbaH\x05r\x03\x18\xe8\aR\rsubmittedNoteB\x0f\n" +
 	"\r_objective_idB\n" +
 	"\n" +
 	"\b_task_idB\x17\n" +
@@ -1812,6 +1956,14 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"\x13selected_option_ids\x18\x05 \x03(\tB\b\xbaH\x05\x92\x01\x02\x10\fR\x11selectedOptionIds\"R\n" +
 	"\x16AnswerQuestionResponse\x128\n" +
 	"\bquestion\x18\x01 \x01(\v2\x1c.flowsk.question.v1.QuestionR\bquestion\"\xb2\x01\n" +
+	"\x15SubmitQuestionRequest\x12+\n" +
+	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
+	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12)\n" +
+	"\vquestion_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\n" +
+	"questionId\x12\x1c\n" +
+	"\x04note\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\xe8\aR\x04note\"R\n" +
+	"\x16SubmitQuestionResponse\x128\n" +
+	"\bquestion\x18\x01 \x01(\v2\x1c.flowsk.question.v1.QuestionR\bquestion\"\xb2\x01\n" +
 	"\x15ReopenQuestionRequest\x12+\n" +
 	"\fworkspace_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\vworkspaceId\x12#\n" +
 	"\bactor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\aactorId\x12)\n" +
@@ -1836,23 +1988,25 @@ const file_flowsk_question_v1_question_proto_rawDesc = "" +
 	"\x16DeleteQuestionResponse\x128\n" +
 	"\x13deleted_question_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\xb0\x01\x01R\x11deletedQuestionId\x129\n" +
 	"\n" +
-	"deleted_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt*\x88\x01\n" +
+	"deleted_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt*\xa7\x01\n" +
 	"\x0eQuestionStatus\x12\x1f\n" +
 	"\x1bQUESTION_STATUS_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14QUESTION_STATUS_OPEN\x10\x01\x12\x1c\n" +
 	"\x18QUESTION_STATUS_ANSWERED\x10\x02\x12\x1d\n" +
-	"\x19QUESTION_STATUS_DISMISSED\x10\x03*\xa8\x01\n" +
+	"\x19QUESTION_STATUS_DISMISSED\x10\x03\x12\x1d\n" +
+	"\x19QUESTION_STATUS_SUBMITTED\x10\x04*\xa8\x01\n" +
 	"\x12QuestionAnswerMode\x12$\n" +
 	" QUESTION_ANSWER_MODE_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19QUESTION_ANSWER_MODE_TEXT\x10\x01\x12&\n" +
 	"\"QUESTION_ANSWER_MODE_SINGLE_SELECT\x10\x02\x12%\n" +
-	"!QUESTION_ANSWER_MODE_MULTI_SELECT\x10\x032\xd0\x06\n" +
+	"!QUESTION_ANSWER_MODE_MULTI_SELECT\x10\x032\xb9\a\n" +
 	"\x0fQuestionService\x12g\n" +
 	"\x0eCreateQuestion\x12).flowsk.question.v1.CreateQuestionRequest\x1a*.flowsk.question.v1.CreateQuestionResponse\x12^\n" +
 	"\vGetQuestion\x12&.flowsk.question.v1.GetQuestionRequest\x1a'.flowsk.question.v1.GetQuestionResponse\x12d\n" +
 	"\rListQuestions\x12(.flowsk.question.v1.ListQuestionsRequest\x1a).flowsk.question.v1.ListQuestionsResponse\x12g\n" +
 	"\x0eUpdateQuestion\x12).flowsk.question.v1.UpdateQuestionRequest\x1a*.flowsk.question.v1.UpdateQuestionResponse\x12g\n" +
 	"\x0eAnswerQuestion\x12).flowsk.question.v1.AnswerQuestionRequest\x1a*.flowsk.question.v1.AnswerQuestionResponse\x12g\n" +
+	"\x0eSubmitQuestion\x12).flowsk.question.v1.SubmitQuestionRequest\x1a*.flowsk.question.v1.SubmitQuestionResponse\x12g\n" +
 	"\x0eReopenQuestion\x12).flowsk.question.v1.ReopenQuestionRequest\x1a*.flowsk.question.v1.ReopenQuestionResponse\x12j\n" +
 	"\x0fDismissQuestion\x12*.flowsk.question.v1.DismissQuestionRequest\x1a+.flowsk.question.v1.DismissQuestionResponse\x12g\n" +
 	"\x0eDeleteQuestion\x12).flowsk.question.v1.DeleteQuestionRequest\x1a*.flowsk.question.v1.DeleteQuestionResponseB\xda\x01\n" +
@@ -1871,7 +2025,7 @@ func file_flowsk_question_v1_question_proto_rawDescGZIP() []byte {
 }
 
 var file_flowsk_question_v1_question_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_flowsk_question_v1_question_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_flowsk_question_v1_question_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_flowsk_question_v1_question_proto_goTypes = []any{
 	(QuestionStatus)(0),             // 0: flowsk.question.v1.QuestionStatus
 	(QuestionAnswerMode)(0),         // 1: flowsk.question.v1.QuestionAnswerMode
@@ -1887,55 +2041,61 @@ var file_flowsk_question_v1_question_proto_goTypes = []any{
 	(*UpdateQuestionResponse)(nil),  // 11: flowsk.question.v1.UpdateQuestionResponse
 	(*AnswerQuestionRequest)(nil),   // 12: flowsk.question.v1.AnswerQuestionRequest
 	(*AnswerQuestionResponse)(nil),  // 13: flowsk.question.v1.AnswerQuestionResponse
-	(*ReopenQuestionRequest)(nil),   // 14: flowsk.question.v1.ReopenQuestionRequest
-	(*ReopenQuestionResponse)(nil),  // 15: flowsk.question.v1.ReopenQuestionResponse
-	(*DismissQuestionRequest)(nil),  // 16: flowsk.question.v1.DismissQuestionRequest
-	(*DismissQuestionResponse)(nil), // 17: flowsk.question.v1.DismissQuestionResponse
-	(*DeleteQuestionRequest)(nil),   // 18: flowsk.question.v1.DeleteQuestionRequest
-	(*DeleteQuestionResponse)(nil),  // 19: flowsk.question.v1.DeleteQuestionResponse
-	(*timestamppb.Timestamp)(nil),   // 20: google.protobuf.Timestamp
+	(*SubmitQuestionRequest)(nil),   // 14: flowsk.question.v1.SubmitQuestionRequest
+	(*SubmitQuestionResponse)(nil),  // 15: flowsk.question.v1.SubmitQuestionResponse
+	(*ReopenQuestionRequest)(nil),   // 16: flowsk.question.v1.ReopenQuestionRequest
+	(*ReopenQuestionResponse)(nil),  // 17: flowsk.question.v1.ReopenQuestionResponse
+	(*DismissQuestionRequest)(nil),  // 18: flowsk.question.v1.DismissQuestionRequest
+	(*DismissQuestionResponse)(nil), // 19: flowsk.question.v1.DismissQuestionResponse
+	(*DeleteQuestionRequest)(nil),   // 20: flowsk.question.v1.DeleteQuestionRequest
+	(*DeleteQuestionResponse)(nil),  // 21: flowsk.question.v1.DeleteQuestionResponse
+	(*timestamppb.Timestamp)(nil),   // 22: google.protobuf.Timestamp
 }
 var file_flowsk_question_v1_question_proto_depIdxs = []int32{
 	0,  // 0: flowsk.question.v1.Question.status:type_name -> flowsk.question.v1.QuestionStatus
-	20, // 1: flowsk.question.v1.Question.answered_at:type_name -> google.protobuf.Timestamp
-	20, // 2: flowsk.question.v1.Question.created_at:type_name -> google.protobuf.Timestamp
-	20, // 3: flowsk.question.v1.Question.updated_at:type_name -> google.protobuf.Timestamp
+	22, // 1: flowsk.question.v1.Question.answered_at:type_name -> google.protobuf.Timestamp
+	22, // 2: flowsk.question.v1.Question.created_at:type_name -> google.protobuf.Timestamp
+	22, // 3: flowsk.question.v1.Question.updated_at:type_name -> google.protobuf.Timestamp
 	1,  // 4: flowsk.question.v1.Question.answer_mode:type_name -> flowsk.question.v1.QuestionAnswerMode
 	2,  // 5: flowsk.question.v1.Question.options:type_name -> flowsk.question.v1.QuestionOption
-	1,  // 6: flowsk.question.v1.CreateQuestionRequest.answer_mode:type_name -> flowsk.question.v1.QuestionAnswerMode
-	2,  // 7: flowsk.question.v1.CreateQuestionRequest.options:type_name -> flowsk.question.v1.QuestionOption
-	3,  // 8: flowsk.question.v1.CreateQuestionResponse.question:type_name -> flowsk.question.v1.Question
-	3,  // 9: flowsk.question.v1.GetQuestionResponse.question:type_name -> flowsk.question.v1.Question
-	0,  // 10: flowsk.question.v1.ListQuestionsRequest.status_filter:type_name -> flowsk.question.v1.QuestionStatus
-	3,  // 11: flowsk.question.v1.ListQuestionsResponse.questions:type_name -> flowsk.question.v1.Question
-	1,  // 12: flowsk.question.v1.UpdateQuestionRequest.answer_mode:type_name -> flowsk.question.v1.QuestionAnswerMode
-	2,  // 13: flowsk.question.v1.UpdateQuestionRequest.options:type_name -> flowsk.question.v1.QuestionOption
-	3,  // 14: flowsk.question.v1.UpdateQuestionResponse.question:type_name -> flowsk.question.v1.Question
-	3,  // 15: flowsk.question.v1.AnswerQuestionResponse.question:type_name -> flowsk.question.v1.Question
-	3,  // 16: flowsk.question.v1.ReopenQuestionResponse.question:type_name -> flowsk.question.v1.Question
-	3,  // 17: flowsk.question.v1.DismissQuestionResponse.question:type_name -> flowsk.question.v1.Question
-	20, // 18: flowsk.question.v1.DeleteQuestionResponse.deleted_at:type_name -> google.protobuf.Timestamp
-	4,  // 19: flowsk.question.v1.QuestionService.CreateQuestion:input_type -> flowsk.question.v1.CreateQuestionRequest
-	6,  // 20: flowsk.question.v1.QuestionService.GetQuestion:input_type -> flowsk.question.v1.GetQuestionRequest
-	8,  // 21: flowsk.question.v1.QuestionService.ListQuestions:input_type -> flowsk.question.v1.ListQuestionsRequest
-	10, // 22: flowsk.question.v1.QuestionService.UpdateQuestion:input_type -> flowsk.question.v1.UpdateQuestionRequest
-	12, // 23: flowsk.question.v1.QuestionService.AnswerQuestion:input_type -> flowsk.question.v1.AnswerQuestionRequest
-	14, // 24: flowsk.question.v1.QuestionService.ReopenQuestion:input_type -> flowsk.question.v1.ReopenQuestionRequest
-	16, // 25: flowsk.question.v1.QuestionService.DismissQuestion:input_type -> flowsk.question.v1.DismissQuestionRequest
-	18, // 26: flowsk.question.v1.QuestionService.DeleteQuestion:input_type -> flowsk.question.v1.DeleteQuestionRequest
-	5,  // 27: flowsk.question.v1.QuestionService.CreateQuestion:output_type -> flowsk.question.v1.CreateQuestionResponse
-	7,  // 28: flowsk.question.v1.QuestionService.GetQuestion:output_type -> flowsk.question.v1.GetQuestionResponse
-	9,  // 29: flowsk.question.v1.QuestionService.ListQuestions:output_type -> flowsk.question.v1.ListQuestionsResponse
-	11, // 30: flowsk.question.v1.QuestionService.UpdateQuestion:output_type -> flowsk.question.v1.UpdateQuestionResponse
-	13, // 31: flowsk.question.v1.QuestionService.AnswerQuestion:output_type -> flowsk.question.v1.AnswerQuestionResponse
-	15, // 32: flowsk.question.v1.QuestionService.ReopenQuestion:output_type -> flowsk.question.v1.ReopenQuestionResponse
-	17, // 33: flowsk.question.v1.QuestionService.DismissQuestion:output_type -> flowsk.question.v1.DismissQuestionResponse
-	19, // 34: flowsk.question.v1.QuestionService.DeleteQuestion:output_type -> flowsk.question.v1.DeleteQuestionResponse
-	27, // [27:35] is the sub-list for method output_type
-	19, // [19:27] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	22, // 6: flowsk.question.v1.Question.submitted_at:type_name -> google.protobuf.Timestamp
+	1,  // 7: flowsk.question.v1.CreateQuestionRequest.answer_mode:type_name -> flowsk.question.v1.QuestionAnswerMode
+	2,  // 8: flowsk.question.v1.CreateQuestionRequest.options:type_name -> flowsk.question.v1.QuestionOption
+	3,  // 9: flowsk.question.v1.CreateQuestionResponse.question:type_name -> flowsk.question.v1.Question
+	3,  // 10: flowsk.question.v1.GetQuestionResponse.question:type_name -> flowsk.question.v1.Question
+	0,  // 11: flowsk.question.v1.ListQuestionsRequest.status_filter:type_name -> flowsk.question.v1.QuestionStatus
+	3,  // 12: flowsk.question.v1.ListQuestionsResponse.questions:type_name -> flowsk.question.v1.Question
+	1,  // 13: flowsk.question.v1.UpdateQuestionRequest.answer_mode:type_name -> flowsk.question.v1.QuestionAnswerMode
+	2,  // 14: flowsk.question.v1.UpdateQuestionRequest.options:type_name -> flowsk.question.v1.QuestionOption
+	3,  // 15: flowsk.question.v1.UpdateQuestionResponse.question:type_name -> flowsk.question.v1.Question
+	3,  // 16: flowsk.question.v1.AnswerQuestionResponse.question:type_name -> flowsk.question.v1.Question
+	3,  // 17: flowsk.question.v1.SubmitQuestionResponse.question:type_name -> flowsk.question.v1.Question
+	3,  // 18: flowsk.question.v1.ReopenQuestionResponse.question:type_name -> flowsk.question.v1.Question
+	3,  // 19: flowsk.question.v1.DismissQuestionResponse.question:type_name -> flowsk.question.v1.Question
+	22, // 20: flowsk.question.v1.DeleteQuestionResponse.deleted_at:type_name -> google.protobuf.Timestamp
+	4,  // 21: flowsk.question.v1.QuestionService.CreateQuestion:input_type -> flowsk.question.v1.CreateQuestionRequest
+	6,  // 22: flowsk.question.v1.QuestionService.GetQuestion:input_type -> flowsk.question.v1.GetQuestionRequest
+	8,  // 23: flowsk.question.v1.QuestionService.ListQuestions:input_type -> flowsk.question.v1.ListQuestionsRequest
+	10, // 24: flowsk.question.v1.QuestionService.UpdateQuestion:input_type -> flowsk.question.v1.UpdateQuestionRequest
+	12, // 25: flowsk.question.v1.QuestionService.AnswerQuestion:input_type -> flowsk.question.v1.AnswerQuestionRequest
+	14, // 26: flowsk.question.v1.QuestionService.SubmitQuestion:input_type -> flowsk.question.v1.SubmitQuestionRequest
+	16, // 27: flowsk.question.v1.QuestionService.ReopenQuestion:input_type -> flowsk.question.v1.ReopenQuestionRequest
+	18, // 28: flowsk.question.v1.QuestionService.DismissQuestion:input_type -> flowsk.question.v1.DismissQuestionRequest
+	20, // 29: flowsk.question.v1.QuestionService.DeleteQuestion:input_type -> flowsk.question.v1.DeleteQuestionRequest
+	5,  // 30: flowsk.question.v1.QuestionService.CreateQuestion:output_type -> flowsk.question.v1.CreateQuestionResponse
+	7,  // 31: flowsk.question.v1.QuestionService.GetQuestion:output_type -> flowsk.question.v1.GetQuestionResponse
+	9,  // 32: flowsk.question.v1.QuestionService.ListQuestions:output_type -> flowsk.question.v1.ListQuestionsResponse
+	11, // 33: flowsk.question.v1.QuestionService.UpdateQuestion:output_type -> flowsk.question.v1.UpdateQuestionResponse
+	13, // 34: flowsk.question.v1.QuestionService.AnswerQuestion:output_type -> flowsk.question.v1.AnswerQuestionResponse
+	15, // 35: flowsk.question.v1.QuestionService.SubmitQuestion:output_type -> flowsk.question.v1.SubmitQuestionResponse
+	17, // 36: flowsk.question.v1.QuestionService.ReopenQuestion:output_type -> flowsk.question.v1.ReopenQuestionResponse
+	19, // 37: flowsk.question.v1.QuestionService.DismissQuestion:output_type -> flowsk.question.v1.DismissQuestionResponse
+	21, // 38: flowsk.question.v1.QuestionService.DeleteQuestion:output_type -> flowsk.question.v1.DeleteQuestionResponse
+	30, // [30:39] is the sub-list for method output_type
+	21, // [21:30] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_flowsk_question_v1_question_proto_init() }
@@ -1953,7 +2113,7 @@ func file_flowsk_question_v1_question_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_flowsk_question_v1_question_proto_rawDesc), len(file_flowsk_question_v1_question_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   18,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
