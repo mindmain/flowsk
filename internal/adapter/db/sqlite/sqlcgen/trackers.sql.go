@@ -102,6 +102,7 @@ INSERT INTO tracker_project_bindings (
     project_id,
     connection_id,
     provider,
+    scope_kind,
     external_team_id,
     external_space_id,
     external_space_name,
@@ -112,8 +113,10 @@ INSERT INTO tracker_project_bindings (
     sync_direction,
     only_assigned_to_me,
     include_closed,
+    auto_archive_upstream,
     status_map_json,
     last_cursor_ms,
+    sync_state_json,
     last_synced_at,
     last_sync_status,
     last_sync_summary_json,
@@ -141,9 +144,12 @@ INSERT INTO tracker_project_bindings (
     ?19,
     ?20,
     ?21,
-    ?22
+    ?22,
+    ?23,
+    ?24,
+    ?25
 )
-RETURNING id, workspace_id, project_id, connection_id, provider, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, status_map_json, last_cursor_ms, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, connection_id, provider, scope_kind, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, auto_archive_upstream, status_map_json, last_cursor_ms, sync_state_json, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
 `
 
 type CreateTrackerProjectBindingParams struct {
@@ -152,6 +158,7 @@ type CreateTrackerProjectBindingParams struct {
 	ProjectID           string  `json:"project_id"`
 	ConnectionID        string  `json:"connection_id"`
 	Provider            string  `json:"provider"`
+	ScopeKind           string  `json:"scope_kind"`
 	ExternalTeamID      string  `json:"external_team_id"`
 	ExternalSpaceID     string  `json:"external_space_id"`
 	ExternalSpaceName   string  `json:"external_space_name"`
@@ -162,8 +169,10 @@ type CreateTrackerProjectBindingParams struct {
 	SyncDirection       string  `json:"sync_direction"`
 	OnlyAssignedToMe    int64   `json:"only_assigned_to_me"`
 	IncludeClosed       int64   `json:"include_closed"`
+	AutoArchiveUpstream int64   `json:"auto_archive_upstream"`
 	StatusMapJson       string  `json:"status_map_json"`
 	LastCursorMs        int64   `json:"last_cursor_ms"`
+	SyncStateJson       string  `json:"sync_state_json"`
 	LastSyncedAt        *string `json:"last_synced_at"`
 	LastSyncStatus      string  `json:"last_sync_status"`
 	LastSyncSummaryJson string  `json:"last_sync_summary_json"`
@@ -179,6 +188,7 @@ func (q *Queries) CreateTrackerProjectBinding(ctx context.Context, arg CreateTra
 		arg.ProjectID,
 		arg.ConnectionID,
 		arg.Provider,
+		arg.ScopeKind,
 		arg.ExternalTeamID,
 		arg.ExternalSpaceID,
 		arg.ExternalSpaceName,
@@ -189,8 +199,10 @@ func (q *Queries) CreateTrackerProjectBinding(ctx context.Context, arg CreateTra
 		arg.SyncDirection,
 		arg.OnlyAssignedToMe,
 		arg.IncludeClosed,
+		arg.AutoArchiveUpstream,
 		arg.StatusMapJson,
 		arg.LastCursorMs,
+		arg.SyncStateJson,
 		arg.LastSyncedAt,
 		arg.LastSyncStatus,
 		arg.LastSyncSummaryJson,
@@ -204,6 +216,7 @@ func (q *Queries) CreateTrackerProjectBinding(ctx context.Context, arg CreateTra
 		&i.ProjectID,
 		&i.ConnectionID,
 		&i.Provider,
+		&i.ScopeKind,
 		&i.ExternalTeamID,
 		&i.ExternalSpaceID,
 		&i.ExternalSpaceName,
@@ -214,8 +227,10 @@ func (q *Queries) CreateTrackerProjectBinding(ctx context.Context, arg CreateTra
 		&i.SyncDirection,
 		&i.OnlyAssignedToMe,
 		&i.IncludeClosed,
+		&i.AutoArchiveUpstream,
 		&i.StatusMapJson,
 		&i.LastCursorMs,
+		&i.SyncStateJson,
 		&i.LastSyncedAt,
 		&i.LastSyncStatus,
 		&i.LastSyncSummaryJson,
@@ -305,7 +320,7 @@ func (q *Queries) GetTrackerConnectionByProvider(ctx context.Context, arg GetTra
 }
 
 const getTrackerProjectBindingByID = `-- name: GetTrackerProjectBindingByID :one
-SELECT id, workspace_id, project_id, connection_id, provider, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, status_map_json, last_cursor_ms, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
+SELECT id, workspace_id, project_id, connection_id, provider, scope_kind, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, auto_archive_upstream, status_map_json, last_cursor_ms, sync_state_json, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
 FROM tracker_project_bindings
 WHERE tracker_project_bindings.workspace_id = ?1
   AND tracker_project_bindings.id = ?2
@@ -329,6 +344,7 @@ func (q *Queries) GetTrackerProjectBindingByID(ctx context.Context, arg GetTrack
 		&i.ProjectID,
 		&i.ConnectionID,
 		&i.Provider,
+		&i.ScopeKind,
 		&i.ExternalTeamID,
 		&i.ExternalSpaceID,
 		&i.ExternalSpaceName,
@@ -339,8 +355,72 @@ func (q *Queries) GetTrackerProjectBindingByID(ctx context.Context, arg GetTrack
 		&i.SyncDirection,
 		&i.OnlyAssignedToMe,
 		&i.IncludeClosed,
+		&i.AutoArchiveUpstream,
 		&i.StatusMapJson,
 		&i.LastCursorMs,
+		&i.SyncStateJson,
+		&i.LastSyncedAt,
+		&i.LastSyncStatus,
+		&i.LastSyncSummaryJson,
+		&i.LastSyncError,
+		&i.Enabled,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const getTrackerProjectBindingByUniqueFolder = `-- name: GetTrackerProjectBindingByUniqueFolder :one
+SELECT id, workspace_id, project_id, connection_id, provider, scope_kind, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, auto_archive_upstream, status_map_json, last_cursor_ms, sync_state_json, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
+FROM tracker_project_bindings
+WHERE tracker_project_bindings.workspace_id = ?1
+  AND tracker_project_bindings.project_id = ?2
+  AND tracker_project_bindings.provider = ?3
+  AND tracker_project_bindings.scope_kind = 'folder'
+  AND tracker_project_bindings.external_folder_id = ?4
+  AND tracker_project_bindings.deleted_at IS NULL
+  AND EXISTS (SELECT 1 FROM projects p WHERE p.id = tracker_project_bindings.project_id AND p.deleted_at IS NULL)
+  AND EXISTS (SELECT 1 FROM tracker_connections c WHERE c.id = tracker_project_bindings.connection_id AND c.deleted_at IS NULL)
+`
+
+type GetTrackerProjectBindingByUniqueFolderParams struct {
+	WorkspaceID      string `json:"workspace_id"`
+	ProjectID        string `json:"project_id"`
+	Provider         string `json:"provider"`
+	ExternalFolderID string `json:"external_folder_id"`
+}
+
+// GetTrackerProjectBindingByUniqueFolder fetches an active folder binding matching (workspace, project, provider, folder).
+func (q *Queries) GetTrackerProjectBindingByUniqueFolder(ctx context.Context, arg GetTrackerProjectBindingByUniqueFolderParams) (TrackerProjectBinding, error) {
+	row := q.db.QueryRowContext(ctx, getTrackerProjectBindingByUniqueFolder,
+		arg.WorkspaceID,
+		arg.ProjectID,
+		arg.Provider,
+		arg.ExternalFolderID,
+	)
+	var i TrackerProjectBinding
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.ProjectID,
+		&i.ConnectionID,
+		&i.Provider,
+		&i.ScopeKind,
+		&i.ExternalTeamID,
+		&i.ExternalSpaceID,
+		&i.ExternalSpaceName,
+		&i.ExternalFolderID,
+		&i.ExternalFolderName,
+		&i.ExternalListID,
+		&i.ExternalListName,
+		&i.SyncDirection,
+		&i.OnlyAssignedToMe,
+		&i.IncludeClosed,
+		&i.AutoArchiveUpstream,
+		&i.StatusMapJson,
+		&i.LastCursorMs,
+		&i.SyncStateJson,
 		&i.LastSyncedAt,
 		&i.LastSyncStatus,
 		&i.LastSyncSummaryJson,
@@ -354,11 +434,12 @@ func (q *Queries) GetTrackerProjectBindingByID(ctx context.Context, arg GetTrack
 }
 
 const getTrackerProjectBindingByUniqueList = `-- name: GetTrackerProjectBindingByUniqueList :one
-SELECT id, workspace_id, project_id, connection_id, provider, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, status_map_json, last_cursor_ms, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
+SELECT id, workspace_id, project_id, connection_id, provider, scope_kind, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, auto_archive_upstream, status_map_json, last_cursor_ms, sync_state_json, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
 FROM tracker_project_bindings
 WHERE tracker_project_bindings.workspace_id = ?1
   AND tracker_project_bindings.project_id = ?2
   AND tracker_project_bindings.provider = ?3
+  AND tracker_project_bindings.scope_kind = 'list'
   AND tracker_project_bindings.external_list_id = ?4
   AND tracker_project_bindings.deleted_at IS NULL
   AND EXISTS (SELECT 1 FROM projects p WHERE p.id = tracker_project_bindings.project_id AND p.deleted_at IS NULL)
@@ -372,7 +453,7 @@ type GetTrackerProjectBindingByUniqueListParams struct {
 	ExternalListID string `json:"external_list_id"`
 }
 
-// GetTrackerProjectBindingByUniqueList fetches an active binding matching (workspace, project, provider, list).
+// GetTrackerProjectBindingByUniqueList fetches an active list binding matching (workspace, project, provider, list).
 func (q *Queries) GetTrackerProjectBindingByUniqueList(ctx context.Context, arg GetTrackerProjectBindingByUniqueListParams) (TrackerProjectBinding, error) {
 	row := q.db.QueryRowContext(ctx, getTrackerProjectBindingByUniqueList,
 		arg.WorkspaceID,
@@ -387,6 +468,7 @@ func (q *Queries) GetTrackerProjectBindingByUniqueList(ctx context.Context, arg 
 		&i.ProjectID,
 		&i.ConnectionID,
 		&i.Provider,
+		&i.ScopeKind,
 		&i.ExternalTeamID,
 		&i.ExternalSpaceID,
 		&i.ExternalSpaceName,
@@ -397,8 +479,10 @@ func (q *Queries) GetTrackerProjectBindingByUniqueList(ctx context.Context, arg 
 		&i.SyncDirection,
 		&i.OnlyAssignedToMe,
 		&i.IncludeClosed,
+		&i.AutoArchiveUpstream,
 		&i.StatusMapJson,
 		&i.LastCursorMs,
+		&i.SyncStateJson,
 		&i.LastSyncedAt,
 		&i.LastSyncStatus,
 		&i.LastSyncSummaryJson,
@@ -412,7 +496,7 @@ func (q *Queries) GetTrackerProjectBindingByUniqueList(ctx context.Context, arg 
 }
 
 const listEnabledTrackerBindingsByConnection = `-- name: ListEnabledTrackerBindingsByConnection :many
-SELECT id, workspace_id, project_id, connection_id, provider, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, status_map_json, last_cursor_ms, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
+SELECT id, workspace_id, project_id, connection_id, provider, scope_kind, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, auto_archive_upstream, status_map_json, last_cursor_ms, sync_state_json, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
 FROM tracker_project_bindings
 WHERE tracker_project_bindings.workspace_id = ?1
   AND tracker_project_bindings.connection_id = ?2
@@ -444,6 +528,7 @@ func (q *Queries) ListEnabledTrackerBindingsByConnection(ctx context.Context, ar
 			&i.ProjectID,
 			&i.ConnectionID,
 			&i.Provider,
+			&i.ScopeKind,
 			&i.ExternalTeamID,
 			&i.ExternalSpaceID,
 			&i.ExternalSpaceName,
@@ -454,8 +539,10 @@ func (q *Queries) ListEnabledTrackerBindingsByConnection(ctx context.Context, ar
 			&i.SyncDirection,
 			&i.OnlyAssignedToMe,
 			&i.IncludeClosed,
+			&i.AutoArchiveUpstream,
 			&i.StatusMapJson,
 			&i.LastCursorMs,
+			&i.SyncStateJson,
 			&i.LastSyncedAt,
 			&i.LastSyncStatus,
 			&i.LastSyncSummaryJson,
@@ -577,7 +664,7 @@ func (q *Queries) ListTrackerConnectionsByWorkspace(ctx context.Context, workspa
 }
 
 const listTrackerProjectBindings = `-- name: ListTrackerProjectBindings :many
-SELECT id, workspace_id, project_id, connection_id, provider, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, status_map_json, last_cursor_ms, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
+SELECT id, workspace_id, project_id, connection_id, provider, scope_kind, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, auto_archive_upstream, status_map_json, last_cursor_ms, sync_state_json, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
 FROM tracker_project_bindings
 WHERE tracker_project_bindings.workspace_id = ?1
   AND (?2 IS NULL OR tracker_project_bindings.project_id = ?2)
@@ -608,6 +695,7 @@ func (q *Queries) ListTrackerProjectBindings(ctx context.Context, arg ListTracke
 			&i.ProjectID,
 			&i.ConnectionID,
 			&i.Provider,
+			&i.ScopeKind,
 			&i.ExternalTeamID,
 			&i.ExternalSpaceID,
 			&i.ExternalSpaceName,
@@ -618,8 +706,10 @@ func (q *Queries) ListTrackerProjectBindings(ctx context.Context, arg ListTracke
 			&i.SyncDirection,
 			&i.OnlyAssignedToMe,
 			&i.IncludeClosed,
+			&i.AutoArchiveUpstream,
 			&i.StatusMapJson,
 			&i.LastCursorMs,
+			&i.SyncStateJson,
 			&i.LastSyncedAt,
 			&i.LastSyncStatus,
 			&i.LastSyncSummaryJson,
@@ -865,49 +955,56 @@ const updateTrackerProjectBinding = `-- name: UpdateTrackerProjectBinding :one
 UPDATE tracker_project_bindings
 SET
     connection_id = ?1,
-    external_team_id = ?2,
-    external_space_id = ?3,
-    external_space_name = ?4,
-    external_folder_id = ?5,
-    external_folder_name = ?6,
-    external_list_id = ?7,
-    external_list_name = ?8,
-    sync_direction = ?9,
-    only_assigned_to_me = ?10,
-    include_closed = ?11,
-    status_map_json = ?12,
-    last_cursor_ms = ?13,
-    enabled = ?14,
+    scope_kind = ?2,
+    external_team_id = ?3,
+    external_space_id = ?4,
+    external_space_name = ?5,
+    external_folder_id = ?6,
+    external_folder_name = ?7,
+    external_list_id = ?8,
+    external_list_name = ?9,
+    sync_direction = ?10,
+    only_assigned_to_me = ?11,
+    include_closed = ?12,
+    auto_archive_upstream = ?13,
+    status_map_json = ?14,
+    last_cursor_ms = ?15,
+    sync_state_json = ?16,
+    enabled = ?17,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-WHERE workspace_id = ?15
-  AND id = ?16
+WHERE workspace_id = ?18
+  AND id = ?19
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, connection_id, provider, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, status_map_json, last_cursor_ms, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, connection_id, provider, scope_kind, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, auto_archive_upstream, status_map_json, last_cursor_ms, sync_state_json, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
 `
 
 type UpdateTrackerProjectBindingParams struct {
-	ConnectionID       string `json:"connection_id"`
-	ExternalTeamID     string `json:"external_team_id"`
-	ExternalSpaceID    string `json:"external_space_id"`
-	ExternalSpaceName  string `json:"external_space_name"`
-	ExternalFolderID   string `json:"external_folder_id"`
-	ExternalFolderName string `json:"external_folder_name"`
-	ExternalListID     string `json:"external_list_id"`
-	ExternalListName   string `json:"external_list_name"`
-	SyncDirection      string `json:"sync_direction"`
-	OnlyAssignedToMe   int64  `json:"only_assigned_to_me"`
-	IncludeClosed      int64  `json:"include_closed"`
-	StatusMapJson      string `json:"status_map_json"`
-	LastCursorMs       int64  `json:"last_cursor_ms"`
-	Enabled            int64  `json:"enabled"`
-	WorkspaceID        string `json:"workspace_id"`
-	ID                 string `json:"id"`
+	ConnectionID        string `json:"connection_id"`
+	ScopeKind           string `json:"scope_kind"`
+	ExternalTeamID      string `json:"external_team_id"`
+	ExternalSpaceID     string `json:"external_space_id"`
+	ExternalSpaceName   string `json:"external_space_name"`
+	ExternalFolderID    string `json:"external_folder_id"`
+	ExternalFolderName  string `json:"external_folder_name"`
+	ExternalListID      string `json:"external_list_id"`
+	ExternalListName    string `json:"external_list_name"`
+	SyncDirection       string `json:"sync_direction"`
+	OnlyAssignedToMe    int64  `json:"only_assigned_to_me"`
+	IncludeClosed       int64  `json:"include_closed"`
+	AutoArchiveUpstream int64  `json:"auto_archive_upstream"`
+	StatusMapJson       string `json:"status_map_json"`
+	LastCursorMs        int64  `json:"last_cursor_ms"`
+	SyncStateJson       string `json:"sync_state_json"`
+	Enabled             int64  `json:"enabled"`
+	WorkspaceID         string `json:"workspace_id"`
+	ID                  string `json:"id"`
 }
 
 // UpdateTrackerProjectBinding updates hierarchy, direction, filter flags, status mappings, cursor, and enabled state.
 func (q *Queries) UpdateTrackerProjectBinding(ctx context.Context, arg UpdateTrackerProjectBindingParams) (TrackerProjectBinding, error) {
 	row := q.db.QueryRowContext(ctx, updateTrackerProjectBinding,
 		arg.ConnectionID,
+		arg.ScopeKind,
 		arg.ExternalTeamID,
 		arg.ExternalSpaceID,
 		arg.ExternalSpaceName,
@@ -918,8 +1015,10 @@ func (q *Queries) UpdateTrackerProjectBinding(ctx context.Context, arg UpdateTra
 		arg.SyncDirection,
 		arg.OnlyAssignedToMe,
 		arg.IncludeClosed,
+		arg.AutoArchiveUpstream,
 		arg.StatusMapJson,
 		arg.LastCursorMs,
+		arg.SyncStateJson,
 		arg.Enabled,
 		arg.WorkspaceID,
 		arg.ID,
@@ -931,6 +1030,7 @@ func (q *Queries) UpdateTrackerProjectBinding(ctx context.Context, arg UpdateTra
 		&i.ProjectID,
 		&i.ConnectionID,
 		&i.Provider,
+		&i.ScopeKind,
 		&i.ExternalTeamID,
 		&i.ExternalSpaceID,
 		&i.ExternalSpaceName,
@@ -941,8 +1041,10 @@ func (q *Queries) UpdateTrackerProjectBinding(ctx context.Context, arg UpdateTra
 		&i.SyncDirection,
 		&i.OnlyAssignedToMe,
 		&i.IncludeClosed,
+		&i.AutoArchiveUpstream,
 		&i.StatusMapJson,
 		&i.LastCursorMs,
+		&i.SyncStateJson,
 		&i.LastSyncedAt,
 		&i.LastSyncStatus,
 		&i.LastSyncSummaryJson,
@@ -959,19 +1061,21 @@ const updateTrackerProjectBindingSyncState = `-- name: UpdateTrackerProjectBindi
 UPDATE tracker_project_bindings
 SET
     last_cursor_ms = ?1,
-    last_synced_at = ?2,
-    last_sync_status = ?3,
-    last_sync_summary_json = ?4,
-    last_sync_error = ?5,
+    sync_state_json = ?2,
+    last_synced_at = ?3,
+    last_sync_status = ?4,
+    last_sync_summary_json = ?5,
+    last_sync_error = ?6,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-WHERE workspace_id = ?6
-  AND id = ?7
+WHERE workspace_id = ?7
+  AND id = ?8
   AND deleted_at IS NULL
-RETURNING id, workspace_id, project_id, connection_id, provider, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, status_map_json, last_cursor_ms, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, project_id, connection_id, provider, scope_kind, external_team_id, external_space_id, external_space_name, external_folder_id, external_folder_name, external_list_id, external_list_name, sync_direction, only_assigned_to_me, include_closed, auto_archive_upstream, status_map_json, last_cursor_ms, sync_state_json, last_synced_at, last_sync_status, last_sync_summary_json, last_sync_error, enabled, created_at, updated_at, deleted_at
 `
 
 type UpdateTrackerProjectBindingSyncStateParams struct {
 	LastCursorMs        int64   `json:"last_cursor_ms"`
+	SyncStateJson       string  `json:"sync_state_json"`
 	LastSyncedAt        *string `json:"last_synced_at"`
 	LastSyncStatus      string  `json:"last_sync_status"`
 	LastSyncSummaryJson string  `json:"last_sync_summary_json"`
@@ -984,6 +1088,7 @@ type UpdateTrackerProjectBindingSyncStateParams struct {
 func (q *Queries) UpdateTrackerProjectBindingSyncState(ctx context.Context, arg UpdateTrackerProjectBindingSyncStateParams) (TrackerProjectBinding, error) {
 	row := q.db.QueryRowContext(ctx, updateTrackerProjectBindingSyncState,
 		arg.LastCursorMs,
+		arg.SyncStateJson,
 		arg.LastSyncedAt,
 		arg.LastSyncStatus,
 		arg.LastSyncSummaryJson,
@@ -998,6 +1103,7 @@ func (q *Queries) UpdateTrackerProjectBindingSyncState(ctx context.Context, arg 
 		&i.ProjectID,
 		&i.ConnectionID,
 		&i.Provider,
+		&i.ScopeKind,
 		&i.ExternalTeamID,
 		&i.ExternalSpaceID,
 		&i.ExternalSpaceName,
@@ -1008,8 +1114,10 @@ func (q *Queries) UpdateTrackerProjectBindingSyncState(ctx context.Context, arg 
 		&i.SyncDirection,
 		&i.OnlyAssignedToMe,
 		&i.IncludeClosed,
+		&i.AutoArchiveUpstream,
 		&i.StatusMapJson,
 		&i.LastCursorMs,
+		&i.SyncStateJson,
 		&i.LastSyncedAt,
 		&i.LastSyncStatus,
 		&i.LastSyncSummaryJson,

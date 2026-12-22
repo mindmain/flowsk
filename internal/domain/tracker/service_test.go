@@ -1945,3 +1945,217 @@ func TestMultiConnectionAndNeutralQuestionComments(t *testing.T) {
 		t.Fatalf("unexpected client reply body: %+v", reloaded.ExternalReplies[1])
 	}
 }
+
+func TestTrackerService_FolderBinding_AutoDiscoversSprintsAndAutoArchives(t *testing.T) {
+	t.Parallel()
+	h := newTrackerTestHarness(t)
+
+	// Configure a Guest shared Sprint Folder containing Product Backlog + Sprint 1.
+	h.cuServer.SetGuestSharedHierarchy(true, false, []clickuptest.MockSharedFolder{
+		{
+			ID:              "folder-sprints",
+			Name:            "MaaS Sprints",
+			OmitInlineLists: true,
+			Lists: []clickuptest.MockSharedList{
+				{ID: "list-backlog", Name: "Product Backlog"},
+				{ID: "list-sprint-1", Name: "Sprint 1"},
+			},
+		},
+	}, nil, nil)
+
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	h.cuServer.UpsertTask(clickuptest.MockTask{
+		ID:        "bl-1",
+		ListID:    "list-backlog",
+		Name:      "Backlog task to archive individually",
+		Status:    "to do",
+		CreatedAt: t0,
+		UpdatedAt: t0,
+	})
+	h.cuServer.UpsertTask(clickuptest.MockTask{
+		ID:        "sp1-done",
+		ListID:    "list-sprint-1",
+		Name:      "Sprint 1 finished task",
+		Status:    "to do",
+		CreatedAt: t0,
+		UpdatedAt: t0.Add(time.Minute),
+	})
+	h.cuServer.UpsertTask(clickuptest.MockTask{
+		ID:        "sp1-roll",
+		ListID:    "list-sprint-1",
+		Name:      "Sprint 1 rollover task",
+		Status:    "in progress",
+		CreatedAt: t0,
+		UpdatedAt: t0.Add(2 * time.Minute),
+	})
+	h.cuServer.UpsertTask(clickuptest.MockTask{
+		ID:        "sp1-leased",
+		ListID:    "list-sprint-1",
+		Name:      "Sprint 1 leased task",
+		Status:    "in progress",
+		CreatedAt: t0,
+		UpdatedAt: t0.Add(3 * time.Minute),
+	})
+
+	// Create a local Flowsk-only task (must NEVER be auto-archived).
+	localOnly, err := h.taskSvc.CreateTask(h.ctx, task.CreateTaskInput{
+		WorkspaceID: h.wsID,
+		ProjectID:   h.projID,
+		Title:       "Local Flowsk only task",
+		Status:      task.StatusReady,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask local-only: %v", err)
+	}
+
+	if _, err := h.trackerSvc.UpsertConnection(h.ctx, tracker.UpsertConnectionInput{
+		WorkspaceID: h.wsID,
+		Provider:    tracker.ProviderClickUp,
+		DisplayName: "CU Sprints",
+		APIToken:    clickuptest.DefaultToken,
+		APIBaseURL:  h.cuServer.BaseURL(),
+		Enabled:     true,
+	}); err != nil {
+		t.Fatalf("UpsertConnection: %v", err)
+	}
+
+	binding, err := h.trackerSvc.UpsertProjectBinding(h.ctx, tracker.UpsertProjectBindingInput{
+		WorkspaceID:        h.wsID,
+		ProjectID:          h.projID,
+		Provider:           tracker.ProviderClickUp,
+		ScopeKind:          tracker.BindingScopeFolder,
+		ExternalFolderID:   "folder-sprints",
+		ExternalFolderName: "MaaS Sprints",
+		SyncDirection:      tracker.SyncDirectionTwoWayStatus,
+		IncludeClosed:      true,
+		Enabled:            true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertProjectBinding folder: %v", err)
+	}
+	if binding.ScopeKind != tracker.BindingScopeFolder || !binding.AutoArchiveUpstream || binding.ExternalListID != "" {
+		t.Fatalf("unexpected folder binding defaults: %+v", binding)
+	}
+
+	// Sync 1: imports tasks from Product Backlog + Sprint 1 automatically.
+	res1, err := h.trackerSvc.TriggerSync(h.ctx, tracker.TriggerSyncInput{
+		WorkspaceID: h.wsID,
+		BindingID:   &binding.ID,
+	})
+	if err != nil {
+		t.Fatalf("TriggerSync #1: %v", err)
+	}
+	if res1.Summary.Created != 4 || res1.Summary.Archived != 0 {
+		t.Fatalf("unexpected Sync #1 summary: %+v", res1.Summary)
+	}
+
+	// Hold a ClaimLease by otherActor on sp1-leased.
+	leasedTask, err := h.taskSvc.GetTaskByExternalID(h.ctx, h.wsID, h.projID, "CU-sp1-leased")
+	if err != nil {
+		t.Fatalf("GetTaskByExternalID CU-sp1-leased: %v", err)
+	}
+	otherCtx := authctx.WithIdentity(context.Background(), authctx.Identity{
+		WorkspaceID: h.wsID,
+		ActorID:     h.otherActor,
+		Kind:        authctx.ActorKindAgent,
+		Handle:      "peer-agent",
+	})
+	if _, err := h.taskSvc.ClaimTask(otherCtx, task.ClaimTaskInput{
+		WorkspaceID: h.wsID,
+		TaskID:      leasedTask.ID,
+		TTLSeconds:  600,
+	}); err != nil {
+		t.Fatalf("ClaimTask peer-agent: %v", err)
+	}
+
+	// Dynamically add Sprint 2, move sp1-roll into Sprint 2 with an older-than-now timestamp
+	// (still > 0 for the brand-new Sprint 2 list cursor!), add a brand-new task sp2-new,
+	// archive Sprint 1 on ClickUp, and individually archive bl-1 in Product Backlog.
+	h.cuServer.UpsertFolderList("folder-sprints", clickuptest.MockSharedList{ID: "list-sprint-2", Name: "Sprint 2"})
+	h.cuServer.UpsertTask(clickuptest.MockTask{
+		ID:        "sp1-roll",
+		ListID:    "list-sprint-2",
+		Name:      "Sprint 1 rollover task",
+		Status:    "in progress",
+		CreatedAt: t0,
+		UpdatedAt: t0.Add(2 * time.Minute),
+	})
+	h.cuServer.UpsertTask(clickuptest.MockTask{
+		ID:        "sp2-new",
+		ListID:    "list-sprint-2",
+		Name:      "Sprint 2 brand new task",
+		Status:    "to do",
+		CreatedAt: t0.Add(-24 * time.Hour),
+		UpdatedAt: t0.Add(-24 * time.Hour), // Older than Sprint 1 cursor — must still be imported!
+	})
+	h.cuServer.SetListArchived("list-sprint-1", true)
+	h.cuServer.SetTaskArchived("bl-1", true)
+
+	// DryRun must report 1 created (sp2-new), 2 archived (bl-1, sp1-done), 1 skipped (sp1-leased) without mutating DB.
+	dryRes, err := h.trackerSvc.TriggerSync(h.ctx, tracker.TriggerSyncInput{
+		WorkspaceID: h.wsID,
+		BindingID:   &binding.ID,
+		DryRun:      true,
+	})
+	if err != nil {
+		t.Fatalf("TriggerSync DryRun: %v", err)
+	}
+	if dryRes.Summary.Created != 1 || dryRes.Summary.Archived != 2 || dryRes.Summary.Skipped != 1 {
+		t.Fatalf("unexpected DryRun summary: %+v", dryRes.Summary)
+	}
+	if tAfterDry, _ := h.taskSvc.GetTaskByExternalID(h.ctx, h.wsID, h.projID, "CU-sp1-done"); tAfterDry.Status == task.StatusArchived {
+		t.Fatal("DryRun must not archive tasks")
+	}
+
+	// Sync #2 live: Sprint 2 imported, bl-1 & sp1-done archived, sp1-roll & localOnly active, sp1-leased skipped.
+	res2, err := h.trackerSvc.TriggerSync(h.ctx, tracker.TriggerSyncInput{
+		WorkspaceID: h.wsID,
+		BindingID:   &binding.ID,
+	})
+	if err != nil {
+		t.Fatalf("TriggerSync #2: %v", err)
+	}
+	if res2.Summary.Created != 1 || res2.Summary.Archived != 2 || res2.Summary.Skipped != 1 {
+		t.Fatalf("unexpected Sync #2 summary: %+v", res2.Summary)
+	}
+	checkStatus := func(extID string, want task.Status) {
+		t.Helper()
+		tk, gErr := h.taskSvc.GetTaskByExternalID(h.ctx, h.wsID, h.projID, extID)
+		if gErr != nil {
+			t.Fatalf("GetTaskByExternalID(%s): %v", extID, gErr)
+		}
+		if tk.Status != want {
+			t.Fatalf("task %s status = %s, want %s", extID, tk.Status, want)
+		}
+	}
+	checkStatus("CU-sp2-new", task.StatusReady)
+	checkStatus("CU-sp1-roll", task.StatusInProgress)
+	checkStatus("CU-sp1-done", task.StatusArchived)
+	checkStatus("CU-bl-1", task.StatusArchived)
+	checkStatus("CU-sp1-leased", task.StatusInProgress)
+	if localReloaded, _ := h.taskSvc.GetTask(h.ctx, h.wsID, localOnly.ID); localReloaded.Status != task.StatusReady {
+		t.Fatalf("local-only task must stay ready, got %s", localReloaded.Status)
+	}
+
+	// Release lease on sp1-leased and un-archive bl-1; Sync #3 must archive sp1-leased and restore bl-1!
+	if err := h.taskSvc.ReleaseTask(otherCtx, task.ReleaseTaskInput{
+		WorkspaceID: h.wsID,
+		TaskID:      leasedTask.ID,
+	}); err != nil {
+		t.Fatalf("ReleaseTask: %v", err)
+	}
+	h.cuServer.SetTaskArchived("bl-1", false)
+
+	res3, err := h.trackerSvc.TriggerSync(h.ctx, tracker.TriggerSyncInput{
+		WorkspaceID: h.wsID,
+		BindingID:   &binding.ID,
+	})
+	if err != nil {
+		t.Fatalf("TriggerSync #3: %v", err)
+	}
+	if res3.Summary.Archived != 1 || res3.Summary.Updated != 1 {
+		t.Fatalf("unexpected Sync #3 summary: %+v", res3.Summary)
+	}
+	checkStatus("CU-sp1-leased", task.StatusArchived)
+	checkStatus("CU-bl-1", task.StatusReady)
+}

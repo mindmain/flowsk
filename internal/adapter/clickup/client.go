@@ -429,6 +429,41 @@ func (c *Client) GetList(ctx context.Context, creds tracker.Credentials, listID 
 	return convertCUList(resp), nil
 }
 
+// ListFolderLists fetches active or archived lists/sprints contained inside a ClickUp Folder
+// via `GET /folder/{folder_id}/list?archived=false|true`. Active lists hydrate missing workflow
+// statuses best-effort; archived lists skip per-list detail requests to preserve quota and avoid
+// ClickUp 404/403 errors on archived containers.
+func (c *Client) ListFolderLists(ctx context.Context, creds tracker.Credentials, folderID string, archived bool) ([]tracker.ExternalList, error) {
+	const op = "clickup.Client.ListFolderLists"
+	trimmed := strings.TrimSpace(folderID)
+	if trimmed == "" {
+		return nil, errs.Validation(op, "folder_id is required", errs.FieldViolation{
+			Field:       "folder_id",
+			Description: "folder_id must not be empty",
+		})
+	}
+	path := fmt.Sprintf("/folder/%s/list?archived=%t", url.PathEscape(trimmed), archived)
+	var resp cuListsResponse
+	if err := c.doJSON(ctx, op, creds, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	filtered := make([]cuList, 0, len(resp.Lists))
+	for _, l := range resp.Lists {
+		if strings.TrimSpace(l.ID.String()) == "" || l.Archived != archived {
+			continue
+		}
+		filtered = append(filtered, l)
+	}
+	if archived {
+		out := make([]tracker.ExternalList, 0, len(filtered))
+		for _, l := range filtered {
+			out = append(out, convertCUList(l))
+		}
+		return out, nil
+	}
+	return c.hydrateListsBestEffort(ctx, creds, filtered)
+}
+
 // ListTasks retrieves normalized tasks from a ClickUp List across paginated responses,
 // respecting `include_closed`, `subtasks`, `date_updated_gt`, `assignees[]`, and `MaxPages`.
 func (c *Client) ListTasks(ctx context.Context, creds tracker.Credentials, opts tracker.ListTasksOptions) ([]tracker.ExternalTask, error) {
@@ -462,6 +497,9 @@ func (c *Client) ListTasks(ctx context.Context, creds tracker.Credentials, opts 
 		if opts.IncludeClosed {
 			q.Set("include_closed", "true")
 		}
+		if opts.Archived {
+			q.Set("archived", "true")
+		}
 		if opts.DateUpdatedGT > 0 {
 			q.Set("date_updated_gt", strconv.FormatInt(opts.DateUpdatedGT, 10))
 		}
@@ -481,7 +519,7 @@ func (c *Client) ListTasks(ctx context.Context, creds tracker.Credentials, opts 
 			break
 		}
 		for _, t := range resp.Tasks {
-			all = append(all, convertCUTask(t, listID))
+			all = append(all, convertCUTask(t, listID, opts.Archived))
 		}
 		if resp.LastPage {
 			break
@@ -1152,6 +1190,7 @@ type cuTask struct {
 	MarkdownDescription string     `json:"markdown_description"`
 	TextContent         string     `json:"text_content"`
 	URL                 string     `json:"url"`
+	Archived            bool       `json:"archived"`
 	Status              cuStatus   `json:"status"`
 	Priority            cuPriority `json:"priority"`
 	Parent              *string    `json:"parent"`
@@ -1183,10 +1222,11 @@ func convertCUList(in cuList) tracker.ExternalList {
 		ID:       in.ID.String(),
 		Name:     in.Name,
 		Statuses: statuses,
+		Archived: in.Archived,
 	}
 }
 
-func convertCUTask(t cuTask, fallbackListID string) tracker.ExternalTask {
+func convertCUTask(t cuTask, fallbackListID string, forceArchived bool) tracker.ExternalTask {
 	desc := strings.TrimSpace(t.MarkdownDescription)
 	if desc == "" {
 		desc = strings.TrimSpace(t.Description)
@@ -1240,6 +1280,7 @@ func convertCUTask(t cuTask, fallbackListID string) tracker.ExternalTask {
 		CreatedAt:   t.DateCreated.Time,
 		UpdatedAt:   updated,
 		Closed:      closed,
+		Archived:    t.Archived || forceArchived,
 	}
 }
 

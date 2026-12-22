@@ -3460,20 +3460,26 @@ func (c *dualModeClient) remoteIntegrationBind(ctx context.Context, opts cli.Glo
 	if err != nil {
 		return cli.IntegrationBindingView{}, err
 	}
+	pbScope := flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_LIST
+	if strings.EqualFold(strings.TrimSpace(in.ScopeKind), "folder") {
+		pbScope = flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_FOLDER
+	}
 	req := &flowsk_tracker_pb.UpsertProjectBindingRequest{
-		WorkspaceId:        sess.workspaceID.String(),
-		ProjectId:          p.GetId(),
-		Provider:           pbProv,
-		ExternalTeamId:     in.ExternalTeamID,
-		ExternalSpaceId:    in.ExternalSpaceID,
-		ExternalSpaceName:  in.ExternalSpaceName,
-		ExternalFolderId:   in.ExternalFolderID,
-		ExternalFolderName: in.ExternalFolderName,
-		ExternalListId:     in.ExternalListID,
-		ExternalListName:   in.ExternalListName,
-		SyncDirection:      pbDir,
-		OnlyAssignedToMe:   in.OnlyAssignedToMe,
-		IncludeClosed:      in.IncludeClosed,
+		WorkspaceId:         sess.workspaceID.String(),
+		ProjectId:           p.GetId(),
+		Provider:            pbProv,
+		ScopeKind:           pbScope,
+		ExternalTeamId:      in.ExternalTeamID,
+		ExternalSpaceId:     in.ExternalSpaceID,
+		ExternalSpaceName:   in.ExternalSpaceName,
+		ExternalFolderId:    in.ExternalFolderID,
+		ExternalFolderName:  in.ExternalFolderName,
+		ExternalListId:      in.ExternalListID,
+		ExternalListName:    in.ExternalListName,
+		SyncDirection:       pbDir,
+		OnlyAssignedToMe:    in.OnlyAssignedToMe,
+		IncludeClosed:       in.IncludeClosed,
+		AutoArchiveUpstream: in.AutoArchiveUpstream,
 		StatusMapping: &flowsk_tracker_pb.TrackerStatusMapping{
 			PullMap: in.StatusMapping.PullMap,
 			PushMap: in.StatusMapping.PushMap,
@@ -3506,6 +3512,7 @@ func (c *dualModeClient) remoteIntegrationUnbind(ctx context.Context, opts cli.G
 	targetID := strings.TrimSpace(in.BindingID)
 	projOut := ""
 	listOut := strings.TrimSpace(in.ExternalListID)
+	folderOut := strings.TrimSpace(in.ExternalFolderID)
 
 	if targetID == "" {
 		p, pErr := sess.resolveRemoteProject(firstNonEmpty(in.Project, opts.Project))
@@ -3522,12 +3529,22 @@ func (c *dualModeClient) remoteIntegrationUnbind(ctx context.Context, opts cli.G
 			return cli.IntegrationUnbindView{}, lErr
 		}
 		for _, b := range listResp.Msg.GetBindings() {
-			if b.GetProvider() == pbProv && b.GetExternalListId() == listOut {
+			if b.GetProvider() != pbProv {
+				continue
+			}
+			if listOut != "" && b.GetScopeKind() != flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_FOLDER && b.GetExternalListId() == listOut {
+				targetID = b.GetId()
+				break
+			}
+			if folderOut != "" && b.GetScopeKind() == flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_FOLDER && b.GetExternalFolderId() == folderOut {
 				targetID = b.GetId()
 				break
 			}
 		}
 		if targetID == "" {
+			if folderOut != "" && listOut == "" {
+				return cli.IntegrationUnbindView{}, errs.New(errs.ErrNotFound, "app.remoteIntegrationUnbind", fmt.Sprintf("no %s folder binding found for project %q folder %q", in.Provider, firstNonEmpty(p.GetKeyPrefix(), pid), folderOut))
+			}
 			return cli.IntegrationUnbindView{}, errs.New(errs.ErrNotFound, "app.remoteIntegrationUnbind", fmt.Sprintf("no %s binding found for project %q list %q", in.Provider, firstNonEmpty(p.GetKeyPrefix(), pid), listOut))
 		}
 	}
@@ -3540,12 +3557,13 @@ func (c *dualModeClient) remoteIntegrationUnbind(ctx context.Context, opts cli.G
 		return cli.IntegrationUnbindView{}, err
 	}
 	return cli.IntegrationUnbindView{
-		WorkspaceID:    sess.workspaceID.String(),
-		Provider:       strings.ToLower(strings.TrimSpace(in.Provider)),
-		ProjectID:      projOut,
-		BindingID:      targetID,
-		ExternalListID: listOut,
-		Removed:        resp.Msg.GetDeleted(),
+		WorkspaceID:      sess.workspaceID.String(),
+		Provider:         strings.ToLower(strings.TrimSpace(in.Provider)),
+		ProjectID:        projOut,
+		BindingID:        targetID,
+		ExternalListID:   listOut,
+		ExternalFolderID: folderOut,
+		Removed:          resp.Msg.GetDeleted(),
 	}, nil
 }
 
@@ -3902,22 +3920,28 @@ func protoTrackerBindingToCLI(b *flowsk_tracker_pb.TrackerProjectBinding) cli.In
 			}
 		}
 	}
+	scopeStr := "list"
+	if b.GetScopeKind() == flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_FOLDER {
+		scopeStr = "folder"
+	}
 	return cli.IntegrationBindingView{
-		ID:                 b.GetId(),
-		WorkspaceID:        b.GetWorkspaceId(),
-		ProjectID:          b.GetProjectId(),
-		ConnectionID:       b.GetConnectionId(),
-		Provider:           protoTrackerProviderToString(b.GetProvider()),
-		ExternalTeamID:     b.GetExternalTeamId(),
-		ExternalSpaceID:    b.GetExternalSpaceId(),
-		ExternalSpaceName:  b.GetExternalSpaceName(),
-		ExternalFolderID:   b.GetExternalFolderId(),
-		ExternalFolderName: b.GetExternalFolderName(),
-		ExternalListID:     b.GetExternalListId(),
-		ExternalListName:   b.GetExternalListName(),
-		SyncDirection:      protoTrackerDirectionToString(b.GetSyncDirection()),
-		OnlyAssignedToMe:   b.GetOnlyAssignedToMe(),
-		IncludeClosed:      b.GetIncludeClosed(),
+		ID:                  b.GetId(),
+		WorkspaceID:         b.GetWorkspaceId(),
+		ProjectID:           b.GetProjectId(),
+		ConnectionID:        b.GetConnectionId(),
+		Provider:            protoTrackerProviderToString(b.GetProvider()),
+		ScopeKind:           scopeStr,
+		ExternalTeamID:      b.GetExternalTeamId(),
+		ExternalSpaceID:     b.GetExternalSpaceId(),
+		ExternalSpaceName:   b.GetExternalSpaceName(),
+		ExternalFolderID:    b.GetExternalFolderId(),
+		ExternalFolderName:  b.GetExternalFolderName(),
+		ExternalListID:      b.GetExternalListId(),
+		ExternalListName:    b.GetExternalListName(),
+		SyncDirection:       protoTrackerDirectionToString(b.GetSyncDirection()),
+		OnlyAssignedToMe:    b.GetOnlyAssignedToMe(),
+		IncludeClosed:       b.GetIncludeClosed(),
+		AutoArchiveUpstream: b.GetAutoArchiveUpstream(),
 		StatusMapping: cli.IntegrationStatusMappingView{
 			PullMap: pullCopy,
 			PushMap: pushCopy,
@@ -3964,6 +3988,7 @@ func protoTrackerSyncSummaryToCLI(s *flowsk_tracker_pb.TrackerSyncRunSummary) cl
 		Skipped:               s.GetSkipped(),
 		Errors:                s.GetErrors(),
 		QuestionRepliesSynced: s.GetQuestionRepliesSynced(),
+		Archived:              s.GetArchived(),
 		StartedAt:             protoTimeValue(s.GetStartedAt()),
 		CompletedAt: protoTimeValue(s.GetCompletedAt()),
 		Items:       items,

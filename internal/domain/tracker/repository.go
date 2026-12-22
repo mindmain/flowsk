@@ -56,12 +56,20 @@ type Repository interface {
 	// GetBindingByID fetches an active binding within workspaceID by binding UUID.
 	GetBindingByID(ctx context.Context, workspaceID, bindingID uuid.UUID) (ProjectBinding, error)
 
-	// GetBindingByUniqueList fetches an active binding matching (workspaceID, projectID, provider, externalListID).
+	// GetBindingByUniqueList fetches an active list-scoped binding matching (workspaceID, projectID, provider, externalListID).
 	GetBindingByUniqueList(
 		ctx context.Context,
 		workspaceID, projectID uuid.UUID,
 		provider ProviderKind,
 		externalListID string,
+	) (ProjectBinding, error)
+
+	// GetBindingByUniqueFolder fetches an active folder-scoped binding matching (workspaceID, projectID, provider, externalFolderID).
+	GetBindingByUniqueFolder(
+		ctx context.Context,
+		workspaceID, projectID uuid.UUID,
+		provider ProviderKind,
+		externalFolderID string,
 	) (ProjectBinding, error)
 
 	// ListBindings returns all active bindings in workspaceID, optionally filtered to projectID.
@@ -73,11 +81,12 @@ type Repository interface {
 	// UpdateBinding updates hierarchy, direction, filter flags, status mapping, and enabled state on a binding.
 	UpdateBinding(ctx context.Context, binding ProjectBinding) error
 
-	// UpdateBindingSyncState persists the incremental cursor, last sync timestamp, outcome status, summary, and error.
+	// UpdateBindingSyncState persists the incremental cursor, per-list sync state, last sync timestamp, outcome status, summary, and error.
 	UpdateBindingSyncState(
 		ctx context.Context,
 		workspaceID, bindingID uuid.UUID,
 		lastCursorMS int64,
+		syncState BindingSyncState,
 		lastSyncedAt *time.Time,
 		status SyncStatus,
 		summary *SyncRunSummary,

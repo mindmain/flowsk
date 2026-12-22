@@ -79,32 +79,42 @@ func mapSQLiteTrackerBinding(row sqlcgen.TrackerProjectBinding) (tracker.Project
 		return tracker.ProjectBinding{}, err
 	}
 	return tracker.ProjectBinding{
-		ID:                 id,
-		WorkspaceID:        wsID,
-		ProjectID:          projID,
-		ConnectionID:       connID,
-		Provider:           tracker.ProviderKind(strings.TrimSpace(row.Provider)),
-		ExternalTeamID:     row.ExternalTeamID,
-		ExternalSpaceID:    row.ExternalSpaceID,
-		ExternalSpaceName:  row.ExternalSpaceName,
-		ExternalFolderID:   row.ExternalFolderID,
-		ExternalFolderName: row.ExternalFolderName,
-		ExternalListID:     row.ExternalListID,
-		ExternalListName:   row.ExternalListName,
-		SyncDirection:      tracker.SyncDirection(row.SyncDirection),
-		OnlyAssignedToMe:   row.OnlyAssignedToMe != 0,
-		IncludeClosed:      row.IncludeClosed != 0,
-		StatusMapping:      tracker.DecodeStatusMappingJSON(row.StatusMapJson),
-		LastCursorMS:       row.LastCursorMs,
-		LastSyncedAt:       db.ParseSQLiteTimePtr(row.LastSyncedAt),
-		LastSyncStatus:     tracker.SyncStatus(row.LastSyncStatus),
-		LastSyncSummary:    tracker.DecodeSyncSummaryJSON(row.LastSyncSummaryJson),
-		LastSyncError:      row.LastSyncError,
-		Enabled:            row.Enabled != 0,
-		CreatedAt:          db.ParseSQLiteTime(row.CreatedAt),
-		UpdatedAt:          db.ParseSQLiteTime(row.UpdatedAt),
-		DeletedAt:          db.ParseSQLiteTimePtr(row.DeletedAt),
+		ID:                  id,
+		WorkspaceID:         wsID,
+		ProjectID:           projID,
+		ConnectionID:        connID,
+		Provider:            tracker.ProviderKind(strings.TrimSpace(row.Provider)),
+		ScopeKind:           normalizeBindingScope(row.ScopeKind),
+		ExternalTeamID:      row.ExternalTeamID,
+		ExternalSpaceID:     row.ExternalSpaceID,
+		ExternalSpaceName:   row.ExternalSpaceName,
+		ExternalFolderID:    row.ExternalFolderID,
+		ExternalFolderName:  row.ExternalFolderName,
+		ExternalListID:      row.ExternalListID,
+		ExternalListName:    row.ExternalListName,
+		SyncDirection:       tracker.SyncDirection(row.SyncDirection),
+		OnlyAssignedToMe:    row.OnlyAssignedToMe != 0,
+		IncludeClosed:       row.IncludeClosed != 0,
+		AutoArchiveUpstream: row.AutoArchiveUpstream != 0,
+		StatusMapping:       tracker.DecodeStatusMappingJSON(row.StatusMapJson),
+		LastCursorMS:        row.LastCursorMs,
+		SyncState:           tracker.DecodeBindingSyncStateJSON(row.SyncStateJson),
+		LastSyncedAt:        db.ParseSQLiteTimePtr(row.LastSyncedAt),
+		LastSyncStatus:      tracker.SyncStatus(row.LastSyncStatus),
+		LastSyncSummary:     tracker.DecodeSyncSummaryJSON(row.LastSyncSummaryJson),
+		LastSyncError:       row.LastSyncError,
+		Enabled:             row.Enabled != 0,
+		CreatedAt:           db.ParseSQLiteTime(row.CreatedAt),
+		UpdatedAt:           db.ParseSQLiteTime(row.UpdatedAt),
+		DeletedAt:           db.ParseSQLiteTimePtr(row.DeletedAt),
 	}, nil
+}
+
+func normalizeBindingScope(raw string) tracker.BindingScope {
+	if s := tracker.BindingScope(strings.TrimSpace(raw)); s.IsValid() {
+		return s
+	}
+	return tracker.BindingScopeList
 }
 
 // CreateConnection inserts a new workspace external tracker connection row into SQLite.
@@ -331,12 +341,14 @@ func (r *TrackerRepository) CreateBinding(ctx context.Context, binding tracker.P
 	if dir == "" {
 		dir = tracker.SyncDirectionTwoWayStatus
 	}
+	scope := normalizeBindingScope(string(binding.ScopeKind))
 	_, err = q.CreateTrackerProjectBinding(ctx, sqlcgen.CreateTrackerProjectBindingParams{
 		ID:                  binding.ID.String(),
 		WorkspaceID:         binding.WorkspaceID.String(),
 		ProjectID:           binding.ProjectID.String(),
 		ConnectionID:        binding.ConnectionID.String(),
 		Provider:            string(binding.Provider),
+		ScopeKind:           string(scope),
 		ExternalTeamID:      binding.ExternalTeamID,
 		ExternalSpaceID:     binding.ExternalSpaceID,
 		ExternalSpaceName:   binding.ExternalSpaceName,
@@ -347,8 +359,10 @@ func (r *TrackerRepository) CreateBinding(ctx context.Context, binding tracker.P
 		SyncDirection:       string(dir),
 		OnlyAssignedToMe:    db.BoolToSQLiteInt(binding.OnlyAssignedToMe),
 		IncludeClosed:       db.BoolToSQLiteInt(binding.IncludeClosed),
+		AutoArchiveUpstream: db.BoolToSQLiteInt(binding.AutoArchiveUpstream),
 		StatusMapJson:       tracker.EncodeStatusMappingJSON(binding.StatusMapping),
 		LastCursorMs:        binding.LastCursorMS,
+		SyncStateJson:       tracker.EncodeBindingSyncStateJSON(binding.SyncState),
 		LastSyncedAt:        db.FormatSQLiteTimePtr(binding.LastSyncedAt),
 		LastSyncStatus:      string(status),
 		LastSyncSummaryJson: tracker.EncodeSyncSummaryJSON(binding.LastSyncSummary),
@@ -378,7 +392,7 @@ func (r *TrackerRepository) GetBindingByID(ctx context.Context, workspaceID, bin
 	return mapSQLiteTrackerBinding(row)
 }
 
-// GetBindingByUniqueList fetches an active binding matching (workspaceID, projectID, provider, externalListID).
+// GetBindingByUniqueList fetches an active list-scoped binding matching (workspaceID, projectID, provider, externalListID).
 func (r *TrackerRepository) GetBindingByUniqueList(
 	ctx context.Context,
 	workspaceID, projectID uuid.UUID,
@@ -398,6 +412,33 @@ func (r *TrackerRepository) GetBindingByUniqueList(
 		ProjectID:      projectID.String(),
 		Provider:       string(provider),
 		ExternalListID: externalListID,
+	})
+	if err != nil {
+		return tracker.ProjectBinding{}, db.MapSQLDriverError(op, err)
+	}
+	return mapSQLiteTrackerBinding(row)
+}
+
+// GetBindingByUniqueFolder fetches an active folder-scoped binding matching (workspaceID, projectID, provider, externalFolderID).
+func (r *TrackerRepository) GetBindingByUniqueFolder(
+	ctx context.Context,
+	workspaceID, projectID uuid.UUID,
+	provider tracker.ProviderKind,
+	externalFolderID string,
+) (tracker.ProjectBinding, error) {
+	const op = "sqlite.TrackerRepository.GetBindingByUniqueFolder"
+	if err := ctx.Err(); err != nil {
+		return tracker.ProjectBinding{}, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolveReadQuerier(r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return tracker.ProjectBinding{}, err
+	}
+	row, err := q.GetTrackerProjectBindingByUniqueFolder(ctx, sqlcgen.GetTrackerProjectBindingByUniqueFolderParams{
+		WorkspaceID:      workspaceID.String(),
+		ProjectID:        projectID.String(),
+		Provider:         string(provider),
+		ExternalFolderID: externalFolderID,
 	})
 	if err != nil {
 		return tracker.ProjectBinding{}, db.MapSQLDriverError(op, err)
@@ -479,31 +520,35 @@ func (r *TrackerRepository) UpdateBinding(ctx context.Context, binding tracker.P
 	defer release()
 
 	_, err = q.UpdateTrackerProjectBinding(ctx, sqlcgen.UpdateTrackerProjectBindingParams{
-		ConnectionID:       binding.ConnectionID.String(),
-		ExternalTeamID:     binding.ExternalTeamID,
-		ExternalSpaceID:    binding.ExternalSpaceID,
-		ExternalSpaceName:  binding.ExternalSpaceName,
-		ExternalFolderID:   binding.ExternalFolderID,
-		ExternalFolderName: binding.ExternalFolderName,
-		ExternalListID:     binding.ExternalListID,
-		ExternalListName:   binding.ExternalListName,
-		SyncDirection:      string(binding.SyncDirection),
-		OnlyAssignedToMe:   db.BoolToSQLiteInt(binding.OnlyAssignedToMe),
-		IncludeClosed:      db.BoolToSQLiteInt(binding.IncludeClosed),
-		StatusMapJson:      tracker.EncodeStatusMappingJSON(binding.StatusMapping),
-		LastCursorMs:       binding.LastCursorMS,
-		Enabled:            db.BoolToSQLiteInt(binding.Enabled),
-		WorkspaceID:        binding.WorkspaceID.String(),
-		ID:                 binding.ID.String(),
+		ConnectionID:        binding.ConnectionID.String(),
+		ScopeKind:           string(normalizeBindingScope(string(binding.ScopeKind))),
+		ExternalTeamID:      binding.ExternalTeamID,
+		ExternalSpaceID:     binding.ExternalSpaceID,
+		ExternalSpaceName:   binding.ExternalSpaceName,
+		ExternalFolderID:    binding.ExternalFolderID,
+		ExternalFolderName:  binding.ExternalFolderName,
+		ExternalListID:      binding.ExternalListID,
+		ExternalListName:    binding.ExternalListName,
+		SyncDirection:       string(binding.SyncDirection),
+		OnlyAssignedToMe:    db.BoolToSQLiteInt(binding.OnlyAssignedToMe),
+		IncludeClosed:       db.BoolToSQLiteInt(binding.IncludeClosed),
+		AutoArchiveUpstream: db.BoolToSQLiteInt(binding.AutoArchiveUpstream),
+		StatusMapJson:       tracker.EncodeStatusMappingJSON(binding.StatusMapping),
+		LastCursorMs:        binding.LastCursorMS,
+		SyncStateJson:       tracker.EncodeBindingSyncStateJSON(binding.SyncState),
+		Enabled:             db.BoolToSQLiteInt(binding.Enabled),
+		WorkspaceID:         binding.WorkspaceID.String(),
+		ID:                  binding.ID.String(),
 	})
 	return db.MapSQLDriverError(op, err)
 }
 
-// UpdateBindingSyncState persists the incremental pull cursor and last sync run outcome/summary.
+// UpdateBindingSyncState persists the incremental pull cursor, per-list sync state, and last sync run outcome/summary.
 func (r *TrackerRepository) UpdateBindingSyncState(
 	ctx context.Context,
 	workspaceID, bindingID uuid.UUID,
 	lastCursorMS int64,
+	syncState tracker.BindingSyncState,
 	lastSyncedAt *time.Time,
 	status tracker.SyncStatus,
 	summary *tracker.SyncRunSummary,
@@ -521,6 +566,7 @@ func (r *TrackerRepository) UpdateBindingSyncState(
 
 	row, err := q.UpdateTrackerProjectBindingSyncState(ctx, sqlcgen.UpdateTrackerProjectBindingSyncStateParams{
 		LastCursorMs:        lastCursorMS,
+		SyncStateJson:       tracker.EncodeBindingSyncStateJSON(syncState),
 		LastSyncedAt:        db.FormatSQLiteTimePtr(lastSyncedAt),
 		LastSyncStatus:      string(status),
 		LastSyncSummaryJson: tracker.EncodeSyncSummaryJSON(summary),

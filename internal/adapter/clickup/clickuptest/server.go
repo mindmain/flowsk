@@ -59,6 +59,8 @@ type MockTask struct {
 	CreatedAt time.Time
 	// UpdatedAt stores UTC updated timestamp.
 	UpdatedAt time.Time
+	// Archived marks whether this task is explicitly archived on ClickUp.
+	Archived bool
 }
 
 // PutStatusCall captures one `PUT /api/v2/task/{id}` invocation observed by the mock server.
@@ -134,8 +136,10 @@ type Server struct {
 type mockList struct {
 	id         string
 	name       string
+	folderID   string
 	folderless bool
 	sharedOnly bool
+	archived   bool
 	statuses   []MockStatus
 }
 
@@ -186,6 +190,7 @@ func NewServer() *Server {
 			"list-core": {
 				id:       "list-core",
 				name:     "Flowsk Integration Backlog",
+				folderID: "3001",
 				statuses: defaultMockStatuses(),
 			},
 			"list-triage": {
@@ -295,7 +300,9 @@ func (s *Server) SetGuestSharedHierarchy(
 			s.lists[l.ID] = mockList{
 				id:         l.ID,
 				name:       l.Name,
+				folderID:   s.sharedFolders[i].ID,
 				sharedOnly: true,
+				archived:   l.Archived,
 				statuses:   statuses,
 			}
 		}
@@ -317,6 +324,7 @@ func (s *Server) SetGuestSharedHierarchy(
 			name:       l.Name,
 			folderless: true,
 			sharedOnly: true,
+			archived:   l.Archived,
 			statuses:   statuses,
 		}
 	}
@@ -389,6 +397,92 @@ func (s *Server) GetTask(id string) (MockTask, bool) {
 		return MockTask{}, false
 	}
 	return cloneMockTask(*t), true
+}
+
+// UpsertFolderList adds or updates a list inside a regular or shared folder and registers it
+// in the mock server's list map so `GET /folder/{id}/list`, `GET /list/{id}`, and `GET /list/{id}/task`
+// serve it immediately.
+func (s *Server) UpsertFolderList(folderID string, l MockSharedList) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(l.ID) == "" {
+		return
+	}
+	statuses := slices.Clone(l.Statuses)
+	if len(statuses) == 0 {
+		statuses = defaultMockStatuses()
+	}
+	isShared := false
+	for i := range s.sharedFolders {
+		if s.sharedFolders[i].ID != folderID {
+			continue
+		}
+		isShared = true
+		replaced := false
+		for j := range s.sharedFolders[i].Lists {
+			if s.sharedFolders[i].Lists[j].ID == l.ID {
+				s.sharedFolders[i].Lists[j] = MockSharedList{
+					ID:       l.ID,
+					Name:     l.Name,
+					Statuses: statuses,
+					Archived: l.Archived,
+				}
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s.sharedFolders[i].Lists = append(s.sharedFolders[i].Lists, MockSharedList{
+				ID:       l.ID,
+				Name:     l.Name,
+				Statuses: statuses,
+				Archived: l.Archived,
+			})
+		}
+	}
+	s.lists[l.ID] = mockList{
+		id:         l.ID,
+		name:       l.Name,
+		folderID:   folderID,
+		folderless: false,
+		sharedOnly: isShared,
+		archived:   l.Archived,
+		statuses:   statuses,
+	}
+}
+
+// SetListArchived toggles the archived state on a mock list and any matching shared-folder entry.
+func (s *Server) SetListArchived(listID string, archived bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.lists[listID]; ok {
+		l.archived = archived
+		s.lists[listID] = l
+	}
+	for i := range s.sharedFolders {
+		for j := range s.sharedFolders[i].Lists {
+			if s.sharedFolders[i].Lists[j].ID == listID {
+				s.sharedFolders[i].Lists[j].Archived = archived
+			}
+		}
+	}
+}
+
+// SetTaskArchived toggles the archived flag on a mock task and strictly advances UpdatedAt
+// so incremental `date_updated_gt` queries observe the state change deterministically.
+func (s *Server) SetTaskArchived(taskID string, archived bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return
+	}
+	t.Archived = archived
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if !now.After(t.UpdatedAt) {
+		now = t.UpdatedAt.Add(time.Millisecond)
+	}
+	t.UpdatedAt = now
 }
 
 func cloneMockTask(t MockTask) MockTask {
@@ -469,7 +563,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleFolders(w, spaceID)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/folder/") && strings.HasSuffix(path, "/list"):
 		folderID := strings.TrimSuffix(strings.TrimPrefix(path, "/folder/"), "/list")
-		s.handleFolderLists(w, folderID)
+		s.handleFolderLists(w, r, folderID)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/space/") && strings.HasSuffix(path, "/list"):
 		spaceID := strings.TrimSuffix(strings.TrimPrefix(path, "/space/"), "/list")
 		s.handleFolderlessLists(w, spaceID)
@@ -590,13 +684,17 @@ func (s *Server) handleSharedHierarchy(w http.ResponseWriter, teamID string) {
 	writeJSON(w, http.StatusOK, map[string]any{"shared": body})
 }
 
-func (s *Server) handleFolderLists(w http.ResponseWriter, folderID string) {
+func (s *Server) handleFolderLists(w http.ResponseWriter, r *http.Request, folderID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	wantArchived := r.URL.Query().Get("archived") == "true"
 	for _, f := range s.sharedFolders {
 		if f.ID == folderID {
 			out := make([]map[string]any, 0, len(f.Lists))
 			for _, l := range f.Lists {
+				if l.Archived != wantArchived {
+					continue
+				}
 				out = append(out, map[string]any{
 					"id":       l.ID,
 					"name":     l.Name,
@@ -606,6 +704,24 @@ func (s *Server) handleFolderLists(w http.ResponseWriter, folderID string) {
 			writeJSON(w, http.StatusOK, map[string]any{"lists": out})
 			return
 		}
+	}
+	if folderID == s.folderID {
+		var out []map[string]any
+		for _, l := range s.lists {
+			if !l.folderless && !l.sharedOnly && (l.folderID == "" || l.folderID == folderID) && l.archived == wantArchived {
+				out = append(out, map[string]any{
+					"id":       l.id,
+					"name":     l.name,
+					"archived": l.archived,
+					"statuses": l.statuses,
+				})
+			}
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i]["id"].(string) < out[j]["id"].(string)
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"lists": out})
+		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]any{"err": "Folder not found"})
 }
@@ -619,10 +735,11 @@ func (s *Server) handleFolders(w http.ResponseWriter, spaceID string) {
 	}
 	var folderLists []map[string]any
 	for _, l := range s.lists {
-		if !l.folderless && !l.sharedOnly {
+		if !l.folderless && !l.sharedOnly && !l.archived {
 			folderLists = append(folderLists, map[string]any{
 				"id":       l.id,
 				"name":     l.name,
+				"archived": l.archived,
 				"statuses": l.statuses,
 			})
 		}
@@ -673,6 +790,7 @@ func (s *Server) handleGetList(w http.ResponseWriter, listID string) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":       l.id,
 		"name":     l.name,
+		"archived": l.archived,
 		"statuses": l.statuses,
 	})
 }
@@ -686,6 +804,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request, listID 
 	}
 	q := r.URL.Query()
 	includeClosed := q.Get("include_closed") == "true"
+	wantArchived := q.Get("archived") == "true"
 	dateGT, _ := strconv.ParseInt(q.Get("date_updated_gt"), 10, 64)
 	page := 0
 	if pageStr := strings.TrimSpace(q.Get("page")); pageStr != "" {
@@ -706,7 +825,10 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request, listID 
 		if t.ListID != listID {
 			continue
 		}
-		if !includeClosed && (strings.EqualFold(t.StatusType, "closed") || strings.EqualFold(t.StatusType, "done")) {
+		if t.Archived != wantArchived {
+			continue
+		}
+		if !includeClosed && !wantArchived && (strings.EqualFold(t.StatusType, "closed") || strings.EqualFold(t.StatusType, "done")) {
 			continue
 		}
 		if dateGT > 0 && t.UpdatedAt.UnixMilli() <= dateGT {
@@ -760,6 +882,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request, listID 
 			"description":          t.MarkdownDescription,
 			"markdown_description": t.MarkdownDescription,
 			"url":                  t.URL,
+			"archived":             t.Archived,
 			"status": map[string]any{
 				"status": t.Status,
 				"type":   t.StatusType,

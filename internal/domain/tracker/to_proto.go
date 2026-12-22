@@ -47,6 +47,18 @@ func SyncStatusToProto(s SyncStatus) flowsk_tracker_pb.TrackerSyncStatus {
 	}
 }
 
+// BindingScopeToProto maps a domain `BindingScope` into `flowsk.tracker.v1.TrackerBindingScope`.
+func BindingScopeToProto(s BindingScope) flowsk_tracker_pb.TrackerBindingScope {
+	switch s {
+	case BindingScopeFolder:
+		return flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_FOLDER
+	case BindingScopeList:
+		return flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_LIST
+	default:
+		return flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_LIST
+	}
+}
+
 // ToProto serializes a redacted `ConnectionSummary` into `flowsk.tracker.v1.TrackerConnection`.
 // Safely returns nil for nil receiver; never emits raw API token material.
 func (c *ConnectionSummary) ToProto() *flowsk_tracker_pb.TrackerConnection {
@@ -122,6 +134,7 @@ func (s *SyncRunSummary) ToProto() *flowsk_tracker_pb.TrackerSyncRunSummary {
 		Skipped:               s.Skipped,
 		Errors:                s.Errors,
 		QuestionRepliesSynced: s.QuestionRepliesSynced,
+		Archived:              s.Archived,
 		StartedAt:             timeToProto(s.StartedAt),
 		CompletedAt: timeToProto(s.CompletedAt),
 		Items:       items,
@@ -138,17 +151,19 @@ func (b *ProjectBinding) ToProto() *flowsk_tracker_pb.TrackerProjectBinding {
 		WorkspaceId:        b.WorkspaceID.String(),
 		ProjectId:          b.ProjectID.String(),
 		ConnectionId:       b.ConnectionID.String(),
-		Provider:           ProviderToProto(b.Provider),
-		ExternalTeamId:     b.ExternalTeamID,
-		ExternalSpaceId:    b.ExternalSpaceID,
-		ExternalSpaceName:  b.ExternalSpaceName,
-		ExternalFolderId:   b.ExternalFolderID,
-		ExternalFolderName: b.ExternalFolderName,
-		ExternalListId:     b.ExternalListID,
-		ExternalListName:   b.ExternalListName,
-		SyncDirection:      SyncDirectionToProto(b.SyncDirection),
-		OnlyAssignedToMe:   b.OnlyAssignedToMe,
-		IncludeClosed:      b.IncludeClosed,
+		Provider:            ProviderToProto(b.Provider),
+		ScopeKind:           BindingScopeToProto(b.ScopeKind),
+		ExternalTeamId:      b.ExternalTeamID,
+		ExternalSpaceId:     b.ExternalSpaceID,
+		ExternalSpaceName:   b.ExternalSpaceName,
+		ExternalFolderId:    b.ExternalFolderID,
+		ExternalFolderName:  b.ExternalFolderName,
+		ExternalListId:      b.ExternalListID,
+		ExternalListName:    b.ExternalListName,
+		SyncDirection:       SyncDirectionToProto(b.SyncDirection),
+		OnlyAssignedToMe:    b.OnlyAssignedToMe,
+		IncludeClosed:       b.IncludeClosed,
+		AutoArchiveUpstream: b.AutoArchiveUpstream,
 		StatusMapping:      b.StatusMapping.ToProto(),
 		LastCursorMs:       b.LastCursorMS,
 		LastSyncedAt:       timePtrToProto(b.LastSyncedAt),
@@ -201,6 +216,7 @@ func (l *ExternalList) ToProto() *flowsk_tracker_pb.TrackerExternalList {
 		Id:       l.ID,
 		Name:     l.Name,
 		Statuses: statuses,
+		Archived: l.Archived,
 	}
 }
 

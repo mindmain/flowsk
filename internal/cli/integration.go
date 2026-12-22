@@ -398,9 +398,11 @@ func (h *integrationHandler) newClickUpBindCommand() *cobra.Command {
 		spaceName      string
 		folderID       string
 		folderName     string
+		allLists       bool
 		direction      string
 		onlyMine       bool
 		includeClosed  bool
+		autoArchive    bool
 		statusMapPairs []string
 		disabled       bool
 		connectionRef  string
@@ -408,9 +410,10 @@ func (h *integrationHandler) newClickUpBindCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "bind",
-		Short: "Bind a Flowsk project to a ClickUp List with status mapping and sync direction",
+		Short: "Bind a Flowsk project to a ClickUp List or auto-tracked Folder (Sprints)",
 		Args:  cobra.NoArgs,
 		Example: `  flowsk integration clickup bind --project CORE --list 90123456 --direction two_way_status
+  flowsk integration clickup bind --project CORE --folder 901517287697 --folder-name "Sprints" --auto-archive
   flowsk integration clickup bind --project CORE --list 90123456 --mine --include-closed --status-map "in dev=in_progress,qa=in_review"`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -418,8 +421,27 @@ func (h *integrationHandler) newClickUpBindCommand() *cobra.Command {
 				return fmt.Errorf("integration clickup bind context canceled: %w", err)
 			}
 			normListID := strings.TrimSpace(listID)
-			if normListID == "" {
-				return errors.New("--list is required")
+			normFolderID := strings.TrimSpace(folderID)
+			scopeKind := "list"
+			if allLists {
+				if normFolderID == "" {
+					return errors.New("--all-lists requires --folder")
+				}
+				scopeKind = "folder"
+				normListID = ""
+			} else if normListID == "" {
+				if normFolderID == "" {
+					return errors.New("pass either --list or --folder")
+				}
+				scopeKind = "folder"
+			}
+			var autoArchivePtr *bool
+			if cmd.Flags().Changed("auto-archive") {
+				v := autoArchive
+				autoArchivePtr = &v
+			} else if scopeKind == "folder" {
+				v := true
+				autoArchivePtr = &v
 			}
 			normDir, dErr := validateIntegrationSyncDirection(direction)
 			if dErr != nil {
@@ -438,23 +460,25 @@ func (h *integrationHandler) newClickUpBindCommand() *cobra.Command {
 				return err
 			}
 			binding, err := h.client.Bind(ctx, IntegrationBindInput{
-				Workspace:          ws,
-				Project:            proj,
-				Connection:         strings.TrimSpace(connectionRef),
-				Provider:           clickupProviderSlug,
-				Actor:              strings.TrimSpace(h.opts.Actor),
-				ExternalTeamID:     strings.TrimSpace(teamID),
-				ExternalSpaceID:    strings.TrimSpace(spaceID),
-				ExternalSpaceName:  strings.TrimSpace(spaceName),
-				ExternalFolderID:   strings.TrimSpace(folderID),
-				ExternalFolderName: strings.TrimSpace(folderName),
-				ExternalListID:     normListID,
-				ExternalListName:   strings.TrimSpace(listName),
-				SyncDirection:      normDir,
-				OnlyAssignedToMe:   onlyMine,
-				IncludeClosed:      includeClosed,
-				StatusMapping:      mapping,
-				Enabled:            !disabled,
+				Workspace:           ws,
+				Project:             proj,
+				Connection:          strings.TrimSpace(connectionRef),
+				Provider:            clickupProviderSlug,
+				ScopeKind:           scopeKind,
+				Actor:               strings.TrimSpace(h.opts.Actor),
+				ExternalTeamID:      strings.TrimSpace(teamID),
+				ExternalSpaceID:     strings.TrimSpace(spaceID),
+				ExternalSpaceName:   strings.TrimSpace(spaceName),
+				ExternalFolderID:    normFolderID,
+				ExternalFolderName:  strings.TrimSpace(folderName),
+				ExternalListID:      normListID,
+				ExternalListName:    strings.TrimSpace(listName),
+				SyncDirection:       normDir,
+				OnlyAssignedToMe:    onlyMine,
+				IncludeClosed:       includeClosed,
+				AutoArchiveUpstream: autoArchivePtr,
+				StatusMapping:       mapping,
+				Enabled:             !disabled,
 			})
 			if err != nil {
 				return err
@@ -464,13 +488,15 @@ func (h *integrationHandler) newClickUpBindCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&projectRef, "project", "", "Target Flowsk logical project key, slug, or UUID (defaults to -p / cwd binding)")
-	cmd.Flags().StringVar(&listID, "list", "", "Required upstream ClickUp List ID")
+	cmd.Flags().StringVar(&listID, "list", "", "Upstream ClickUp List ID (required unless --folder is provided)")
 	cmd.Flags().StringVar(&listName, "list-name", "", "Optional cached ClickUp List display name")
 	cmd.Flags().StringVar(&teamID, "team", "", "Optional upstream ClickUp team/workspace ID")
 	cmd.Flags().StringVar(&spaceID, "space", "", "Optional upstream ClickUp Space ID")
 	cmd.Flags().StringVar(&spaceName, "space-name", "", "Optional cached ClickUp Space display name")
-	cmd.Flags().StringVar(&folderID, "folder", "", "Optional upstream ClickUp Folder ID")
+	cmd.Flags().StringVar(&folderID, "folder", "", "Upstream ClickUp Folder ID (auto-tracks all Sprints/Lists when --list is omitted or --all-lists is set)")
 	cmd.Flags().StringVar(&folderName, "folder-name", "", "Optional cached ClickUp Folder display name")
+	cmd.Flags().BoolVar(&allLists, "all-lists", false, "Bind all current and future lists/sprints inside --folder")
+	cmd.Flags().BoolVar(&autoArchive, "auto-archive", true, "Automatically archive synced Flowsk tasks when their ClickUp list or task is archived")
 	cmd.Flags().StringVar(&direction, "direction", "two_way_status", "Sync direction mode: two_way_status or pull_only")
 	cmd.Flags().BoolVar(&onlyMine, "mine", false, "Import only ClickUp tasks assigned to the authenticated user")
 	cmd.Flags().BoolVar(&includeClosed, "include-closed", false, "Include closed/completed ClickUp tasks during pulls")
@@ -484,13 +510,14 @@ func (h *integrationHandler) newClickUpUnbindCommand() *cobra.Command {
 	var (
 		projectRef string
 		listID     string
+		folderID   string
 		bindingID  string
 	)
 
 	cmd := &cobra.Command{
 		Use:     "unbind",
 		Aliases: []string{"rm", "remove"},
-		Short:   "Detach a Flowsk project from a bound ClickUp List",
+		Short:   "Detach a Flowsk project from a bound ClickUp List or Folder",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -498,9 +525,10 @@ func (h *integrationHandler) newClickUpUnbindCommand() *cobra.Command {
 				return fmt.Errorf("integration clickup unbind context canceled: %w", err)
 			}
 			normListID := strings.TrimSpace(listID)
+			normFolderID := strings.TrimSpace(folderID)
 			normBindingID := strings.TrimSpace(bindingID)
-			if normListID == "" && normBindingID == "" {
-				return errors.New("pass either --list or --binding-id")
+			if normListID == "" && normFolderID == "" && normBindingID == "" {
+				return errors.New("pass one of --list, --folder, or --binding-id")
 			}
 			if cmd.Flags().Changed("binding-id") || normBindingID != "" {
 				if err := validateIntegrationBindingUUID(normBindingID); err != nil {
@@ -521,12 +549,13 @@ func (h *integrationHandler) newClickUpUnbindCommand() *cobra.Command {
 				}
 			}
 			res, err := h.client.Unbind(ctx, IntegrationUnbindInput{
-				Workspace:      ws,
-				Project:        proj,
-				Provider:       clickupProviderSlug,
-				ExternalListID: normListID,
-				BindingID:      normBindingID,
-				Actor:          strings.TrimSpace(h.opts.Actor),
+				Workspace:        ws,
+				Project:          proj,
+				Provider:         clickupProviderSlug,
+				ExternalListID:   normListID,
+				ExternalFolderID: normFolderID,
+				BindingID:        normBindingID,
+				Actor:            strings.TrimSpace(h.opts.Actor),
 			})
 			if err != nil {
 				return err
@@ -535,8 +564,9 @@ func (h *integrationHandler) newClickUpUnbindCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&projectRef, "project", "", "Target Flowsk logical project key, slug, or UUID when unbinding by --list")
+	cmd.Flags().StringVar(&projectRef, "project", "", "Target Flowsk logical project key, slug, or UUID when unbinding by --list or --folder")
 	cmd.Flags().StringVar(&listID, "list", "", "Bound ClickUp List ID to detach")
+	cmd.Flags().StringVar(&folderID, "folder", "", "Bound ClickUp Folder ID to detach")
 	cmd.Flags().StringVar(&bindingID, "binding-id", "", "Explicit project binding UUID to remove")
 	return cmd
 }

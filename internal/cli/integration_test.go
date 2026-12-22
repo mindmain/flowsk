@@ -567,7 +567,7 @@ func TestIntegrationClickUpBindUnbindDiscoverStatusSync(t *testing.T) {
 
 	if stdout, _, err := execIntegrationCLI(t, deps, "", "integration", "clickup", "status", "--format", "compact"); err != nil {
 		t.Fatalf("status cmd failed: %v", err)
-	} else if !strings.Contains(stdout, "integration_status provider=clickup configured=true") || !strings.Contains(stdout, "list=lst_42") {
+	} else if !strings.Contains(stdout, "integration_status provider=clickup configured=true") || !strings.Contains(stdout, "scope=list target=lst_42") {
 		t.Fatalf("unexpected compact status output: %s", stdout)
 	}
 
@@ -684,5 +684,18 @@ func TestIntegrationClickUpMultiConnectionAndSyncRepliesCLI(t *testing.T) {
 		t.Fatalf("delete failed: %v", err)
 	} else if gotDel.Connection != "conn-2" || !strings.Contains(stdout, "deleted=true") {
 		t.Fatalf("unexpected delete result: in=%+v out=%q", gotDel, stdout)
+	}
+
+	if _, _, err := execIntegrationCLI(t, deps, "", "integration", "clickup", "bind", "--project", "CORE", "--folder", "fld_901", "--folder-name", "Sprints"); err != nil {
+		t.Fatalf("bind --folder failed: %v", err)
+	}
+	if gotBind.ScopeKind != "folder" || gotBind.ExternalFolderID != "fld_901" || gotBind.ExternalListID != "" || gotBind.AutoArchiveUpstream == nil || !*gotBind.AutoArchiveUpstream {
+		t.Fatalf("unexpected folder bind input: %+v", gotBind)
+	}
+	if _, _, err := execIntegrationCLI(t, deps, "", "integration", "clickup", "bind", "--project", "CORE", "--folder", "fld_901", "--auto-archive=false"); err != nil {
+		t.Fatalf("bind --folder --auto-archive=false failed: %v", err)
+	}
+	if gotBind.AutoArchiveUpstream == nil || *gotBind.AutoArchiveUpstream {
+		t.Fatalf("expected AutoArchiveUpstream=false, got %+v", gotBind)
 	}
 }

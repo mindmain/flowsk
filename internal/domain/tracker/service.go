@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -105,7 +106,7 @@ type DiscoverHierarchyInput struct {
 	TeamID string
 }
 
-// UpsertProjectBindingInput creates or updates a Flowsk project to external list binding.
+// UpsertProjectBindingInput creates or updates a Flowsk project to external list or folder binding.
 type UpsertProjectBindingInput struct {
 	// WorkspaceID is the mandatory tenant boundary.
 	WorkspaceID uuid.UUID
@@ -117,17 +118,19 @@ type UpsertProjectBindingInput struct {
 	ProjectID uuid.UUID
 	// Provider identifies the external tracker backend.
 	Provider ProviderKind
+	// ScopeKind selects single-list binding or folder auto-tracking across all lists/sprints.
+	ScopeKind BindingScope
 	// ExternalTeamID identifies the upstream team/workspace.
 	ExternalTeamID string
 	// ExternalSpaceID identifies the upstream space.
 	ExternalSpaceID string
 	// ExternalSpaceName caches the upstream space display name.
 	ExternalSpaceName string
-	// ExternalFolderID optionally identifies the upstream folder.
+	// ExternalFolderID identifies the upstream folder (required for folder scope; optional for list scope).
 	ExternalFolderID string
 	// ExternalFolderName caches the upstream folder display name.
 	ExternalFolderName string
-	// ExternalListID identifies the upstream list synchronized with ProjectID.
+	// ExternalListID identifies the upstream list synchronized with ProjectID (required for list scope).
 	ExternalListID string
 	// ExternalListName caches the upstream list display name.
 	ExternalListName string
@@ -137,6 +140,8 @@ type UpsertProjectBindingInput struct {
 	OnlyAssignedToMe bool
 	// IncludeClosed includes closed upstream tasks in sync queries.
 	IncludeClosed bool
+	// AutoArchiveUpstream optionally overrides upstream auto-archive reconciliation (defaults to true for folder bindings, false for legacy list bindings).
+	AutoArchiveUpstream *bool
 	// StatusMapping supplies explicit upstream<->Flowsk status translations.
 	StatusMapping StatusMapping
 	// Enabled toggles active synchronization on this binding.
@@ -981,8 +986,26 @@ func (s *ServiceImpl) UpsertProjectBinding(ctx context.Context, in UpsertProject
 			Description: "provider must be one of: clickup",
 		})
 	}
+	bindingScope, scErr := ParseBindingScope(string(in.ScopeKind))
+	if scErr != nil {
+		violations = append(violations, errs.FieldViolation{
+			Field:       "scope_kind",
+			Description: "scope_kind must be list or folder",
+		})
+	}
+	folderID := strings.TrimSpace(in.ExternalFolderID)
 	listID := strings.TrimSpace(in.ExternalListID)
-	if listID == "" {
+	listName := strings.TrimSpace(in.ExternalListName)
+	if bindingScope == BindingScopeFolder {
+		if folderID == "" {
+			violations = append(violations, errs.FieldViolation{
+				Field:       "external_folder_id",
+				Description: "external_folder_id must not be empty for folder bindings",
+			})
+		}
+		listID = ""
+		listName = ""
+	} else if listID == "" {
 		violations = append(violations, errs.FieldViolation{
 			Field:       "external_list_id",
 			Description: "external_list_id must not be empty",
@@ -1046,12 +1069,33 @@ func (s *ServiceImpl) UpsertProjectBinding(ctx context.Context, in UpsertProject
 			}
 			existing = loaded
 			hasExisting = true
+		} else if bindingScope == BindingScopeFolder {
+			if loaded, gErr := scopedRepo.GetBindingByUniqueFolder(txCtx, caller.WorkspaceID, in.ProjectID, prov, folderID); gErr == nil {
+				existing = loaded
+				hasExisting = true
+			} else if !errors.Is(gErr, errs.ErrNotFound) {
+				return gErr
+			}
 		} else if loaded, gErr := scopedRepo.GetBindingByUniqueList(txCtx, caller.WorkspaceID, in.ProjectID, prov, listID); gErr == nil {
 			existing = loaded
 			hasExisting = true
 		} else if !errors.Is(gErr, errs.ErrNotFound) {
 			return gErr
 		}
+
+		resolveAutoArchive := func() bool {
+			if in.AutoArchiveUpstream != nil {
+				return *in.AutoArchiveUpstream
+			}
+			if hasExisting {
+				if existing.ScopeKind != bindingScope && bindingScope == BindingScopeFolder {
+					return true
+				}
+				return existing.AutoArchiveUpstream
+			}
+			return bindingScope == BindingScopeFolder
+		}
+		autoArchive := resolveAutoArchive()
 
 		if hasExisting {
 			oldBytes, mErr := marshalJSON(op, existing)
@@ -1062,24 +1106,29 @@ func (s *ServiceImpl) UpsertProjectBinding(ctx context.Context, in UpsertProject
 			if in.ConnectionID != nil && *in.ConnectionID != uuid.Nil {
 				next.ConnectionID = conn.ID
 			}
+			next.ScopeKind = bindingScope
 			next.ExternalTeamID = strings.TrimSpace(in.ExternalTeamID)
 			next.ExternalSpaceID = strings.TrimSpace(in.ExternalSpaceID)
 			next.ExternalSpaceName = strings.TrimSpace(in.ExternalSpaceName)
-			next.ExternalFolderID = strings.TrimSpace(in.ExternalFolderID)
+			next.ExternalFolderID = folderID
 			next.ExternalFolderName = strings.TrimSpace(in.ExternalFolderName)
 			next.ExternalListID = listID
-			next.ExternalListName = strings.TrimSpace(in.ExternalListName)
+			next.ExternalListName = listName
 			next.SyncDirection = dir
 			next.OnlyAssignedToMe = in.OnlyAssignedToMe
 			next.IncludeClosed = in.IncludeClosed
+			next.AutoArchiveUpstream = autoArchive
 			next.StatusMapping = in.StatusMapping.Clone()
 			next.Enabled = in.Enabled
 			next.UpdatedAt = now
 			if next.ConnectionID != existing.ConnectionID ||
+				next.ScopeKind != existing.ScopeKind ||
 				next.ExternalListID != existing.ExternalListID ||
+				next.ExternalFolderID != existing.ExternalFolderID ||
 				(existing.OnlyAssignedToMe && !in.OnlyAssignedToMe) ||
 				(!existing.IncludeClosed && in.IncludeClosed) {
 				next.LastCursorMS = 0
+				next.SyncState = BindingSyncState{}
 			}
 
 			if uErr := scopedRepo.UpdateBinding(txCtx, next); uErr != nil {
@@ -1109,26 +1158,28 @@ func (s *ServiceImpl) UpsertProjectBinding(ctx context.Context, in UpsertProject
 		}
 
 		created := ProjectBinding{
-			ID:                 newUUID(),
-			WorkspaceID:        caller.WorkspaceID,
-			ProjectID:          in.ProjectID,
-			ConnectionID:       conn.ID,
-			Provider:           prov,
-			ExternalTeamID:     strings.TrimSpace(in.ExternalTeamID),
-			ExternalSpaceID:    strings.TrimSpace(in.ExternalSpaceID),
-			ExternalSpaceName:  strings.TrimSpace(in.ExternalSpaceName),
-			ExternalFolderID:   strings.TrimSpace(in.ExternalFolderID),
-			ExternalFolderName: strings.TrimSpace(in.ExternalFolderName),
-			ExternalListID:     listID,
-			ExternalListName:   strings.TrimSpace(in.ExternalListName),
-			SyncDirection:      dir,
-			OnlyAssignedToMe:   in.OnlyAssignedToMe,
-			IncludeClosed:      in.IncludeClosed,
-			StatusMapping:      in.StatusMapping.Clone(),
-			LastSyncStatus:     SyncStatusIdle,
-			Enabled:            in.Enabled,
-			CreatedAt:          now,
-			UpdatedAt:          now,
+			ID:                  newUUID(),
+			WorkspaceID:         caller.WorkspaceID,
+			ProjectID:           in.ProjectID,
+			ConnectionID:        conn.ID,
+			Provider:            prov,
+			ScopeKind:           bindingScope,
+			ExternalTeamID:      strings.TrimSpace(in.ExternalTeamID),
+			ExternalSpaceID:     strings.TrimSpace(in.ExternalSpaceID),
+			ExternalSpaceName:   strings.TrimSpace(in.ExternalSpaceName),
+			ExternalFolderID:    folderID,
+			ExternalFolderName:  strings.TrimSpace(in.ExternalFolderName),
+			ExternalListID:      listID,
+			ExternalListName:    listName,
+			SyncDirection:       dir,
+			OnlyAssignedToMe:    in.OnlyAssignedToMe,
+			IncludeClosed:       in.IncludeClosed,
+			AutoArchiveUpstream: autoArchive,
+			StatusMapping:       in.StatusMapping.Clone(),
+			LastSyncStatus:      SyncStatusIdle,
+			Enabled:             in.Enabled,
+			CreatedAt:           now,
+			UpdatedAt:           now,
 		}
 		if cErr := scopedRepo.CreateBinding(txCtx, created); cErr != nil {
 			return cErr
@@ -1314,6 +1365,7 @@ func (s *ServiceImpl) TriggerSync(ctx context.Context, in TriggerSyncInput) (Tri
 		agg.Skipped += runSum.Skipped
 		agg.Errors += runSum.Errors
 		agg.QuestionRepliesSynced += runSum.QuestionRepliesSynced
+		agg.Archived += runSum.Archived
 		for _, item := range runSum.Items {
 			if len(agg.Items) < maxSummaryItems {
 				agg.Items = append(agg.Items, item)
@@ -1387,14 +1439,16 @@ func (s *ServiceImpl) syncBinding(
 			summary.Items = append(summary.Items, item)
 		}
 	}
-	persistSyncState := func(cursorMS int64, st SyncStatus, runSum *SyncRunSummary, errStr string) {
+	nextState := binding.SyncState.Clone()
+	ensureBindingSyncStateMaps(&nextState)
+	persistSyncState := func(cursorMS int64, stState BindingSyncState, st SyncStatus, runSum *SyncRunSummary, errStr string) {
 		if dryRun {
 			return
 		}
 		completed := time.Now().UTC()
 		_ = s.txMgr.WithNoAuditTransaction(context.WithoutCancel(ctx), func(txCtx context.Context, scope tx.Scope) error {
 			_, uErr := s.repo.WithScope(scope).UpdateBindingSyncState(
-				txCtx, caller.WorkspaceID, binding.ID, cursorMS, &completed, st, runSum, errStr,
+				txCtx, caller.WorkspaceID, binding.ID, cursorMS, stState, &completed, st, runSum, errStr,
 			)
 			return uErr
 		})
@@ -1404,19 +1458,42 @@ func (s *ServiceImpl) syncBinding(
 	// show misleading "active AI agent working" pulses on every synced ClickUp item.
 	syncCtx := authctx.WithSuppressTaskSignal(ctx)
 
-	listMeta, err := client.GetList(ctx, creds, binding.ExternalListID)
+	scope := binding.ScopeKind
+	if !scope.IsValid() {
+		scope = BindingScopeList
+	}
+
+	activeLists, archivedLists, err := resolveBindingTargetLists(ctx, client, creds, binding, scope)
 	if err != nil {
 		cleanErr := sanitizeErrorMessage(err, conn.APIToken)
-		persistSyncState(binding.LastCursorMS, SyncStatusError, nil, cleanErr)
+		persistSyncState(binding.LastCursorMS, binding.SyncState, SyncStatusError, nil, cleanErr)
 		return SyncRunSummary{}, err
+	}
+	statusesByListID := make(map[string][]ExternalStatusOption, len(activeLists)+len(archivedLists))
+	var fallbackStatuses []ExternalStatusOption
+	for _, lst := range activeLists {
+		if len(lst.Statuses) > 0 {
+			statusesByListID[lst.ID] = lst.Statuses
+			if len(fallbackStatuses) == 0 {
+				fallbackStatuses = lst.Statuses
+			}
+		}
+	}
+	for _, lst := range archivedLists {
+		if len(lst.Statuses) > 0 {
+			statusesByListID[lst.ID] = lst.Statuses
+			if len(fallbackStatuses) == 0 {
+				fallbackStatuses = lst.Statuses
+			}
+		}
 	}
 
 	var assignees []string
-	if binding.OnlyAssignedToMe {
+	if binding.OnlyAssignedToMe && len(activeLists) > 0 {
 		extUser, _, uErr := client.VerifyCredentials(ctx, creds)
 		if uErr != nil {
 			cleanErr := sanitizeErrorMessage(uErr, conn.APIToken)
-			persistSyncState(binding.LastCursorMS, SyncStatusError, nil, cleanErr)
+			persistSyncState(binding.LastCursorMS, binding.SyncState, SyncStatusError, nil, cleanErr)
 			return SyncRunSummary{}, uErr
 		}
 		if extUser.ID != "" {
@@ -1424,198 +1501,301 @@ func (s *ServiceImpl) syncBinding(
 		}
 	}
 
-	var dateUpdatedGT int64
-	if binding.LastCursorMS > 0 {
-		if binding.LastCursorMS > cursorOverlapSkewMS {
-			dateUpdatedGT = binding.LastCursorMS - cursorOverlapSkewMS
-		} else {
-			dateUpdatedGT = 1
-		}
-	}
-
-	fetchedTasks, err := client.ListTasks(ctx, creds, ListTasksOptions{
-		ListID:        binding.ExternalListID,
-		IncludeClosed: binding.IncludeClosed,
-		Subtasks:      true,
-		DateUpdatedGT: dateUpdatedGT,
-		Assignees:     assignees,
-	})
-	if err != nil {
-		cleanErr := sanitizeErrorMessage(err, conn.APIToken)
-		persistSyncState(binding.LastCursorMS, SyncStatusError, nil, cleanErr)
-		return SyncRunSummary{}, err
-	}
-	summary.Fetched = int32(len(fetchedTasks))
-
 	maxCursorMS := binding.LastCursorMS
 	hadPullError := false
 	now := time.Now().UTC()
-	fetchedByExtID := make(map[string]ExternalTask, len(fetchedTasks))
+	fetchedByExtID := make(map[string]ExternalTask)
+	observedActiveExtIDs := make(map[string]struct{})
+	activeSet := make(map[string]struct{}, len(activeLists))
 	deferredToPush := make(map[uuid.UUID]struct{})
 	updatedInPull := make(map[uuid.UUID]struct{})
 	skippedInPull := make(map[uuid.UUID]struct{})
+	archivedInPull := make(map[uuid.UUID]struct{})
 
-	// 1. PULL PHASE (Upstream -> Flowsk)
-	for _, cuTask := range fetchedTasks {
-		extID := formatFlowskExternalID(binding.Provider, cuTask.ID)
-		if extID == "" {
-			continue
+	// 1. PULL PHASE (Upstream -> Flowsk across all resolved active lists/sprints)
+	for _, lst := range activeLists {
+		activeSet[lst.ID] = struct{}{}
+		listCursor := nextState.ListCursors[lst.ID]
+		if scope == BindingScopeList && listCursor == 0 && len(binding.SyncState.ListCursors) == 0 && binding.LastCursorMS > 0 {
+			listCursor = binding.LastCursorMS
 		}
-		fetchedByExtID[extID] = cuTask
-		advanceCursor := func() {
-			if !cuTask.UpdatedAt.IsZero() && cuTask.UpdatedAt.UnixMilli() > maxCursorMS {
-				maxCursorMS = cuTask.UpdatedAt.UnixMilli()
+		dateUpdatedGT := computeCursorGT(listCursor)
+
+		fetchedTasks, lErr := client.ListTasks(ctx, creds, ListTasksOptions{
+			ListID:        lst.ID,
+			IncludeClosed: binding.IncludeClosed,
+			Subtasks:      true,
+			DateUpdatedGT: dateUpdatedGT,
+			Assignees:     assignees,
+			Archived:      false,
+		})
+		if lErr != nil {
+			cleanErr := sanitizeErrorMessage(lErr, conn.APIToken)
+			persistSyncState(binding.LastCursorMS, binding.SyncState, SyncStatusError, nil, cleanErr)
+			return SyncRunSummary{}, lErr
+		}
+		summary.Fetched += int32(len(fetchedTasks))
+
+		listStatuses := statusesByListID[lst.ID]
+		if len(listStatuses) == 0 {
+			listStatuses = fallbackStatuses
+		}
+		listMaxCursor := listCursor
+		listHadError := false
+
+		for _, cuTask := range fetchedTasks {
+			extID := formatFlowskExternalID(binding.Provider, cuTask.ID)
+			if extID == "" {
+				continue
 			}
-		}
+			fetchedByExtID[extID] = cuTask
+			observedActiveExtIDs[extID] = struct{}{}
+			nextState.TaskLists[extID] = lst.ID
+			advanceCursor := func() {
+				if !cuTask.UpdatedAt.IsZero() {
+					ms := cuTask.UpdatedAt.UnixMilli()
+					if ms > maxCursorMS {
+						maxCursorMS = ms
+					}
+					if ms > listMaxCursor {
+						listMaxCursor = ms
+					}
+				}
+			}
 
-		mappedPullStatus := ResolvePullStatus(binding.StatusMapping, cuTask.StatusName, cuTask.StatusType)
-		contentHash := ComputeContentHash(cuTask.Name, cuTask.Description)
-		var cuUpdatedPtr *time.Time
-		if !cuTask.UpdatedAt.IsZero() {
-			t := cuTask.UpdatedAt.UTC()
-			cuUpdatedPtr = &t
-		}
+			mappedPullStatus := ResolvePullStatus(binding.StatusMapping, cuTask.StatusName, cuTask.StatusType)
+			contentHash := ComputeContentHash(cuTask.Name, cuTask.Description)
+			var cuUpdatedPtr *time.Time
+			if !cuTask.UpdatedAt.IsZero() {
+				t := cuTask.UpdatedAt.UTC()
+				cuUpdatedPtr = &t
+			}
 
-		existing, gErr := s.taskSvc.GetTaskByExternalID(syncCtx, caller.WorkspaceID, binding.ProjectID, extID)
-		if errors.Is(gErr, errs.ErrNotFound) {
-			if dryRun {
+			existing, gErr := s.taskSvc.GetTaskByExternalID(syncCtx, caller.WorkspaceID, binding.ProjectID, extID)
+			if errors.Is(gErr, errs.ErrNotFound) {
+				if dryRun {
+					summary.Created++
+					appendItem(SyncItemOutcome{
+						ExternalID:  extID,
+						ExternalURL: cuTask.URL,
+						Title:       cuTask.Name,
+						Action:      "created",
+						Reason:      fmt.Sprintf("would import as %s", mappedPullStatus),
+					})
+					continue
+				}
+
+				created, cErr := s.taskSvc.CreateTask(syncCtx, task.CreateTaskInput{
+					WorkspaceID:             caller.WorkspaceID,
+					ProjectID:               binding.ProjectID,
+					ExternalID:              extID,
+					ExternalProvider:        string(binding.Provider),
+					ExternalURL:             cuTask.URL,
+					ExternalStatus:          cuTask.StatusName,
+					ExternalUpdatedAt:       cuUpdatedPtr,
+					LastSyncedAt:            &now,
+					ExternalContentHash:     contentHash,
+					ExternalUpstreamDrifted: false,
+					Kind:                    task.KindFeature,
+					Title:                   truncateRunes(cuTask.Name, maxImportedTitleRunes),
+					Description:             truncateRunes(cuTask.Description, maxImportedDescRunes),
+					Status:                  mappedPullStatus,
+					Priority:                task.Priority(cuTask.Priority),
+					Tags:                    sanitizeImportedTags(cuTask.Tags),
+				})
+				if cErr != nil {
+					hadPullError = true
+					listHadError = true
+					summary.Errors++
+					appendItem(SyncItemOutcome{
+						ExternalID: extID,
+						Title:      cuTask.Name,
+						Action:     "error",
+						Reason:     sanitizeErrorMessage(cErr, conn.APIToken),
+					})
+					continue
+				}
+				updatedInPull[created.ID] = struct{}{}
+				if _, sErr := s.taskSvc.SyncTaskExternalMetadata(syncCtx, task.SyncTaskExternalMetadataInput{
+					WorkspaceID:  caller.WorkspaceID,
+					TaskID:       created.ID,
+					LastSyncedAt: nil,
+				}); sErr != nil {
+					hadPullError = true
+					listHadError = true
+					summary.Errors++
+					appendItem(SyncItemOutcome{
+						TaskKey:     created.Key,
+						ExternalID:  extID,
+						ExternalURL: cuTask.URL,
+						Title:       created.Title,
+						Action:      "error",
+						Reason:      sanitizeErrorMessage(sErr, conn.APIToken),
+					})
+					continue
+				}
 				summary.Created++
-				appendItem(SyncItemOutcome{
-					ExternalID:  extID,
-					ExternalURL: cuTask.URL,
-					Title:       cuTask.Name,
-					Action:      "created",
-					Reason:      fmt.Sprintf("would import as %s", mappedPullStatus),
-				})
-				continue
-			}
-
-			created, cErr := s.taskSvc.CreateTask(syncCtx, task.CreateTaskInput{
-				WorkspaceID:             caller.WorkspaceID,
-				ProjectID:               binding.ProjectID,
-				ExternalID:              extID,
-				ExternalProvider:        string(binding.Provider),
-				ExternalURL:             cuTask.URL,
-				ExternalStatus:          cuTask.StatusName,
-				ExternalUpdatedAt:       cuUpdatedPtr,
-				LastSyncedAt:            &now,
-				ExternalContentHash:     contentHash,
-				ExternalUpstreamDrifted: false,
-				Kind:                    task.KindFeature,
-				Title:                   truncateRunes(cuTask.Name, maxImportedTitleRunes),
-				Description:             truncateRunes(cuTask.Description, maxImportedDescRunes),
-				Status:                  mappedPullStatus,
-				Priority:                task.Priority(cuTask.Priority),
-				Tags:                    sanitizeImportedTags(cuTask.Tags),
-			})
-			if cErr != nil {
-				hadPullError = true
-				summary.Errors++
-				appendItem(SyncItemOutcome{
-					ExternalID: extID,
-					Title:      cuTask.Name,
-					Action:     "error",
-					Reason:     sanitizeErrorMessage(cErr, conn.APIToken),
-				})
-				continue
-			}
-			updatedInPull[created.ID] = struct{}{}
-			if _, sErr := s.taskSvc.SyncTaskExternalMetadata(syncCtx, task.SyncTaskExternalMetadataInput{
-				WorkspaceID:  caller.WorkspaceID,
-				TaskID:       created.ID,
-				LastSyncedAt: nil,
-			}); sErr != nil {
-				hadPullError = true
-				summary.Errors++
 				appendItem(SyncItemOutcome{
 					TaskKey:     created.Key,
 					ExternalID:  extID,
 					ExternalURL: cuTask.URL,
 					Title:       created.Title,
-					Action:      "error",
-					Reason:      sanitizeErrorMessage(sErr, conn.APIToken),
-				})
-				continue
-			}
-			summary.Created++
-			appendItem(SyncItemOutcome{
-				TaskKey:     created.Key,
-				ExternalID:  extID,
-				ExternalURL: cuTask.URL,
-				Title:       created.Title,
-				Action:      "created",
-			})
-			advanceCursor()
-			continue
-		} else if gErr != nil {
-			hadPullError = true
-			summary.Errors++
-			appendItem(SyncItemOutcome{
-				ExternalID: extID,
-				Title:      cuTask.Name,
-				Action:     "error",
-				Reason:     sanitizeErrorMessage(gErr, conn.APIToken),
-			})
-			continue
-		}
-
-		// Task already exists in Flowsk: NEVER overwrite local Description or .md docs!
-		driftedNow := existing.ExternalContentHash != "" && contentHash != existing.ExternalContentHash
-		hashChanged := existing.ExternalContentHash != contentHash
-		urlChanged := cuTask.URL != "" && cuTask.URL != existing.ExternalURL
-
-		// Resolve expected Flowsk status using the cached upstream status's own category.
-		oldStatusType := lookupStatusType(listMeta.Statuses, existing.ExternalStatus)
-		expectedFromLastExt := ResolvePullStatus(binding.StatusMapping, existing.ExternalStatus, oldStatusType)
-		upstreamStatusChanged := !strings.EqualFold(strings.TrimSpace(cuTask.StatusName), strings.TrimSpace(existing.ExternalStatus))
-		localDiverged := existing.ExternalStatus != "" && existing.Status != expectedFromLastExt
-
-		// Determine if local Flowsk transition should take precedence over ClickUp in two_way_status mode.
-		localStatusModified := false
-		if binding.SyncDirection == SyncDirectionTwoWayStatus && localDiverged {
-			if !upstreamStatusChanged {
-				localStatusModified = true
-				deferredToPush[existing.ID] = struct{}{}
-			} else {
-				localNotOlderThanUpstream := !existing.UpdatedAt.Before(cuTask.UpdatedAt)
-				localChangedAtOrAfterSync := existing.LastSyncedAt == nil || !existing.UpdatedAt.Before(*existing.LastSyncedAt)
-				if localNotOlderThanUpstream && localChangedAtOrAfterSync {
-					localStatusModified = true
-					deferredToPush[existing.ID] = struct{}{}
-				}
-			}
-		}
-
-		upstreamNewerStatus := !localStatusModified &&
-			(!localDiverged || upstreamStatusChanged) &&
-			mappedPullStatus != existing.Status &&
-			(existing.ExternalUpdatedAt == nil || upstreamStatusChanged || cuTask.UpdatedAt.After(*existing.ExternalUpdatedAt))
-
-		// Guard leased tasks safely against pull-phase mutations held by another actor.
-		if existing.ActiveLease != nil && existing.ActiveLease.ExpiresAt.After(now) && existing.ActiveLease.HolderActorID != caller.ActorID {
-			if driftedNow || upstreamNewerStatus {
-				skippedInPull[existing.ID] = struct{}{}
-				summary.Skipped++
-				appendItem(SyncItemOutcome{
-					TaskKey:     existing.Key,
-					ExternalID:  extID,
-					ExternalURL: cuTask.URL,
-					Title:       existing.Title,
-					Action:      "skipped",
-					Reason:      fmt.Sprintf("active claim lease held by %s", existing.ActiveLease.HolderHandle),
+					Action:      "created",
 				})
 				advanceCursor()
 				continue
+			} else if gErr != nil {
+				hadPullError = true
+				listHadError = true
+				summary.Errors++
+				appendItem(SyncItemOutcome{
+					ExternalID: extID,
+					Title:      cuTask.Name,
+					Action:     "error",
+					Reason:     sanitizeErrorMessage(gErr, conn.APIToken),
+				})
+				continue
 			}
-		}
 
-		if !driftedNow && !hashChanged && !urlChanged && !upstreamNewerStatus {
-			advanceCursor()
-			continue
-		}
+			// Task already exists in Flowsk: NEVER overwrite local Description or .md docs!
+			driftedNow := existing.ExternalContentHash != "" && contentHash != existing.ExternalContentHash
+			hashChanged := existing.ExternalContentHash != contentHash
+			urlChanged := cuTask.URL != "" && cuTask.URL != existing.ExternalURL
 
-		if dryRun {
+			// Resolve expected Flowsk status using the cached upstream status's own category.
+			oldStatusType := lookupStatusType(listStatuses, existing.ExternalStatus)
+			expectedFromLastExt := ResolvePullStatus(binding.StatusMapping, existing.ExternalStatus, oldStatusType)
+			upstreamStatusChanged := !strings.EqualFold(strings.TrimSpace(cuTask.StatusName), strings.TrimSpace(existing.ExternalStatus))
+			localDiverged := existing.ExternalStatus != "" && existing.Status != expectedFromLastExt
+			unarchiveRecovery := existing.Status == task.StatusArchived && mappedPullStatus != task.StatusArchived
+
+			// Determine if local Flowsk transition should take precedence over ClickUp in two_way_status mode.
+			localStatusModified := false
+			if !unarchiveRecovery && binding.SyncDirection == SyncDirectionTwoWayStatus && localDiverged {
+				if !upstreamStatusChanged {
+					localStatusModified = true
+					deferredToPush[existing.ID] = struct{}{}
+				} else {
+					localNotOlderThanUpstream := !existing.UpdatedAt.Before(cuTask.UpdatedAt)
+					localChangedAtOrAfterSync := existing.LastSyncedAt == nil || !existing.UpdatedAt.Before(*existing.LastSyncedAt)
+					if localNotOlderThanUpstream && localChangedAtOrAfterSync {
+						localStatusModified = true
+						deferredToPush[existing.ID] = struct{}{}
+					}
+				}
+			}
+
+			upstreamNewerStatus := unarchiveRecovery ||
+				(!localStatusModified &&
+					(!localDiverged || upstreamStatusChanged) &&
+					mappedPullStatus != existing.Status &&
+					(existing.ExternalUpdatedAt == nil || upstreamStatusChanged || cuTask.UpdatedAt.After(*existing.ExternalUpdatedAt)))
+
+			// Guard leased tasks safely against pull-phase mutations held by another actor.
+			if existing.ActiveLease != nil && existing.ActiveLease.ExpiresAt.After(now) && existing.ActiveLease.HolderActorID != caller.ActorID {
+				if driftedNow || upstreamNewerStatus {
+					skippedInPull[existing.ID] = struct{}{}
+					summary.Skipped++
+					appendItem(SyncItemOutcome{
+						TaskKey:     existing.Key,
+						ExternalID:  extID,
+						ExternalURL: cuTask.URL,
+						Title:       existing.Title,
+						Action:      "skipped",
+						Reason:      fmt.Sprintf("active claim lease held by %s", existing.ActiveLease.HolderHandle),
+					})
+					advanceCursor()
+					continue
+				}
+			}
+
+			if !driftedNow && !hashChanged && !urlChanged && !upstreamNewerStatus {
+				advanceCursor()
+				continue
+			}
+
+			if dryRun {
+				if driftedNow {
+					summary.Drifted++
+					appendItem(SyncItemOutcome{
+						TaskKey:     existing.Key,
+						ExternalID:  extID,
+						ExternalURL: cuTask.URL,
+						Title:       existing.Title,
+						Action:      "drifted",
+						Reason:      "upstream title or description changed while local specs remain preserved",
+					})
+				}
+				if upstreamNewerStatus {
+					if existing.UnresolvedBlockerCount > 0 && (mappedPullStatus == task.StatusInProgress || mappedPullStatus == task.StatusDone) {
+						skippedInPull[existing.ID] = struct{}{}
+						summary.Skipped++
+						appendItem(SyncItemOutcome{
+							TaskKey:     existing.Key,
+							ExternalID:  extID,
+							ExternalURL: cuTask.URL,
+							Title:       existing.Title,
+							Action:      "skipped",
+							Reason:      "task has unresolved upstream Flowsk blockers",
+						})
+					} else {
+						updatedInPull[existing.ID] = struct{}{}
+						summary.Updated++
+						appendItem(SyncItemOutcome{
+							TaskKey:     existing.Key,
+							ExternalID:  extID,
+							ExternalURL: cuTask.URL,
+							Title:       existing.Title,
+							Action:      "updated",
+							Reason:      fmt.Sprintf("would transition status %s -> %s", existing.Status, mappedPullStatus),
+						})
+					}
+				}
+				continue
+			}
+
 			if driftedNow {
+				driftTrue := true
+				syncMetaIn := task.SyncTaskExternalMetadataInput{
+					WorkspaceID:             caller.WorkspaceID,
+					TaskID:                  existing.ID,
+					ExternalProvider:        strPtr(string(binding.Provider)),
+					ExternalURL:             nonEmptyStrPtr(cuTask.URL),
+					ExternalUpdatedAt:       cuUpdatedPtr,
+					LastSyncedAt:            nil,
+					ExternalContentHash:     &contentHash,
+					ExternalUpstreamDrifted: &driftTrue,
+				}
+				if !upstreamNewerStatus && !localStatusModified {
+					syncMetaIn.ExternalStatus = &cuTask.StatusName
+				}
+				if _, uErr := s.taskSvc.SyncTaskExternalMetadata(syncCtx, syncMetaIn); uErr != nil {
+					if isSafeSkipError(uErr) {
+						skippedInPull[existing.ID] = struct{}{}
+						summary.Skipped++
+						appendItem(SyncItemOutcome{
+							TaskKey:     existing.Key,
+							ExternalID:  extID,
+							ExternalURL: cuTask.URL,
+							Title:       existing.Title,
+							Action:      "skipped",
+							Reason:      sanitizeErrorMessage(uErr, conn.APIToken),
+						})
+						advanceCursor()
+						continue
+					}
+					hadPullError = true
+					listHadError = true
+					summary.Errors++
+					appendItem(SyncItemOutcome{
+						TaskKey:    existing.Key,
+						ExternalID: extID,
+						Title:      existing.Title,
+						Action:     "error",
+						Reason:     sanitizeErrorMessage(uErr, conn.APIToken),
+					})
+					continue
+				}
 				summary.Drifted++
 				appendItem(SyncItemOutcome{
 					TaskKey:     existing.Key,
@@ -1623,238 +1803,200 @@ func (s *ServiceImpl) syncBinding(
 					ExternalURL: cuTask.URL,
 					Title:       existing.Title,
 					Action:      "drifted",
-					Reason:      "upstream title or description changed while local specs remain preserved",
+					Reason:      "upstream prose changed; local description and .md preserved",
 				})
+				noteBody := fmt.Sprintf(
+					"[%s] Upstream ClickUp title or description changed since import (local Flowsk description and .md specs preserved). Upstream task: %s",
+					now.Format(time.RFC3339), cuTask.URL,
+				)
+				if _, cErr := s.taskSvc.AddComment(syncCtx, task.AddCommentInput{
+					WorkspaceID: caller.WorkspaceID,
+					TaskID:      existing.ID,
+					Kind:        task.CommentKindNote,
+					Body:        noteBody,
+				}); cErr != nil {
+					if isSafeSkipError(cErr) {
+						skippedInPull[existing.ID] = struct{}{}
+						summary.Skipped++
+						appendItem(SyncItemOutcome{
+							TaskKey:     existing.Key,
+							ExternalID:  extID,
+							ExternalURL: cuTask.URL,
+							Title:       existing.Title,
+							Action:      "skipped",
+							Reason:      sanitizeErrorMessage(cErr, conn.APIToken),
+						})
+						advanceCursor()
+						continue
+					}
+					hadPullError = true
+					listHadError = true
+					summary.Errors++
+					appendItem(SyncItemOutcome{
+						TaskKey:    existing.Key,
+						ExternalID: extID,
+						Title:      existing.Title,
+						Action:     "error",
+						Reason:     sanitizeErrorMessage(cErr, conn.APIToken),
+					})
+					continue
+				}
 			}
+
 			if upstreamNewerStatus {
-				if existing.UnresolvedBlockerCount > 0 && (mappedPullStatus == task.StatusInProgress || mappedPullStatus == task.StatusDone) {
-					skippedInPull[existing.ID] = struct{}{}
-					summary.Skipped++
+				if _, tErr := s.taskSvc.TransitionTask(syncCtx, task.TransitionTaskInput{
+					WorkspaceID:  caller.WorkspaceID,
+					TaskID:       existing.ID,
+					TargetStatus: mappedPullStatus,
+				}); tErr != nil {
+					if isSafeSkipError(tErr) {
+						skippedInPull[existing.ID] = struct{}{}
+						summary.Skipped++
+						appendItem(SyncItemOutcome{
+							TaskKey:     existing.Key,
+							ExternalID:  extID,
+							ExternalURL: cuTask.URL,
+							Title:       existing.Title,
+							Action:      "skipped",
+							Reason:      sanitizeErrorMessage(tErr, conn.APIToken),
+						})
+						advanceCursor()
+						continue
+					}
+					hadPullError = true
+					listHadError = true
+					summary.Errors++
 					appendItem(SyncItemOutcome{
-						TaskKey:     existing.Key,
-						ExternalID:  extID,
-						ExternalURL: cuTask.URL,
-						Title:       existing.Title,
-						Action:      "skipped",
-						Reason:      "task has unresolved upstream Flowsk blockers",
+						TaskKey:    existing.Key,
+						ExternalID: extID,
+						Title:      existing.Title,
+						Action:     "error",
+						Reason:     sanitizeErrorMessage(tErr, conn.APIToken),
 					})
-				} else {
-					updatedInPull[existing.ID] = struct{}{}
-					summary.Updated++
+					continue
+				}
+				updatedInPull[existing.ID] = struct{}{}
+				if _, uErr := s.taskSvc.SyncTaskExternalMetadata(syncCtx, task.SyncTaskExternalMetadataInput{
+					WorkspaceID:         caller.WorkspaceID,
+					TaskID:              existing.ID,
+					ExternalProvider:    strPtr(string(binding.Provider)),
+					ExternalURL:         nonEmptyStrPtr(cuTask.URL),
+					ExternalStatus:      &cuTask.StatusName,
+					ExternalUpdatedAt:   cuUpdatedPtr,
+					LastSyncedAt:        nil,
+					ExternalContentHash: &contentHash,
+				}); uErr != nil {
+					if isSafeSkipError(uErr) {
+						skippedInPull[existing.ID] = struct{}{}
+						summary.Skipped++
+						appendItem(SyncItemOutcome{
+							TaskKey:     existing.Key,
+							ExternalID:  extID,
+							ExternalURL: cuTask.URL,
+							Title:       existing.Title,
+							Action:      "skipped",
+							Reason:      sanitizeErrorMessage(uErr, conn.APIToken),
+						})
+						advanceCursor()
+						continue
+					}
+					hadPullError = true
+					listHadError = true
+					summary.Errors++
 					appendItem(SyncItemOutcome{
-						TaskKey:     existing.Key,
-						ExternalID:  extID,
-						ExternalURL: cuTask.URL,
-						Title:       existing.Title,
-						Action:      "updated",
-						Reason:      fmt.Sprintf("would transition status %s -> %s", existing.Status, mappedPullStatus),
+						TaskKey:    existing.Key,
+						ExternalID: extID,
+						Title:      existing.Title,
+						Action:     "error",
+						Reason:     sanitizeErrorMessage(uErr, conn.APIToken),
 					})
+					continue
+				}
+				summary.Updated++
+				reason := fmt.Sprintf("transitioned status %s -> %s from ClickUp", existing.Status, mappedPullStatus)
+				if unarchiveRecovery {
+					reason = fmt.Sprintf("restored unarchived ClickUp task (%s -> %s)", existing.Status, mappedPullStatus)
+				}
+				appendItem(SyncItemOutcome{
+					TaskKey:     existing.Key,
+					ExternalID:  extID,
+					ExternalURL: cuTask.URL,
+					Title:       existing.Title,
+					Action:      "updated",
+					Reason:      reason,
+				})
+			} else if !driftedNow && (hashChanged || urlChanged) && !localStatusModified {
+				if _, uErr := s.taskSvc.SyncTaskExternalMetadata(syncCtx, task.SyncTaskExternalMetadataInput{
+					WorkspaceID:         caller.WorkspaceID,
+					TaskID:              existing.ID,
+					ExternalProvider:    strPtr(string(binding.Provider)),
+					ExternalURL:         nonEmptyStrPtr(cuTask.URL),
+					ExternalUpdatedAt:   cuUpdatedPtr,
+					LastSyncedAt:        nil,
+					ExternalContentHash: &contentHash,
+				}); uErr != nil {
+					if isSafeSkipError(uErr) {
+						skippedInPull[existing.ID] = struct{}{}
+						summary.Skipped++
+						appendItem(SyncItemOutcome{
+							TaskKey:     existing.Key,
+							ExternalID:  extID,
+							ExternalURL: cuTask.URL,
+							Title:       existing.Title,
+							Action:      "skipped",
+							Reason:      sanitizeErrorMessage(uErr, conn.APIToken),
+						})
+						advanceCursor()
+						continue
+					}
+					hadPullError = true
+					listHadError = true
+					summary.Errors++
+					appendItem(SyncItemOutcome{
+						TaskKey:    existing.Key,
+						ExternalID: extID,
+						Title:      existing.Title,
+						Action:     "error",
+						Reason:     sanitizeErrorMessage(uErr, conn.APIToken),
+					})
+					continue
 				}
 			}
-			continue
+
+			advanceCursor()
 		}
 
-		if driftedNow {
-			driftTrue := true
-			syncMetaIn := task.SyncTaskExternalMetadataInput{
-				WorkspaceID:             caller.WorkspaceID,
-				TaskID:                  existing.ID,
-				ExternalProvider:        strPtr(string(binding.Provider)),
-				ExternalURL:             nonEmptyStrPtr(cuTask.URL),
-				ExternalUpdatedAt:       cuUpdatedPtr,
-				LastSyncedAt:            nil,
-				ExternalContentHash:     &contentHash,
-				ExternalUpstreamDrifted: &driftTrue,
-			}
-			if !upstreamNewerStatus && !localStatusModified {
-				syncMetaIn.ExternalStatus = &cuTask.StatusName
-			}
-			if _, uErr := s.taskSvc.SyncTaskExternalMetadata(syncCtx, syncMetaIn); uErr != nil {
-				if isSafeSkipError(uErr) {
-					skippedInPull[existing.ID] = struct{}{}
-					summary.Skipped++
-					appendItem(SyncItemOutcome{
-						TaskKey:     existing.Key,
-						ExternalID:  extID,
-						ExternalURL: cuTask.URL,
-						Title:       existing.Title,
-						Action:      "skipped",
-						Reason:      sanitizeErrorMessage(uErr, conn.APIToken),
-					})
-					advanceCursor()
-					continue
-				}
-				hadPullError = true
-				summary.Errors++
-				appendItem(SyncItemOutcome{
-					TaskKey:    existing.Key,
-					ExternalID: extID,
-					Title:      existing.Title,
-					Action:     "error",
-					Reason:     sanitizeErrorMessage(uErr, conn.APIToken),
-				})
-				continue
-			}
-			summary.Drifted++
-			appendItem(SyncItemOutcome{
-				TaskKey:     existing.Key,
-				ExternalID:  extID,
-				ExternalURL: cuTask.URL,
-				Title:       existing.Title,
-				Action:      "drifted",
-				Reason:      "upstream prose changed; local description and .md preserved",
-			})
-			noteBody := fmt.Sprintf(
-				"[%s] Upstream ClickUp title or description changed since import (local Flowsk description and .md specs preserved). Upstream task: %s",
-				now.Format(time.RFC3339), cuTask.URL,
-			)
-			if _, cErr := s.taskSvc.AddComment(syncCtx, task.AddCommentInput{
-				WorkspaceID: caller.WorkspaceID,
-				TaskID:      existing.ID,
-				Kind:        task.CommentKindNote,
-				Body:        noteBody,
-			}); cErr != nil {
-				if isSafeSkipError(cErr) {
-					skippedInPull[existing.ID] = struct{}{}
-					summary.Skipped++
-					appendItem(SyncItemOutcome{
-						TaskKey:     existing.Key,
-						ExternalID:  extID,
-						ExternalURL: cuTask.URL,
-						Title:       existing.Title,
-						Action:      "skipped",
-						Reason:      sanitizeErrorMessage(cErr, conn.APIToken),
-					})
-					advanceCursor()
-					continue
-				}
-				hadPullError = true
-				summary.Errors++
-				appendItem(SyncItemOutcome{
-					TaskKey:    existing.Key,
-					ExternalID: extID,
-					Title:      existing.Title,
-					Action:     "error",
-					Reason:     sanitizeErrorMessage(cErr, conn.APIToken),
-				})
-				continue
-			}
+		nextState.KnownLists[lst.ID] = lst.Name
+		if !listHadError && listMaxCursor > nextState.ListCursors[lst.ID] {
+			nextState.ListCursors[lst.ID] = listMaxCursor
 		}
+	}
 
-		if upstreamNewerStatus {
-			if _, tErr := s.taskSvc.TransitionTask(syncCtx, task.TransitionTaskInput{
-				WorkspaceID:  caller.WorkspaceID,
-				TaskID:       existing.ID,
-				TargetStatus: mappedPullStatus,
-			}); tErr != nil {
-				if isSafeSkipError(tErr) {
-					skippedInPull[existing.ID] = struct{}{}
-					summary.Skipped++
-					appendItem(SyncItemOutcome{
-						TaskKey:     existing.Key,
-						ExternalID:  extID,
-						ExternalURL: cuTask.URL,
-						Title:       existing.Title,
-						Action:      "skipped",
-						Reason:      sanitizeErrorMessage(tErr, conn.APIToken),
-					})
-					advanceCursor()
-					continue
-				}
-				hadPullError = true
-				summary.Errors++
-				appendItem(SyncItemOutcome{
-					TaskKey:    existing.Key,
-					ExternalID: extID,
-					Title:      existing.Title,
-					Action:     "error",
-					Reason:     sanitizeErrorMessage(tErr, conn.APIToken),
-				})
-				continue
-			}
-			updatedInPull[existing.ID] = struct{}{}
-			if _, uErr := s.taskSvc.SyncTaskExternalMetadata(syncCtx, task.SyncTaskExternalMetadataInput{
-				WorkspaceID:         caller.WorkspaceID,
-				TaskID:              existing.ID,
-				ExternalProvider:    strPtr(string(binding.Provider)),
-				ExternalURL:         nonEmptyStrPtr(cuTask.URL),
-				ExternalStatus:      &cuTask.StatusName,
-				ExternalUpdatedAt:   cuUpdatedPtr,
-				LastSyncedAt:        nil,
-				ExternalContentHash: &contentHash,
-			}); uErr != nil {
-				if isSafeSkipError(uErr) {
-					skippedInPull[existing.ID] = struct{}{}
-					summary.Skipped++
-					appendItem(SyncItemOutcome{
-						TaskKey:     existing.Key,
-						ExternalID:  extID,
-						ExternalURL: cuTask.URL,
-						Title:       existing.Title,
-						Action:      "skipped",
-						Reason:      sanitizeErrorMessage(uErr, conn.APIToken),
-					})
-					advanceCursor()
-					continue
-				}
-				hadPullError = true
-				summary.Errors++
-				appendItem(SyncItemOutcome{
-					TaskKey:    existing.Key,
-					ExternalID: extID,
-					Title:      existing.Title,
-					Action:     "error",
-					Reason:     sanitizeErrorMessage(uErr, conn.APIToken),
-				})
-				continue
-			}
-			summary.Updated++
-			appendItem(SyncItemOutcome{
-				TaskKey:     existing.Key,
-				ExternalID:  extID,
-				ExternalURL: cuTask.URL,
-				Title:       existing.Title,
-				Action:      "updated",
-				Reason:      fmt.Sprintf("transitioned status %s -> %s from ClickUp", existing.Status, mappedPullStatus),
-			})
-		} else if !driftedNow && (hashChanged || urlChanged) && !localStatusModified {
-			if _, uErr := s.taskSvc.SyncTaskExternalMetadata(syncCtx, task.SyncTaskExternalMetadataInput{
-				WorkspaceID:         caller.WorkspaceID,
-				TaskID:              existing.ID,
-				ExternalProvider:    strPtr(string(binding.Provider)),
-				ExternalURL:         nonEmptyStrPtr(cuTask.URL),
-				ExternalUpdatedAt:   cuUpdatedPtr,
-				LastSyncedAt:        nil,
-				ExternalContentHash: &contentHash,
-			}); uErr != nil {
-				if isSafeSkipError(uErr) {
-					skippedInPull[existing.ID] = struct{}{}
-					summary.Skipped++
-					appendItem(SyncItemOutcome{
-						TaskKey:     existing.Key,
-						ExternalID:  extID,
-						ExternalURL: cuTask.URL,
-						Title:       existing.Title,
-						Action:      "skipped",
-						Reason:      sanitizeErrorMessage(uErr, conn.APIToken),
-					})
-					advanceCursor()
-					continue
-				}
-				hadPullError = true
-				summary.Errors++
-				appendItem(SyncItemOutcome{
-					TaskKey:    existing.Key,
-					ExternalID: extID,
-					Title:      existing.Title,
-					Action:     "error",
-					Reason:     sanitizeErrorMessage(uErr, conn.APIToken),
-				})
-				continue
-			}
+	// 1b. AUTO-ARCHIVE RECONCILIATION (Upstream archived lists/sprints & individually archived tasks)
+	if binding.AutoArchiveUpstream {
+		archHadErr := s.reconcileArchivedUpstream(
+			syncCtx,
+			ctx,
+			caller,
+			binding,
+			conn,
+			client,
+			creds,
+			scope,
+			activeLists,
+			archivedLists,
+			activeSet,
+			observedActiveExtIDs,
+			&nextState,
+			archivedInPull,
+			&summary,
+			appendItem,
+			dryRun,
+			now,
+		)
+		if archHadErr {
+			hadPullError = true
 		}
-
-		advanceCursor()
 	}
 
 	persistCursor := maxCursorMS
@@ -1863,11 +2005,11 @@ func (s *ServiceImpl) syncBinding(
 	}
 
 	// 2. PUSH PHASE (Flowsk -> ClickUp Status Only, strictly when TWO_WAY_STATUS is enabled)
-	if binding.SyncDirection == SyncDirectionTwoWayStatus {
+	if binding.SyncDirection == SyncDirectionTwoWayStatus && len(activeLists) > 0 {
 		projBindings, bErr := s.repo.ListBindings(ctx, caller.WorkspaceID, &binding.ProjectID)
 		if bErr != nil {
 			cleanErr := sanitizeErrorMessage(bErr, conn.APIToken)
-			persistSyncState(persistCursor, SyncStatusError, nil, cleanErr)
+			persistSyncState(persistCursor, nextState, SyncStatusError, nil, cleanErr)
 			return SyncRunSummary{}, bErr
 		}
 		providerBindingCount := 0
@@ -1878,18 +2020,27 @@ func (s *ServiceImpl) syncBinding(
 		}
 		var listTaskIDs map[string]struct{}
 		listTaskIDsLoaded := false
-		if providerBindingCount > 1 && dateUpdatedGT == 0 && binding.IncludeClosed && !binding.OnlyAssignedToMe {
-			listTaskIDs = make(map[string]struct{}, len(fetchedByExtID))
-			for extID := range fetchedByExtID {
-				listTaskIDs[extID] = struct{}{}
+		if providerBindingCount > 1 && binding.IncludeClosed && !binding.OnlyAssignedToMe {
+			allListsZeroCursor := true
+			for _, lst := range activeLists {
+				if binding.SyncState.ListCursors[lst.ID] > 0 || (scope == BindingScopeList && len(binding.SyncState.ListCursors) == 0 && binding.LastCursorMS > 0) {
+					allListsZeroCursor = false
+					break
+				}
 			}
-			listTaskIDsLoaded = true
+			if allListsZeroCursor {
+				listTaskIDs = make(map[string]struct{}, len(fetchedByExtID))
+				for extID := range fetchedByExtID {
+					listTaskIDs[extID] = struct{}{}
+				}
+				listTaskIDsLoaded = true
+			}
 		}
 
 		linkedTasks, lErr := s.taskSvc.ListTasksByExternalProvider(syncCtx, caller.WorkspaceID, binding.ProjectID, string(binding.Provider))
 		if lErr != nil {
 			cleanErr := sanitizeErrorMessage(lErr, conn.APIToken)
-			persistSyncState(persistCursor, SyncStatusError, nil, cleanErr)
+			persistSyncState(persistCursor, nextState, SyncStatusError, nil, cleanErr)
 			return SyncRunSummary{}, lErr
 		}
 		for _, localTask := range linkedTasks {
@@ -1900,6 +2051,12 @@ func (s *ServiceImpl) syncBinding(
 			if _, skipped := skippedInPull[localTask.ID]; skipped {
 				continue
 			}
+			if _, archivedNow := archivedInPull[localTask.ID]; archivedNow {
+				continue
+			}
+			if localTask.Status == task.StatusArchived && strings.TrimSpace(binding.StatusMapping.PushMap[string(task.StatusArchived)]) == "" {
+				continue
+			}
 			// Do not bounce an item whose status was just created/updated from ClickUp in Pull Phase.
 			if _, pulled := updatedInPull[localTask.ID]; pulled {
 				if _, deferred := deferredToPush[localTask.ID]; !deferred {
@@ -1907,9 +2064,14 @@ func (s *ServiceImpl) syncBinding(
 				}
 			}
 
+			taskStatuses := statusesByListID[nextState.TaskLists[localTask.ExternalID]]
+			if len(taskStatuses) == 0 {
+				taskStatuses = fallbackStatuses
+			}
+
 			// Skip when Flowsk's canonical status still equals the mapped cached upstream status.
 			if localTask.ExternalStatus != "" {
-				extStatusType := lookupStatusType(listMeta.Statuses, localTask.ExternalStatus)
+				extStatusType := lookupStatusType(taskStatuses, localTask.ExternalStatus)
 				if localTask.Status == ResolvePullStatus(binding.StatusMapping, localTask.ExternalStatus, extStatusType) {
 					continue
 				}
@@ -1932,38 +2094,48 @@ func (s *ServiceImpl) syncBinding(
 				}
 			}
 
-			// Isolate multi-list bindings on the same project so one list never pushes another list's tasks.
+			// Isolate multi-binding projects so one binding never pushes another binding's tasks.
 			if providerBindingCount > 1 {
 				if _, inFetched := fetchedByExtID[localTask.ExternalID]; !inFetched {
-					if !listTaskIDsLoaded {
-						fullListTasks, fErr := client.ListTasks(ctx, creds, ListTasksOptions{
-							ListID:        binding.ExternalListID,
-							IncludeClosed: true,
-							Subtasks:      true,
-						})
-						if fErr != nil {
-							cleanErr := sanitizeErrorMessage(fErr, conn.APIToken)
-							persistSyncState(persistCursor, SyncStatusError, nil, cleanErr)
-							return SyncRunSummary{}, fErr
+					recordedLID, hasRecorded := nextState.TaskLists[localTask.ExternalID]
+					if hasRecorded {
+						if _, inActive := activeSet[recordedLID]; !inActive {
+							continue
 						}
-						listTaskIDs = make(map[string]struct{}, len(fullListTasks)+len(fetchedByExtID))
-						for _, ft := range fullListTasks {
-							if id := formatFlowskExternalID(binding.Provider, ft.ID); id != "" {
-								listTaskIDs[id] = struct{}{}
+					} else {
+						if !listTaskIDsLoaded {
+							listTaskIDs = make(map[string]struct{}, len(fetchedByExtID))
+							for extID := range fetchedByExtID {
+								listTaskIDs[extID] = struct{}{}
 							}
+							for _, lst := range activeLists {
+								fullListTasks, fErr := client.ListTasks(ctx, creds, ListTasksOptions{
+									ListID:        lst.ID,
+									IncludeClosed: true,
+									Subtasks:      true,
+									Archived:      false,
+								})
+								if fErr != nil {
+									cleanErr := sanitizeErrorMessage(fErr, conn.APIToken)
+									persistSyncState(persistCursor, nextState, SyncStatusError, nil, cleanErr)
+									return SyncRunSummary{}, fErr
+								}
+								for _, ft := range fullListTasks {
+									if id := formatFlowskExternalID(binding.Provider, ft.ID); id != "" {
+										listTaskIDs[id] = struct{}{}
+									}
+								}
+							}
+							listTaskIDsLoaded = true
 						}
-						for extID := range fetchedByExtID {
-							listTaskIDs[extID] = struct{}{}
+						if _, belongsToList := listTaskIDs[localTask.ExternalID]; !belongsToList {
+							continue
 						}
-						listTaskIDsLoaded = true
-					}
-					if _, belongsToList := listTaskIDs[localTask.ExternalID]; !belongsToList {
-						continue
 					}
 				}
 			}
 
-			targetStatus := ResolvePushStatus(binding.StatusMapping, listMeta.Statuses, localTask.Status)
+			targetStatus := ResolvePushStatus(binding.StatusMapping, taskStatuses, localTask.Status)
 			if targetStatus == "" {
 				summary.Skipped++
 				appendItem(SyncItemOutcome{
@@ -1993,7 +2165,7 @@ func (s *ServiceImpl) syncBinding(
 				})
 				continue
 			}
-			if localTask.Status != task.StatusDone && localTask.UnresolvedBlockerCount > 0 && isClosedTarget(listMeta.Statuses, targetStatus) {
+			if localTask.Status != task.StatusDone && localTask.UnresolvedBlockerCount > 0 && isClosedTarget(taskStatuses, targetStatus) {
 				summary.Skipped++
 				appendItem(SyncItemOutcome{
 					TaskKey:     localTask.Key,
@@ -2085,8 +2257,320 @@ func (s *ServiceImpl) syncBinding(
 		runStatus = SyncStatusError
 		errMsg = fmt.Sprintf("%d item(s) encountered synchronization errors", summary.Errors)
 	}
-	persistSyncState(persistCursor, runStatus, &summary, errMsg)
+	persistSyncState(persistCursor, nextState, runStatus, &summary, errMsg)
 	return summary, nil
+}
+
+func ensureBindingSyncStateMaps(st *BindingSyncState) {
+	if st.ListCursors == nil {
+		st.ListCursors = make(map[string]int64)
+	}
+	if st.ArchivedListCursors == nil {
+		st.ArchivedListCursors = make(map[string]int64)
+	}
+	if st.KnownLists == nil {
+		st.KnownLists = make(map[string]string)
+	}
+	if st.TaskLists == nil {
+		st.TaskLists = make(map[string]string)
+	}
+}
+
+func computeCursorGT(cursorMS int64) int64 {
+	if cursorMS <= 0 {
+		return 0
+	}
+	if cursorMS > cursorOverlapSkewMS {
+		return cursorMS - cursorOverlapSkewMS
+	}
+	return 1
+}
+
+func resolveBindingTargetLists(
+	ctx context.Context,
+	client Client,
+	creds Credentials,
+	binding ProjectBinding,
+	scope BindingScope,
+) ([]ExternalList, []ExternalList, error) {
+	if scope == BindingScopeFolder {
+		activeLists, err := client.ListFolderLists(ctx, creds, binding.ExternalFolderID, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		var archivedLists []ExternalList
+		if binding.AutoArchiveUpstream {
+			arch, aErr := client.ListFolderLists(ctx, creds, binding.ExternalFolderID, true)
+			if aErr != nil {
+				if !errors.Is(aErr, errs.ErrNotFound) && !errors.Is(aErr, errs.ErrPermissionDenied) {
+					return nil, nil, aErr
+				}
+			} else {
+				archivedLists = arch
+			}
+		}
+		return activeLists, archivedLists, nil
+	}
+
+	listMeta, err := client.GetList(ctx, creds, binding.ExternalListID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if listMeta.Archived {
+		return nil, []ExternalList{listMeta}, nil
+	}
+	return []ExternalList{listMeta}, nil, nil
+}
+
+func (s *ServiceImpl) reconcileArchivedUpstream(
+	syncCtx context.Context,
+	ctx context.Context,
+	caller authctx.Identity,
+	binding ProjectBinding,
+	conn Connection,
+	client Client,
+	creds Credentials,
+	scope BindingScope,
+	activeLists []ExternalList,
+	archivedLists []ExternalList,
+	activeSet map[string]struct{},
+	observedActiveExtIDs map[string]struct{},
+	nextState *BindingSyncState,
+	archivedInPull map[uuid.UUID]struct{},
+	summary *SyncRunSummary,
+	appendItem func(SyncItemOutcome),
+	dryRun bool,
+	now time.Time,
+) bool {
+	hadErr := false
+	archiveReasons := make(map[string]string)
+
+	archivedListLabels := make(map[string]string, len(archivedLists)+len(binding.SyncState.KnownLists))
+	for _, al := range archivedLists {
+		if strings.TrimSpace(al.ID) != "" {
+			archivedListLabels[al.ID] = al.Name
+		}
+	}
+	for lid, name := range binding.SyncState.KnownLists {
+		if _, isActive := activeSet[lid]; !isActive {
+			if _, already := archivedListLabels[lid]; !already {
+				archivedListLabels[lid] = name
+			}
+		}
+	}
+
+	// 1. Archive tasks belonging to archived or removed folder lists (unless rolled over to an active list).
+	for extID, recordedListID := range nextState.TaskLists {
+		if _, activeNow := observedActiveExtIDs[extID]; activeNow {
+			continue
+		}
+		if label, isArchivedList := archivedListLabels[recordedListID]; isArchivedList {
+			archiveReasons[extID] = fmt.Sprintf("archived ClickUp list %q", firstNonEmptyLabel(label, recordedListID))
+		}
+	}
+
+	// Legacy single-list fallback: archive imported tasks when the bound list itself is archived
+	// even if sync_state_json was empty prior to this migration.
+	if scope == BindingScopeList && len(archivedLists) > 0 && len(activeLists) == 0 {
+		projBindings, bErr := s.repo.ListBindings(ctx, caller.WorkspaceID, &binding.ProjectID)
+		if bErr == nil {
+			providerBindingCount := 0
+			for _, pb := range projBindings {
+				if pb.Provider == binding.Provider {
+					providerBindingCount++
+				}
+			}
+			linkedTasks, lErr := s.taskSvc.ListTasksByExternalProvider(syncCtx, caller.WorkspaceID, binding.ProjectID, string(binding.Provider))
+			if lErr == nil {
+				label := firstNonEmptyLabel(archivedLists[0].Name, archivedLists[0].ID)
+				for _, lt := range linkedTasks {
+					recLID := nextState.TaskLists[lt.ExternalID]
+					if recLID == binding.ExternalListID || (recLID == "" && providerBindingCount <= 1) {
+						archiveReasons[lt.ExternalID] = fmt.Sprintf("archived ClickUp list %q", label)
+						if recLID == "" {
+							nextState.TaskLists[lt.ExternalID] = binding.ExternalListID
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Archive tasks explicitly archived inside active lists (`GET /list/{id}/task?archived=true`).
+	for _, lst := range activeLists {
+		archCursor := nextState.ArchivedListCursors[lst.ID]
+		archTasks, aErr := client.ListTasks(ctx, creds, ListTasksOptions{
+			ListID:        lst.ID,
+			IncludeClosed: true,
+			Subtasks:      true,
+			DateUpdatedGT: computeCursorGT(archCursor),
+			Archived:      true,
+		})
+		if aErr != nil {
+			hadErr = true
+			summary.Errors++
+			appendItem(SyncItemOutcome{
+				Title:  lst.Name,
+				Action: "error",
+				Reason: sanitizeErrorMessage(aErr, conn.APIToken),
+			})
+			continue
+		}
+		archMax := archCursor
+		for _, at := range archTasks {
+			extID := formatFlowskExternalID(binding.Provider, at.ID)
+			if extID == "" {
+				continue
+			}
+			if _, activeNow := observedActiveExtIDs[extID]; !activeNow {
+				archiveReasons[extID] = fmt.Sprintf("archived in ClickUp list %q", firstNonEmptyLabel(lst.Name, lst.ID))
+			}
+			if !at.UpdatedAt.IsZero() && at.UpdatedAt.UnixMilli() > archMax {
+				archMax = at.UpdatedAt.UnixMilli()
+			}
+		}
+		if archMax > nextState.ArchivedListCursors[lst.ID] {
+			nextState.ArchivedListCursors[lst.ID] = archMax
+		}
+	}
+
+	extIDs := make([]string, 0, len(archiveReasons))
+	for extID := range archiveReasons {
+		extIDs = append(extIDs, extID)
+	}
+	sort.Strings(extIDs)
+
+	listStillHasPending := make(map[string]bool)
+	for _, extID := range extIDs {
+		reason := archiveReasons[extID]
+		recordedLID := nextState.TaskLists[extID]
+
+		existing, gErr := s.taskSvc.GetTaskByExternalID(syncCtx, caller.WorkspaceID, binding.ProjectID, extID)
+		if errors.Is(gErr, errs.ErrNotFound) {
+			delete(nextState.TaskLists, extID)
+			continue
+		}
+		if gErr != nil {
+			hadErr = true
+			summary.Errors++
+			listStillHasPending[recordedLID] = true
+			appendItem(SyncItemOutcome{
+				ExternalID: extID,
+				Action:     "error",
+				Reason:     sanitizeErrorMessage(gErr, conn.APIToken),
+			})
+			continue
+		}
+		if existing.ExternalProvider != string(binding.Provider) {
+			continue
+		}
+		if existing.Status == task.StatusArchived {
+			delete(nextState.TaskLists, extID)
+			continue
+		}
+		if existing.ActiveLease != nil && existing.ActiveLease.ExpiresAt.After(now) && existing.ActiveLease.HolderActorID != caller.ActorID {
+			summary.Skipped++
+			listStillHasPending[recordedLID] = true
+			appendItem(SyncItemOutcome{
+				TaskKey:     existing.Key,
+				ExternalID:  extID,
+				ExternalURL: existing.ExternalURL,
+				Title:       existing.Title,
+				Action:      "skipped",
+				Reason:      fmt.Sprintf("active claim lease held by %s (auto-archive deferred)", existing.ActiveLease.HolderHandle),
+			})
+			continue
+		}
+		if dryRun {
+			summary.Archived++
+			appendItem(SyncItemOutcome{
+				TaskKey:     existing.Key,
+				ExternalID:  extID,
+				ExternalURL: existing.ExternalURL,
+				Title:       existing.Title,
+				Action:      "archived",
+				Reason:      fmt.Sprintf("would archive (%s)", reason),
+			})
+			continue
+		}
+		if _, tErr := s.taskSvc.TransitionTask(syncCtx, task.TransitionTaskInput{
+			WorkspaceID:  caller.WorkspaceID,
+			TaskID:       existing.ID,
+			TargetStatus: task.StatusArchived,
+		}); tErr != nil {
+			if isSafeSkipError(tErr) {
+				summary.Skipped++
+				listStillHasPending[recordedLID] = true
+				appendItem(SyncItemOutcome{
+					TaskKey:     existing.Key,
+					ExternalID:  extID,
+					ExternalURL: existing.ExternalURL,
+					Title:       existing.Title,
+					Action:      "skipped",
+					Reason:      sanitizeErrorMessage(tErr, conn.APIToken),
+				})
+				continue
+			}
+			hadErr = true
+			summary.Errors++
+			listStillHasPending[recordedLID] = true
+			appendItem(SyncItemOutcome{
+				TaskKey:     existing.Key,
+				ExternalID:  extID,
+				ExternalURL: existing.ExternalURL,
+				Title:       existing.Title,
+				Action:      "error",
+				Reason:      sanitizeErrorMessage(tErr, conn.APIToken),
+			})
+			continue
+		}
+		if _, uErr := s.taskSvc.SyncTaskExternalMetadata(syncCtx, task.SyncTaskExternalMetadataInput{
+			WorkspaceID:  caller.WorkspaceID,
+			TaskID:       existing.ID,
+			LastSyncedAt: nil,
+		}); uErr != nil && !isSafeSkipError(uErr) {
+			hadErr = true
+			summary.Errors++
+			appendItem(SyncItemOutcome{
+				TaskKey:     existing.Key,
+				ExternalID:  extID,
+				ExternalURL: existing.ExternalURL,
+				Title:       existing.Title,
+				Action:      "error",
+				Reason:      sanitizeErrorMessage(uErr, conn.APIToken),
+			})
+			continue
+		}
+		archivedInPull[existing.ID] = struct{}{}
+		delete(nextState.TaskLists, extID)
+		summary.Archived++
+		appendItem(SyncItemOutcome{
+			TaskKey:     existing.Key,
+			ExternalID:  extID,
+			ExternalURL: existing.ExternalURL,
+			Title:       existing.Title,
+			Action:      "archived",
+			Reason:      reason,
+		})
+	}
+
+	// Clean up archived list cursors/names once no pending/skipped tasks remain attached.
+	for lid := range archivedListLabels {
+		if listStillHasPending[lid] {
+			continue
+		}
+		delete(nextState.KnownLists, lid)
+		delete(nextState.ListCursors, lid)
+		delete(nextState.ArchivedListCursors, lid)
+	}
+	return hadErr
+}
+
+func firstNonEmptyLabel(primary, fallback string) string {
+	if t := strings.TrimSpace(primary); t != "" {
+		return t
+	}
+	return strings.TrimSpace(fallback)
 }
 
 func lookupStatusType(statuses []ExternalStatusOption, name string) string {

@@ -415,23 +415,25 @@ func (h *Handler) UpsertProjectBinding(
 		return nil, connectrpc.MapDomainError(err)
 	}
 	saved, err := h.svc.UpsertProjectBinding(ctx, tracker.UpsertProjectBindingInput{
-		WorkspaceID:        wsID,
-		BindingID:          bindingID,
-		ConnectionID:       connID,
-		ProjectID:          projID,
-		Provider:           protoToProvider(req.Msg.GetProvider()),
-		ExternalTeamID:     req.Msg.GetExternalTeamId(),
-		ExternalSpaceID:    req.Msg.GetExternalSpaceId(),
-		ExternalSpaceName:  req.Msg.GetExternalSpaceName(),
-		ExternalFolderID:   req.Msg.GetExternalFolderId(),
-		ExternalFolderName: req.Msg.GetExternalFolderName(),
-		ExternalListID:     req.Msg.GetExternalListId(),
-		ExternalListName:   req.Msg.GetExternalListName(),
-		SyncDirection:      protoToSyncDirection(req.Msg.GetSyncDirection()),
-		OnlyAssignedToMe:   req.Msg.GetOnlyAssignedToMe(),
-		IncludeClosed:      req.Msg.GetIncludeClosed(),
-		StatusMapping:      statusMappingFromProto(req.Msg.GetStatusMapping()),
-		Enabled:            req.Msg.GetEnabled(),
+		WorkspaceID:         wsID,
+		BindingID:           bindingID,
+		ConnectionID:        connID,
+		ProjectID:           projID,
+		Provider:            protoToProvider(req.Msg.GetProvider()),
+		ScopeKind:           protoToBindingScope(req.Msg.GetScopeKind()),
+		ExternalTeamID:      req.Msg.GetExternalTeamId(),
+		ExternalSpaceID:     req.Msg.GetExternalSpaceId(),
+		ExternalSpaceName:   req.Msg.GetExternalSpaceName(),
+		ExternalFolderID:    req.Msg.GetExternalFolderId(),
+		ExternalFolderName:  req.Msg.GetExternalFolderName(),
+		ExternalListID:      req.Msg.GetExternalListId(),
+		ExternalListName:    req.Msg.GetExternalListName(),
+		SyncDirection:       protoToSyncDirection(req.Msg.GetSyncDirection()),
+		OnlyAssignedToMe:    req.Msg.GetOnlyAssignedToMe(),
+		IncludeClosed:       req.Msg.GetIncludeClosed(),
+		AutoArchiveUpstream: req.Msg.AutoArchiveUpstream,
+		StatusMapping:       statusMappingFromProto(req.Msg.GetStatusMapping()),
+		Enabled:             req.Msg.GetEnabled(),
 	})
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
@@ -522,7 +524,7 @@ func (h *Handler) TriggerSync(
 	if err != nil {
 		return nil, connectrpc.MapDomainError(err)
 	}
-	if !res.Summary.DryRun && (res.Summary.Created > 0 || res.Summary.Updated > 0 || res.Summary.Pushed > 0 || res.Summary.Drifted > 0 || res.Summary.QuestionRepliesSynced > 0) {
+	if !res.Summary.DryRun && (res.Summary.Created > 0 || res.Summary.Updated > 0 || res.Summary.Pushed > 0 || res.Summary.Drifted > 0 || res.Summary.Archived > 0 || res.Summary.QuestionRepliesSynced > 0) {
 		for _, hook := range h.onSyncedHooks {
 			if hook != nil {
 				hook(wsID, res.Summary)
@@ -673,6 +675,17 @@ func protoToSyncDirection(d flowsk_tracker_pb.TrackerSyncDirection) tracker.Sync
 		return tracker.SyncDirectionPullOnly
 	case flowsk_tracker_pb.TrackerSyncDirection_TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS:
 		return tracker.SyncDirectionTwoWayStatus
+	default:
+		return ""
+	}
+}
+
+func protoToBindingScope(s flowsk_tracker_pb.TrackerBindingScope) tracker.BindingScope {
+	switch s {
+	case flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_FOLDER:
+		return tracker.BindingScopeFolder
+	case flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_LIST:
+		return tracker.BindingScopeList
 	default:
 		return ""
 	}

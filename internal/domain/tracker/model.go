@@ -90,6 +90,113 @@ func ParseSyncDirection(raw string) (SyncDirection, error) {
 	return dir, nil
 }
 
+// BindingScope controls whether a project binding targets one explicit upstream list
+// or automatically tracks all lists/sprints inside an upstream folder.
+type BindingScope string
+
+const (
+	// BindingScopeList synchronizes a single upstream list identified by ExternalListID.
+	BindingScopeList BindingScope = "list"
+
+	// BindingScopeFolder automatically discovers and synchronizes all lists/sprints inside ExternalFolderID.
+	BindingScopeFolder BindingScope = "folder"
+)
+
+// IsValid reports whether s is a recognized binding scope granularity.
+func (s BindingScope) IsValid() bool {
+	return s == BindingScopeList || s == BindingScopeFolder
+}
+
+// ParseBindingScope normalizes and validates a raw binding scope string.
+// Empty inputs default to BindingScopeList for backward compatibility.
+func ParseBindingScope(raw string) (BindingScope, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return BindingScopeList, nil
+	}
+	scope := BindingScope(trimmed)
+	if !scope.IsValid() {
+		return "", errs.Validation(
+			"tracker.ParseBindingScope",
+			"invalid scope_kind",
+			errs.FieldViolation{
+				Field:       "scope_kind",
+				Description: "scope_kind must be list or folder",
+			},
+		)
+	}
+	return scope, nil
+}
+
+// BindingSyncState persists per-list incremental cursors, previously observed list names,
+// and task-to-list ownership across synchronization runs so folder bindings never miss
+// tasks inside newly discovered sprints and can detect rolled-over or archived sprint items.
+type BindingSyncState struct {
+	// ListCursors maps active upstream list IDs to their high-water Unix millisecond updated cursor.
+	ListCursors map[string]int64 `json:"list_cursors,omitempty"`
+
+	// ArchivedListCursors maps active upstream list IDs to their archived-task Unix millisecond cursor.
+	ArchivedListCursors map[string]int64 `json:"archived_list_cursors,omitempty"`
+
+	// KnownLists maps previously synchronized upstream list IDs to their cached display names.
+	KnownLists map[string]string `json:"known_lists,omitempty"`
+
+	// TaskLists maps canonical Flowsk external task IDs (for example, "CU-869abc") to their latest upstream list ID.
+	TaskLists map[string]string `json:"task_lists,omitempty"`
+}
+
+// Clone returns a defensive deep copy of BindingSyncState with cloned internal maps.
+func (s BindingSyncState) Clone() BindingSyncState {
+	var out BindingSyncState
+	if len(s.ListCursors) > 0 {
+		out.ListCursors = make(map[string]int64, len(s.ListCursors))
+		for k, v := range s.ListCursors {
+			out.ListCursors[k] = v
+		}
+	}
+	if len(s.ArchivedListCursors) > 0 {
+		out.ArchivedListCursors = make(map[string]int64, len(s.ArchivedListCursors))
+		for k, v := range s.ArchivedListCursors {
+			out.ArchivedListCursors[k] = v
+		}
+	}
+	if len(s.KnownLists) > 0 {
+		out.KnownLists = make(map[string]string, len(s.KnownLists))
+		for k, v := range s.KnownLists {
+			out.KnownLists[k] = v
+		}
+	}
+	if len(s.TaskLists) > 0 {
+		out.TaskLists = make(map[string]string, len(s.TaskLists))
+		for k, v := range s.TaskLists {
+			out.TaskLists[k] = v
+		}
+	}
+	return out
+}
+
+// EncodeBindingSyncStateJSON serializes BindingSyncState cleanly as JSON (`{}` when empty).
+func EncodeBindingSyncStateJSON(s BindingSyncState) string {
+	b, err := json.Marshal(s)
+	if err != nil || len(b) == 0 {
+		return "{}"
+	}
+	return string(b)
+}
+
+// DecodeBindingSyncStateJSON decodes a persisted sync_state_json string safely into BindingSyncState.
+func DecodeBindingSyncStateJSON(raw string) BindingSyncState {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return BindingSyncState{}
+	}
+	var out BindingSyncState
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return BindingSyncState{}
+	}
+	return out.Clone()
+}
+
 // SyncStatus summarizes the completion state of the most recent sync run on a binding.
 type SyncStatus string
 
@@ -309,17 +416,19 @@ type ProjectBinding struct {
 	ConnectionID uuid.UUID
 	// Provider identifies the external tracker backend.
 	Provider ProviderKind
+	// ScopeKind defines whether this binding tracks one list or all lists/sprints in a folder.
+	ScopeKind BindingScope
 	// ExternalTeamID stores the upstream ClickUp Team/Workspace ID.
 	ExternalTeamID string
 	// ExternalSpaceID stores the upstream ClickUp Space ID.
 	ExternalSpaceID string
 	// ExternalSpaceName caches the upstream Space display name.
 	ExternalSpaceName string
-	// ExternalFolderID stores the optional upstream ClickUp Folder ID (empty for folderless lists).
+	// ExternalFolderID stores the upstream ClickUp Folder ID (required for folder scope; optional for list scope).
 	ExternalFolderID string
 	// ExternalFolderName caches the optional upstream Folder display name.
 	ExternalFolderName string
-	// ExternalListID stores the required upstream ClickUp List ID.
+	// ExternalListID stores the upstream ClickUp List ID (required for list scope; empty for folder scope).
 	ExternalListID string
 	// ExternalListName caches the upstream List display name.
 	ExternalListName string
@@ -329,10 +438,14 @@ type ProjectBinding struct {
 	OnlyAssignedToMe bool
 	// IncludeClosed determines whether closed/completed upstream tasks are fetched during sync.
 	IncludeClosed bool
+	// AutoArchiveUpstream archives synced Flowsk tasks when their upstream list or task is archived.
+	AutoArchiveUpstream bool
 	// StatusMapping stores explicit upstream<->Flowsk status translations.
 	StatusMapping StatusMapping
 	// LastCursorMS stores the high-water Unix millisecond updated timestamp from the last pull.
 	LastCursorMS int64
+	// SyncState stores per-list cursors, known list names, and task-to-list ownership across syncs.
+	SyncState BindingSyncState
 	// LastSyncedAt records when the last synchronization run finished.
 	LastSyncedAt *time.Time
 	// LastSyncStatus holds the outcome status of the last run ("idle", "ok", or "error").
@@ -355,6 +468,7 @@ type ProjectBinding struct {
 func (b ProjectBinding) Clone() ProjectBinding {
 	out := b
 	out.StatusMapping = b.StatusMapping.Clone()
+	out.SyncState = b.SyncState.Clone()
 	if b.LastSyncedAt != nil {
 		t := b.LastSyncedAt.UTC()
 		out.LastSyncedAt = &t
@@ -412,6 +526,8 @@ type SyncRunSummary struct {
 	Errors int32 `json:"errors"`
 	// QuestionRepliesSynced counts newly discovered external replies synced onto submitted questions.
 	QuestionRepliesSynced int32 `json:"question_replies_synced,omitempty"`
+	// Archived counts synced Flowsk tasks automatically archived because their upstream list or task was archived.
+	Archived int32 `json:"archived,omitempty"`
 	// StartedAt records the UTC start timestamp of the synchronization run.
 	StartedAt time.Time `json:"started_at"`
 	// CompletedAt records the UTC completion timestamp of the synchronization run.
@@ -484,6 +600,8 @@ type ExternalList struct {
 	Name string `json:"name"`
 	// Statuses lists available upstream workflow statuses on this list in order.
 	Statuses []ExternalStatusOption `json:"statuses,omitempty"`
+	// Archived reports whether this upstream list is currently archived.
+	Archived bool `json:"archived,omitempty"`
 }
 
 // ExternalFolder represents a container folder inside an external Space grouping lists.
@@ -561,6 +679,8 @@ type ExternalTask struct {
 	UpdatedAt time.Time
 	// Closed reports whether upstream classifies this task in a closed/done status.
 	Closed bool
+	// Archived reports whether upstream has explicitly archived this task.
+	Archived bool
 }
 
 // ListTasksOptions configures incremental, filtered fetching of tasks from an upstream list.
@@ -569,6 +689,8 @@ type ListTasksOptions struct {
 	ListID string
 	// IncludeClosed includes closed/completed upstream tasks when true.
 	IncludeClosed bool
+	// Archived requests archived upstream tasks when true (ClickUp returns archived tasks separately from active tasks).
+	Archived bool
 	// Subtasks includes subtasks in the upstream list query when true.
 	Subtasks bool
 	// DateUpdatedGT filters for tasks updated strictly after this Unix millisecond timestamp (0 = fetch all).

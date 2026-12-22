@@ -931,3 +931,81 @@ func TestClickUpClient_CreateTaskCommentAndListReplies(t *testing.T) {
 		t.Fatalf("unexpected second reply: %+v", replies[1])
 	}
 }
+
+func TestClickUpClient_ListFolderListsAndArchivedTasks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	srv := clickuptest.NewServer()
+	defer srv.Close()
+
+	srv.SetGuestSharedHierarchy(true, false, []clickuptest.MockSharedFolder{
+		{
+			ID:              "folder-sprints",
+			Name:            "Project Sprints",
+			OmitInlineLists: true,
+			Lists: []clickuptest.MockSharedList{
+				{ID: "sp-active", Name: "Sprint 2"},
+				{ID: "sp-archived", Name: "Sprint 1", Archived: true},
+			},
+		},
+	}, nil, nil)
+	srv.UpsertFolderList("3001", clickuptest.MockSharedList{
+		ID:       "list-reg-archived",
+		Name:     "Old Sprint",
+		Archived: true,
+	})
+	srv.UpsertTask(clickuptest.MockTask{
+		ID:     "task-active",
+		ListID: "sp-active",
+		Name:   "Active task",
+		Status: "to do",
+	})
+	srv.UpsertTask(clickuptest.MockTask{
+		ID:       "task-arch",
+		ListID:   "sp-active",
+		Name:     "Archived task",
+		Status:   "complete",
+		Archived: true,
+	})
+
+	client := clickup.NewClient(clickup.Config{})
+	creds := tracker.Credentials{
+		APIToken: clickuptest.DefaultToken,
+		BaseURL:  srv.BaseURL(),
+	}
+
+	activeLists, err := client.ListFolderLists(ctx, creds, "folder-sprints", false)
+	if err != nil {
+		t.Fatalf("ListFolderLists(false): %v", err)
+	}
+	if len(activeLists) != 1 || activeLists[0].ID != "sp-active" || activeLists[0].Archived || len(activeLists[0].Statuses) == 0 {
+		t.Fatalf("unexpected active shared folder lists: %+v", activeLists)
+	}
+
+	archivedLists, err := client.ListFolderLists(ctx, creds, "folder-sprints", true)
+	if err != nil {
+		t.Fatalf("ListFolderLists(true): %v", err)
+	}
+	if len(archivedLists) != 1 || archivedLists[0].ID != "sp-archived" || !archivedLists[0].Archived {
+		t.Fatalf("unexpected archived shared folder lists: %+v", archivedLists)
+	}
+
+	regActive, err := client.ListFolderLists(ctx, creds, "3001", false)
+	if err != nil || len(regActive) != 1 || regActive[0].ID != "list-core" {
+		t.Fatalf("unexpected regular active folder lists: %+v (err=%v)", regActive, err)
+	}
+	regArchived, err := client.ListFolderLists(ctx, creds, "3001", true)
+	if err != nil || len(regArchived) != 1 || regArchived[0].ID != "list-reg-archived" || !regArchived[0].Archived {
+		t.Fatalf("unexpected regular archived folder lists: %+v (err=%v)", regArchived, err)
+	}
+
+	activeTasks, err := client.ListTasks(ctx, creds, tracker.ListTasksOptions{ListID: "sp-active", IncludeClosed: true, Archived: false})
+	if err != nil || len(activeTasks) != 1 || activeTasks[0].ID != "task-active" || activeTasks[0].Archived {
+		t.Fatalf("unexpected active tasks: %+v (err=%v)", activeTasks, err)
+	}
+	archivedTasks, err := client.ListTasks(ctx, creds, tracker.ListTasksOptions{ListID: "sp-active", IncludeClosed: true, Archived: true})
+	if err != nil || len(archivedTasks) != 1 || archivedTasks[0].ID != "task-arch" || !archivedTasks[0].Archived {
+		t.Fatalf("unexpected archived tasks: %+v (err=%v)", archivedTasks, err)
+	}
+}

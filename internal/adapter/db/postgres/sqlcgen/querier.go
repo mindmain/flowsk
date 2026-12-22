@@ -151,7 +151,9 @@ type Querier interface {
 	GetTrackerConnectionByProvider(ctx context.Context, arg GetTrackerConnectionByProviderParams) (TrackerConnection, error)
 	// GetTrackerProjectBindingByID fetches an active project binding by workspace and binding UUID.
 	GetTrackerProjectBindingByID(ctx context.Context, arg GetTrackerProjectBindingByIDParams) (TrackerProjectBinding, error)
-	// GetTrackerProjectBindingByUniqueList fetches an active binding matching (workspace, project, provider, list).
+	// GetTrackerProjectBindingByUniqueFolder fetches an active folder binding matching (workspace, project, provider, folder).
+	GetTrackerProjectBindingByUniqueFolder(ctx context.Context, arg GetTrackerProjectBindingByUniqueFolderParams) (TrackerProjectBinding, error)
+	// GetTrackerProjectBindingByUniqueList fetches an active list binding matching (workspace, project, provider, list).
 	GetTrackerProjectBindingByUniqueList(ctx context.Context, arg GetTrackerProjectBindingByUniqueListParams) (TrackerProjectBinding, error)
 	// GetWebhookDeliveryByID fetches a delivery record scoped to workspace_id.
 	GetWebhookDeliveryByID(ctx context.Context, arg GetWebhookDeliveryByIDParams) (WebhookDelivery, error)

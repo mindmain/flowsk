@@ -291,6 +291,9 @@ type TrackerProjectBinding struct {
 	CreatedAt           time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`
 	DeletedAt           *time.Time `json:"deleted_at"`
+	ScopeKind           string     `json:"scope_kind"`
+	AutoArchiveUpstream bool       `json:"auto_archive_upstream"`
+	SyncStateJson       string     `json:"sync_state_json"`
 }
 
 type WebhookDelivery struct {

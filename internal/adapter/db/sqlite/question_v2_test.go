@@ -258,7 +258,7 @@ func TestSQLiteQuestionSubmittedMigrationAndLifecycle(t *testing.T) {
 
 	// Step back across 20261223100000, 20261222100000, 20261221160000, and 20261221100000
 	// so we can verify migrating existing rows + child tables.
-	for _, label := range []string{"20261223100000", "20261222100000", "20261221160000", "20261221100000"} {
+	for _, label := range []string{"20261224100000", "20261223100000", "20261222100000", "20261221160000", "20261221100000"} {
 		if ver, err := adapter.Migrations().Down(ctx); err != nil {
 			t.Fatalf("initial Down(%s): %v (ver=%d)", label, err, ver)
 		}
@@ -366,7 +366,7 @@ func TestSQLiteQuestionSubmittedMigrationAndLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("re-SubmitQuestion: %v", err)
 	}
-	for _, label := range []string{"20261223100000", "20261222100000", "20261221160000", "20261221100000"} {
+	for _, label := range []string{"20261224100000", "20261223100000", "20261222100000", "20261221160000", "20261221100000"} {
 		if _, err := adapter.Migrations().Down(ctx); err != nil {
 			t.Fatalf("round-trip Down(%s): %v", label, err)
 		}
@@ -499,11 +499,12 @@ func TestSQLiteClickUpMultiConnectionAndQuestionThreadsMigration(t *testing.T) {
 	if _, err := writeDB.ExecContext(ctx, `UPDATE tracker_connections SET deleted_at = ? WHERE id = ?`, nowStr, conn2); err != nil {
 		t.Fatalf("soft-delete conn2: %v", err)
 	}
-	if _, err := adapter.Migrations().Down(ctx); err != nil {
-		t.Fatalf("Down(20261222100000): %v", err)
-	}
-	if _, err := adapter.Migrations().Down(ctx); err != nil {
-		t.Fatalf("Down(20261221160000): %v", err)
+	for verDown := int64(20261224100000); verDown >= 20261221160000; {
+		var dErr error
+		verDown, dErr = adapter.Migrations().Down(ctx)
+		if dErr != nil {
+			t.Fatalf("Down to < 20261221160000: %v", dErr)
+		}
 	}
 	if _, err := adapter.Migrations().Up(ctx); err != nil {
 		t.Fatalf("re-Up(20261221160000): %v", err)

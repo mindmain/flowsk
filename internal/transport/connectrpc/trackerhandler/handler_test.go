@@ -224,6 +224,31 @@ func TestTrackerHandler_EndToEndConnectRPCRoundTripAndSecretRedaction(t *testing
 		t.Fatalf("unexpected status mapping round-trip: %+v", bindResp.Msg.GetBinding().GetStatusMapping())
 	}
 
+	// Folder-scoped binding (empty external_list_id, non-empty external_folder_id) must pass validation and round-trip.
+	autoArch := true
+	folderBindResp, err := client.UpsertProjectBinding(ctx, connect.NewRequest(&flowsk_tracker_pb.UpsertProjectBindingRequest{
+		WorkspaceId:         wsID.String(),
+		ProjectId:           projID.String(),
+		Provider:            flowsk_tracker_pb.TrackerProvider_TRACKER_PROVIDER_CLICKUP,
+		ScopeKind:           flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_FOLDER,
+		ExternalFolderId:    "folder-sprints",
+		ExternalFolderName:  "Sprints",
+		SyncDirection:       flowsk_tracker_pb.TrackerSyncDirection_TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS,
+		AutoArchiveUpstream: &autoArch,
+		Enabled:             true,
+	}))
+	if err != nil || folderBindResp.Msg.GetBinding().GetScopeKind() != flowsk_tracker_pb.TrackerBindingScope_TRACKER_BINDING_SCOPE_FOLDER ||
+		!folderBindResp.Msg.GetBinding().GetAutoArchiveUpstream() ||
+		folderBindResp.Msg.GetBinding().GetExternalFolderId() != "folder-sprints" {
+		t.Fatalf("UpsertProjectBinding(folder): %+v (err=%v)", folderBindResp, err)
+	}
+	if _, err := client.DeleteProjectBinding(ctx, connect.NewRequest(&flowsk_tracker_pb.DeleteProjectBindingRequest{
+		WorkspaceId: wsID.String(),
+		BindingId:   folderBindResp.Msg.GetBinding().GetId(),
+	})); err != nil {
+		t.Fatalf("DeleteProjectBinding(folder): %v", err)
+	}
+
 	bindingIDStr := bindResp.Msg.GetBinding().GetId()
 	projIDStr := projID.String()
 	listBindResp, err := client.ListProjectBindings(ctx, connect.NewRequest(&flowsk_tracker_pb.ListProjectBindingsRequest{

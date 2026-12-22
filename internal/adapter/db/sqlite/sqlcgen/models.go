@@ -299,6 +299,7 @@ type TrackerProjectBinding struct {
 	ProjectID           string  `json:"project_id"`
 	ConnectionID        string  `json:"connection_id"`
 	Provider            string  `json:"provider"`
+	ScopeKind           string  `json:"scope_kind"`
 	ExternalTeamID      string  `json:"external_team_id"`
 	ExternalSpaceID     string  `json:"external_space_id"`
 	ExternalSpaceName   string  `json:"external_space_name"`
@@ -309,8 +310,10 @@ type TrackerProjectBinding struct {
 	SyncDirection       string  `json:"sync_direction"`
 	OnlyAssignedToMe    int64   `json:"only_assigned_to_me"`
 	IncludeClosed       int64   `json:"include_closed"`
+	AutoArchiveUpstream int64   `json:"auto_archive_upstream"`
 	StatusMapJson       string  `json:"status_map_json"`
 	LastCursorMs        int64   `json:"last_cursor_ms"`
+	SyncStateJson       string  `json:"sync_state_json"`
 	LastSyncedAt        *string `json:"last_synced_at"`
 	LastSyncStatus      string  `json:"last_sync_status"`
 	LastSyncSummaryJson string  `json:"last_sync_summary_json"`

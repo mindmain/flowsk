@@ -4320,6 +4320,9 @@ type IntegrationSyncSummaryView struct {
 	// QuestionRepliesSynced counts newly discovered external replies synced onto submitted questions.
 	QuestionRepliesSynced int32 `json:"question_replies_synced,omitempty"`
 
+	// Archived counts synced Flowsk tasks automatically archived due to upstream archival.
+	Archived int32 `json:"archived,omitempty"`
+
 	// StartedAt records the UTC start timestamp.
 	StartedAt time.Time `json:"started_at"`
 
@@ -4346,6 +4349,9 @@ type IntegrationBindingView struct {
 
 	// Provider identifies the external tracker backend.
 	Provider string `json:"provider"`
+
+	// ScopeKind holds "list" or "folder" binding granularity.
+	ScopeKind string `json:"scope_kind,omitempty"`
 
 	// ExternalTeamID stores the upstream team/workspace ID.
 	ExternalTeamID string `json:"external_team_id,omitempty"`
@@ -4376,6 +4382,9 @@ type IntegrationBindingView struct {
 
 	// IncludeClosed includes closed upstream tasks during sync runs.
 	IncludeClosed bool `json:"include_closed"`
+
+	// AutoArchiveUpstream reports whether archived upstream lists/tasks auto-archive synced Flowsk tasks.
+	AutoArchiveUpstream bool `json:"auto_archive_upstream,omitempty"`
 
 	// StatusMapping carries explicit upstream<->Flowsk status translations.
 	StatusMapping IntegrationStatusMappingView `json:"status_mapping"`
@@ -4421,6 +4430,9 @@ type IntegrationUnbindView struct {
 
 	// ExternalListID identifies the detached external list ID when known.
 	ExternalListID string `json:"external_list_id,omitempty"`
+
+	// ExternalFolderID identifies the detached external folder ID when unbinding a folder binding.
+	ExternalFolderID string `json:"external_folder_id,omitempty"`
 
 	// Removed confirms whether the binding was removed.
 	Removed bool `json:"removed"`
@@ -4499,6 +4511,9 @@ type IntegrationSyncRepliesInput struct {
 
 	// Provider selects the canonical tracker provider.
 	Provider string
+
+	// ScopeKind optionally selects "list" or "folder" binding scope.
+	ScopeKind string
 
 	// Actor selects the caller handle.
 	Actor string
@@ -4608,6 +4623,9 @@ type IntegrationTestInput struct {
 	// Provider selects the canonical tracker provider.
 	Provider string
 
+	// ScopeKind optionally selects "list" or "folder" binding scope.
+	ScopeKind string
+
 	// Actor selects the caller handle.
 	Actor string
 }
@@ -4644,6 +4662,9 @@ type IntegrationBindInput struct {
 	// Provider selects the canonical tracker provider.
 	Provider string
 
+	// ScopeKind optionally selects "list" or "folder" binding scope.
+	ScopeKind string
+
 	// Actor selects the caller handle.
 	Actor string
 
@@ -4677,6 +4698,9 @@ type IntegrationBindInput struct {
 	// IncludeClosed includes closed upstream tasks in sync queries.
 	IncludeClosed bool
 
+	// AutoArchiveUpstream optionally overrides upstream auto-archive reconciliation.
+	AutoArchiveUpstream *bool
+
 	// StatusMapping carries explicit upstream<->Flowsk status translations.
 	StatusMapping IntegrationStatusMappingView
 
@@ -4697,6 +4721,9 @@ type IntegrationUnbindInput struct {
 
 	// ExternalListID selects the bound upstream list ID within Project.
 	ExternalListID string
+
+	// ExternalFolderID selects the bound upstream folder ID within Project when unbinding a folder binding.
+	ExternalFolderID string
 
 	// BindingID directly targets a project binding UUID.
 	BindingID string

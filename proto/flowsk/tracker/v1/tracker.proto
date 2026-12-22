@@ -47,6 +47,17 @@ enum TrackerSyncStatus {
   TRACKER_SYNC_STATUS_ERROR = 3;
 }
 
+// TrackerBindingScope defines whether a project binding targets a single upstream list
+// or automatically tracks all lists/sprints inside an upstream folder.
+enum TrackerBindingScope {
+  // Default unspecified scope; treated as TRACKER_BINDING_SCOPE_LIST for backward compatibility.
+  TRACKER_BINDING_SCOPE_UNSPECIFIED = 0;
+  // Synchronizes a single explicit upstream list identified by external_list_id.
+  TRACKER_BINDING_SCOPE_LIST = 1;
+  // Automatically discovers and synchronizes all active lists/sprints inside external_folder_id.
+  TRACKER_BINDING_SCOPE_FOLDER = 2;
+}
+
 // TrackerConnection exposes the redacted, secret-free configuration and health state
 // of a workspace's external tracker connection. Raw API tokens are NEVER returned.
 message TrackerConnection {
@@ -158,6 +169,8 @@ message TrackerSyncRunSummary {
   repeated TrackerSyncItemOutcome items = 14;
   // Number of newly fetched external discussion replies attached to submitted questions.
   int32 question_replies_synced = 15;
+  // Number of synced Flowsk tasks automatically archived because their upstream list or task was archived.
+  int32 archived = 16;
 }
 
 // TrackerProjectBinding links one Flowsk logical project to a specific upstream list
@@ -214,6 +227,10 @@ message TrackerProjectBinding {
   google.protobuf.Timestamp created_at = 23;
   // UTC last-modification timestamp.
   google.protobuf.Timestamp updated_at = 24;
+  // Binding target granularity (single list vs auto-tracked folder containing sprints/lists).
+  TrackerBindingScope scope_kind = 25 [(buf.validate.field).enum.defined_only = true];
+  // Controls whether tasks from archived upstream lists or archived upstream tasks are auto-archived in Flowsk.
+  bool auto_archive_upstream = 26;
 }
 
 // TrackerExternalUser represents the authenticated account returned by an external tracker.
@@ -248,6 +265,8 @@ message TrackerExternalList {
   string name = 2;
   // Ordered workflow statuses available on this list.
   repeated TrackerExternalStatusOption statuses = 3;
+  // Indicates whether the upstream list is currently archived.
+  bool archived = 4;
 }
 
 // TrackerExternalFolder groups lists inside an upstream folder.
@@ -448,8 +467,13 @@ message ListProjectBindingsResponse {
   repeated TrackerProjectBinding bindings = 1;
 }
 
-// UpsertProjectBindingRequest creates or updates a Flowsk project to external list binding.
+// UpsertProjectBindingRequest creates or updates a Flowsk project to external list or folder binding.
 message UpsertProjectBindingRequest {
+  option (buf.validate.message).cel = {
+    id: "tracker_binding_scope_target_required"
+    message: "external_folder_id is required for folder bindings and external_list_id is required for list bindings"
+    expression: "this.scope_kind == 2 ? size(this.external_folder_id) > 0 : size(this.external_list_id) > 0"
+  };
   // Owning workspace UUID.
   string workspace_id = 1 [(buf.validate.field).string.uuid = true];
   // Optional existing binding UUID when editing an existing binding.
@@ -471,11 +495,8 @@ message UpsertProjectBindingRequest {
   string external_folder_id = 8 [(buf.validate.field).string.max_len = 128];
   // Optional upstream folder display name.
   string external_folder_name = 9 [(buf.validate.field).string.max_len = 256];
-  // Required upstream list ID bound to project_id.
-  string external_list_id = 10 [(buf.validate.field).string = {
-    min_len: 1
-    max_len: 128
-  }];
+  // Upstream list ID bound to project_id (required for list bindings; empty for folder bindings).
+  string external_list_id = 10 [(buf.validate.field).string.max_len = 128];
   // Upstream list display name.
   string external_list_name = 11 [(buf.validate.field).string.max_len = 256];
   // Desired synchronization direction mode.
@@ -493,6 +514,10 @@ message UpsertProjectBindingRequest {
   bool enabled = 16;
   // Optional specific tracker connection UUID to bind this project to (supports multi-account ClickUp).
   optional string connection_id = 17 [(buf.validate.field).string.uuid = true];
+  // Target scope granularity (defaults to TRACKER_BINDING_SCOPE_LIST when unspecified).
+  TrackerBindingScope scope_kind = 18 [(buf.validate.field).enum.defined_only = true];
+  // Optional override controlling whether archived upstream lists/tasks auto-archive synced Flowsk tasks.
+  optional bool auto_archive_upstream = 19;
 }
 
 // UpsertProjectBindingResponse wraps the saved project binding configuration.

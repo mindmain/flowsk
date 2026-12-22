@@ -3294,12 +3294,21 @@ func renderCompactIntegrationHierarchy(w io.Writer, v IntegrationHierarchyView) 
 }
 
 func renderCompactIntegrationBinding(w io.Writer, v IntegrationBindingView) error {
-	_, err := fmt.Fprintf(w, "integration_binding id=%s project=%s provider=%s list=%s name=%q dir=%s enabled=%t status=%s cursor=%d\n",
+	scope := firstNonEmptyCLI(v.ScopeKind, "list")
+	targetID := v.ExternalListID
+	targetName := firstNonEmptyCLI(v.ExternalListName, v.ExternalListID)
+	if scope == "folder" {
+		targetID = v.ExternalFolderID
+		targetName = firstNonEmptyCLI(v.ExternalFolderName, v.ExternalFolderID)
+	}
+	_, err := fmt.Fprintf(w, "integration_binding id=%s project=%s provider=%s scope=%s target=%s name=%q auto_archive=%t dir=%s enabled=%t status=%s cursor=%d\n",
 		v.ID,
 		v.ProjectID,
 		firstNonEmptyCLI(v.Provider, clickupProviderSlug),
-		v.ExternalListID,
-		firstNonEmptyCLI(v.ExternalListName, v.ExternalListID),
+		scope,
+		targetID,
+		targetName,
+		v.AutoArchiveUpstream,
 		firstNonEmptyCLI(v.SyncDirection, "pull_only"),
 		v.Enabled,
 		firstNonEmptyCLI(v.LastSyncStatus, "idle"),
@@ -3332,9 +3341,9 @@ func renderCompactIntegrationStatus(w io.Writer, v IntegrationStatusView) error 
 
 func renderCompactIntegrationTriggerSync(w io.Writer, v IntegrationTriggerSyncView) error {
 	s := v.Summary
-	_, _ = fmt.Fprintf(w, "integration_sync provider=%s dry_run=%t fetched=%d created=%d updated=%d pushed=%d drifted=%d skipped=%d errors=%d replies=%d bindings=%d\n",
+	_, _ = fmt.Fprintf(w, "integration_sync provider=%s dry_run=%t fetched=%d created=%d updated=%d pushed=%d drifted=%d archived=%d skipped=%d errors=%d replies=%d bindings=%d\n",
 		firstNonEmptyCLI(v.Provider, s.Provider, clickupProviderSlug),
-		s.DryRun, s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors, s.QuestionRepliesSynced, len(v.Bindings),
+		s.DryRun, s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Archived, s.Skipped, s.Errors, s.QuestionRepliesSynced, len(v.Bindings),
 	)
 	for _, it := range s.Items {
 		_, _ = fmt.Fprintf(w, "sync_item action=%s key=%s ext=%s url=%s reason=%q\n",
@@ -3412,11 +3421,16 @@ func renderHumanIntegrationHierarchy(w io.Writer, v IntegrationHierarchyView) er
 }
 
 func renderHumanIntegrationBinding(w io.Writer, v IntegrationBindingView) error {
-	_, _ = fmt.Fprintf(w, "Project Binding %s (%s)\n", v.ID, firstNonEmptyCLI(v.Provider, clickupProviderSlug))
+	scope := firstNonEmptyCLI(v.ScopeKind, "list")
+	_, _ = fmt.Fprintf(w, "Project Binding %s (%s · scope=%s)\n", v.ID, firstNonEmptyCLI(v.Provider, clickupProviderSlug), scope)
 	_, _ = fmt.Fprintf(w, "  Project:        %s\n", v.ProjectID)
-	_, _ = fmt.Fprintf(w, "  External List:  %s (id=%s)\n", firstNonEmptyCLI(v.ExternalListName, "-"), v.ExternalListID)
+	if scope == "folder" {
+		_, _ = fmt.Fprintf(w, "  External Folder:%s (id=%s · all sprints/lists)\n", " "+firstNonEmptyCLI(v.ExternalFolderName, "-"), v.ExternalFolderID)
+	} else {
+		_, _ = fmt.Fprintf(w, "  External List:  %s (id=%s)\n", firstNonEmptyCLI(v.ExternalListName, "-"), v.ExternalListID)
+	}
 	_, _ = fmt.Fprintf(w, "  Sync Direction: %s | Enabled: %t\n", firstNonEmptyCLI(v.SyncDirection, "pull_only"), v.Enabled)
-	_, _ = fmt.Fprintf(w, "  Filters:        only_mine=%t include_closed=%t\n", v.OnlyAssignedToMe, v.IncludeClosed)
+	_, _ = fmt.Fprintf(w, "  Filters:        only_mine=%t include_closed=%t auto_archive=%t\n", v.OnlyAssignedToMe, v.IncludeClosed, v.AutoArchiveUpstream)
 	_, _ = fmt.Fprintf(w, "  Sync Health:    status=%s cursor=%d\n", firstNonEmptyCLI(v.LastSyncStatus, "idle"), v.LastCursorMS)
 	if strings.TrimSpace(v.LastSyncError) != "" {
 		_, _ = fmt.Fprintf(w, "  Last Error:     %s\n", singleLine(v.LastSyncError))
@@ -3444,8 +3458,12 @@ func renderHumanIntegrationStatus(w io.Writer, v IntegrationStatusView) error {
 		if b.LastSyncedAt != nil && !b.LastSyncedAt.IsZero() {
 			lastSync = b.LastSyncedAt.UTC().Format(time.RFC3339)
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s (%s)\t%s\t%t\t%s\t%s\n",
-			b.ID, b.ProjectID, firstNonEmptyCLI(b.ExternalListName, "-"), b.ExternalListID,
+		targetLabel := fmt.Sprintf("%s (%s)", firstNonEmptyCLI(b.ExternalListName, "-"), b.ExternalListID)
+		if firstNonEmptyCLI(b.ScopeKind, "list") == "folder" {
+			targetLabel = fmt.Sprintf("folder:%s (%s)", firstNonEmptyCLI(b.ExternalFolderName, "-"), b.ExternalFolderID)
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%t\t%s\t%s\n",
+			b.ID, b.ProjectID, targetLabel,
 			firstNonEmptyCLI(b.SyncDirection, "pull_only"), b.Enabled, firstNonEmptyCLI(b.LastSyncStatus, "idle"), lastSync)
 	}
 	return tw.Flush()
@@ -3457,8 +3475,8 @@ func renderHumanIntegrationTriggerSync(w io.Writer, v IntegrationTriggerSyncView
 	if s.DryRun {
 		mode = "DRY-RUN"
 	}
-	_, _ = fmt.Fprintf(w, "ClickUp Sync [%s]: fetched=%d created=%d updated=%d pushed=%d drifted=%d skipped=%d errors=%d",
-		mode, s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Skipped, s.Errors)
+	_, _ = fmt.Fprintf(w, "ClickUp Sync [%s]: fetched=%d created=%d updated=%d pushed=%d drifted=%d archived=%d skipped=%d errors=%d",
+		mode, s.Fetched, s.Created, s.Updated, s.Pushed, s.Drifted, s.Archived, s.Skipped, s.Errors)
 	if s.QuestionRepliesSynced > 0 {
 		_, _ = fmt.Fprintf(w, " replies=%d", s.QuestionRepliesSynced)
 	}
@@ -3519,6 +3537,13 @@ func renderMarkdownIntegrationHierarchy(w io.Writer, v IntegrationHierarchyView)
 }
 
 func renderMarkdownIntegrationBinding(w io.Writer, v IntegrationBindingView) error {
+	scope := firstNonEmptyCLI(v.ScopeKind, "list")
+	if scope == "folder" {
+		_, _ = fmt.Fprintf(w, "- **Binding** `%s`: project `%s` <-> folder `%s` (`%s`, `%s`, auto_archive=`%t`, enabled=`%t`, status=`%s`)\n",
+			escapeCLITableCell(v.ID), escapeCLITableCell(v.ProjectID), escapeCLITableCell(v.ExternalFolderName),
+			escapeCLITableCell(v.ExternalFolderID), escapeCLITableCell(v.SyncDirection), v.AutoArchiveUpstream, v.Enabled, escapeCLITableCell(v.LastSyncStatus))
+		return nil
+	}
 	_, _ = fmt.Fprintf(w, "- **Binding** `%s`: project `%s` <-> list `%s` (`%s`, `%s`, enabled=`%t`, status=`%s`)\n",
 		escapeCLITableCell(v.ID), escapeCLITableCell(v.ProjectID), escapeCLITableCell(v.ExternalListName),
 		escapeCLITableCell(v.ExternalListID), escapeCLITableCell(v.SyncDirection), v.Enabled, escapeCLITableCell(v.LastSyncStatus))

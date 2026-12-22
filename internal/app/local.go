@@ -4430,6 +4430,10 @@ func (c *dualModeClient) Bind(ctx context.Context, in cli.IntegrationBindInput) 
 	if err != nil {
 		return cli.IntegrationBindingView{}, err
 	}
+	scopeKind, err := tracker.ParseBindingScope(in.ScopeKind)
+	if err != nil {
+		return cli.IntegrationBindingView{}, err
+	}
 	var connIDPtr *uuid.UUID
 	if ref := strings.TrimSpace(in.Connection); ref != "" {
 		cid, rErr := eng.resolveTrackerConnectionID(authCtx, ws.ID, prov, ref)
@@ -4439,20 +4443,22 @@ func (c *dualModeClient) Bind(ctx context.Context, in cli.IntegrationBindInput) 
 		connIDPtr = &cid
 	}
 	b, err := eng.trackerSvc.UpsertProjectBinding(authCtx, tracker.UpsertProjectBindingInput{
-		WorkspaceID:        ws.ID,
-		ConnectionID:       connIDPtr,
-		ProjectID:          proj.ID,
-		Provider:           prov,
-		ExternalTeamID:     in.ExternalTeamID,
-		ExternalSpaceID:    in.ExternalSpaceID,
-		ExternalSpaceName:  in.ExternalSpaceName,
-		ExternalFolderID:   in.ExternalFolderID,
-		ExternalFolderName: in.ExternalFolderName,
-		ExternalListID:     in.ExternalListID,
-		ExternalListName:   in.ExternalListName,
-		SyncDirection:      dir,
-		OnlyAssignedToMe:   in.OnlyAssignedToMe,
-		IncludeClosed:      in.IncludeClosed,
+		WorkspaceID:         ws.ID,
+		ConnectionID:        connIDPtr,
+		ProjectID:           proj.ID,
+		Provider:            prov,
+		ScopeKind:           scopeKind,
+		ExternalTeamID:      in.ExternalTeamID,
+		ExternalSpaceID:     in.ExternalSpaceID,
+		ExternalSpaceName:   in.ExternalSpaceName,
+		ExternalFolderID:    in.ExternalFolderID,
+		ExternalFolderName:  in.ExternalFolderName,
+		ExternalListID:      in.ExternalListID,
+		ExternalListName:    in.ExternalListName,
+		SyncDirection:       dir,
+		OnlyAssignedToMe:    in.OnlyAssignedToMe,
+		IncludeClosed:       in.IncludeClosed,
+		AutoArchiveUpstream: in.AutoArchiveUpstream,
 		StatusMapping: tracker.StatusMapping{
 			PullMap: in.StatusMapping.PullMap,
 			PushMap: in.StatusMapping.PushMap,
@@ -4484,6 +4490,7 @@ func (c *dualModeClient) Unbind(ctx context.Context, in cli.IntegrationUnbindInp
 	var targetID uuid.UUID
 	projOut := ""
 	listOut := strings.TrimSpace(in.ExternalListID)
+	folderOut := strings.TrimSpace(in.ExternalFolderID)
 
 	if bidRaw := strings.TrimSpace(in.BindingID); bidRaw != "" {
 		parsed, pErr := uuid.Parse(bidRaw)
@@ -4503,13 +4510,24 @@ func (c *dualModeClient) Unbind(ctx context.Context, in cli.IntegrationUnbindInp
 		}
 		matched := false
 		for _, b := range bindings {
-			if b.Provider == prov && b.ExternalListID == listOut {
+			if b.Provider != prov {
+				continue
+			}
+			if listOut != "" && b.ScopeKind != tracker.BindingScopeFolder && b.ExternalListID == listOut {
+				targetID = b.ID
+				matched = true
+				break
+			}
+			if folderOut != "" && b.ScopeKind == tracker.BindingScopeFolder && b.ExternalFolderID == folderOut {
 				targetID = b.ID
 				matched = true
 				break
 			}
 		}
 		if !matched {
+			if folderOut != "" && listOut == "" {
+				return cli.IntegrationUnbindView{}, errs.New(errs.ErrNotFound, "app.IntegrationClient.Unbind", fmt.Sprintf("no %s folder binding found for project %q folder %q", prov, proj.KeyPrefix, folderOut))
+			}
 			return cli.IntegrationUnbindView{}, errs.New(errs.ErrNotFound, "app.IntegrationClient.Unbind", fmt.Sprintf("no %s binding found for project %q list %q", prov, proj.KeyPrefix, listOut))
 		}
 	}
@@ -4519,12 +4537,13 @@ func (c *dualModeClient) Unbind(ctx context.Context, in cli.IntegrationUnbindInp
 		return cli.IntegrationUnbindView{}, err
 	}
 	return cli.IntegrationUnbindView{
-		WorkspaceID:    ws.ID.String(),
-		Provider:       string(prov),
-		ProjectID:      projOut,
-		BindingID:      targetID.String(),
-		ExternalListID: listOut,
-		Removed:        deleted,
+		WorkspaceID:      ws.ID.String(),
+		Provider:         string(prov),
+		ProjectID:        projOut,
+		BindingID:        targetID.String(),
+		ExternalListID:   listOut,
+		ExternalFolderID: folderOut,
+		Removed:          deleted,
 	}, nil
 }
 
@@ -4825,17 +4844,19 @@ func trackerBindingToCLI(b tracker.ProjectBinding) cli.IntegrationBindingView {
 		WorkspaceID:        b.WorkspaceID.String(),
 		ProjectID:          b.ProjectID.String(),
 		ConnectionID:       b.ConnectionID.String(),
-		Provider:           string(b.Provider),
-		ExternalTeamID:     b.ExternalTeamID,
-		ExternalSpaceID:    b.ExternalSpaceID,
-		ExternalSpaceName:  b.ExternalSpaceName,
-		ExternalFolderID:   b.ExternalFolderID,
-		ExternalFolderName: b.ExternalFolderName,
-		ExternalListID:     b.ExternalListID,
-		ExternalListName:   b.ExternalListName,
-		SyncDirection:      string(b.SyncDirection),
-		OnlyAssignedToMe:   b.OnlyAssignedToMe,
-		IncludeClosed:      b.IncludeClosed,
+		Provider:            string(b.Provider),
+		ScopeKind:           string(b.ScopeKind),
+		ExternalTeamID:      b.ExternalTeamID,
+		ExternalSpaceID:     b.ExternalSpaceID,
+		ExternalSpaceName:   b.ExternalSpaceName,
+		ExternalFolderID:    b.ExternalFolderID,
+		ExternalFolderName:  b.ExternalFolderName,
+		ExternalListID:      b.ExternalListID,
+		ExternalListName:    b.ExternalListName,
+		SyncDirection:       string(b.SyncDirection),
+		OnlyAssignedToMe:    b.OnlyAssignedToMe,
+		IncludeClosed:       b.IncludeClosed,
+		AutoArchiveUpstream: b.AutoArchiveUpstream,
 		StatusMapping: cli.IntegrationStatusMappingView{
 			PullMap: sm.PullMap,
 			PushMap: sm.PushMap,
@@ -4884,6 +4905,7 @@ func trackerSyncSummaryToCLI(s tracker.SyncRunSummary) cli.IntegrationSyncSummar
 		Skipped:               s.Skipped,
 		Errors:                s.Errors,
 		QuestionRepliesSynced: s.QuestionRepliesSynced,
+		Archived:              s.Archived,
 		StartedAt:             s.StartedAt,
 		CompletedAt: s.CompletedAt,
 		Items:       items,

@@ -119,6 +119,7 @@ INSERT INTO tracker_project_bindings (
     project_id,
     connection_id,
     provider,
+    scope_kind,
     external_team_id,
     external_space_id,
     external_space_name,
@@ -129,8 +130,10 @@ INSERT INTO tracker_project_bindings (
     sync_direction,
     only_assigned_to_me,
     include_closed,
+    auto_archive_upstream,
     status_map_json,
     last_cursor_ms,
+    sync_state_json,
     last_synced_at,
     last_sync_status,
     last_sync_summary_json,
@@ -142,6 +145,7 @@ INSERT INTO tracker_project_bindings (
     sqlc.arg('project_id'),
     sqlc.arg('connection_id'),
     sqlc.arg('provider'),
+    sqlc.arg('scope_kind'),
     sqlc.arg('external_team_id'),
     sqlc.arg('external_space_id'),
     sqlc.arg('external_space_name'),
@@ -152,8 +156,10 @@ INSERT INTO tracker_project_bindings (
     sqlc.arg('sync_direction'),
     sqlc.arg('only_assigned_to_me'),
     sqlc.arg('include_closed'),
+    sqlc.arg('auto_archive_upstream'),
     sqlc.arg('status_map_json'),
     sqlc.arg('last_cursor_ms'),
+    sqlc.arg('sync_state_json'),
     sqlc.narg('last_synced_at'),
     sqlc.arg('last_sync_status'),
     sqlc.arg('last_sync_summary_json'),
@@ -172,14 +178,28 @@ WHERE tracker_project_bindings.workspace_id = sqlc.arg('workspace_id')
   AND EXISTS (SELECT 1 FROM projects p WHERE p.id = tracker_project_bindings.project_id AND p.deleted_at IS NULL)
   AND EXISTS (SELECT 1 FROM tracker_connections c WHERE c.id = tracker_project_bindings.connection_id AND c.deleted_at IS NULL);
 
--- GetTrackerProjectBindingByUniqueList fetches an active binding matching (workspace, project, provider, list).
+-- GetTrackerProjectBindingByUniqueList fetches an active list binding matching (workspace, project, provider, list).
 -- name: GetTrackerProjectBindingByUniqueList :one
 SELECT *
 FROM tracker_project_bindings
 WHERE tracker_project_bindings.workspace_id = sqlc.arg('workspace_id')
   AND tracker_project_bindings.project_id = sqlc.arg('project_id')
   AND tracker_project_bindings.provider = sqlc.arg('provider')
+  AND tracker_project_bindings.scope_kind = 'list'
   AND tracker_project_bindings.external_list_id = sqlc.arg('external_list_id')
+  AND tracker_project_bindings.deleted_at IS NULL
+  AND EXISTS (SELECT 1 FROM projects p WHERE p.id = tracker_project_bindings.project_id AND p.deleted_at IS NULL)
+  AND EXISTS (SELECT 1 FROM tracker_connections c WHERE c.id = tracker_project_bindings.connection_id AND c.deleted_at IS NULL);
+
+-- GetTrackerProjectBindingByUniqueFolder fetches an active folder binding matching (workspace, project, provider, folder).
+-- name: GetTrackerProjectBindingByUniqueFolder :one
+SELECT *
+FROM tracker_project_bindings
+WHERE tracker_project_bindings.workspace_id = sqlc.arg('workspace_id')
+  AND tracker_project_bindings.project_id = sqlc.arg('project_id')
+  AND tracker_project_bindings.provider = sqlc.arg('provider')
+  AND tracker_project_bindings.scope_kind = 'folder'
+  AND tracker_project_bindings.external_folder_id = sqlc.arg('external_folder_id')
   AND tracker_project_bindings.deleted_at IS NULL
   AND EXISTS (SELECT 1 FROM projects p WHERE p.id = tracker_project_bindings.project_id AND p.deleted_at IS NULL)
   AND EXISTS (SELECT 1 FROM tracker_connections c WHERE c.id = tracker_project_bindings.connection_id AND c.deleted_at IS NULL);
@@ -212,6 +232,7 @@ ORDER BY tracker_project_bindings.created_at ASC;
 UPDATE tracker_project_bindings
 SET
     connection_id = sqlc.arg('connection_id'),
+    scope_kind = sqlc.arg('scope_kind'),
     external_team_id = sqlc.arg('external_team_id'),
     external_space_id = sqlc.arg('external_space_id'),
     external_space_name = sqlc.arg('external_space_name'),
@@ -222,8 +243,10 @@ SET
     sync_direction = sqlc.arg('sync_direction'),
     only_assigned_to_me = sqlc.arg('only_assigned_to_me'),
     include_closed = sqlc.arg('include_closed'),
+    auto_archive_upstream = sqlc.arg('auto_archive_upstream'),
     status_map_json = sqlc.arg('status_map_json'),
     last_cursor_ms = sqlc.arg('last_cursor_ms'),
+    sync_state_json = sqlc.arg('sync_state_json'),
     enabled = sqlc.arg('enabled'),
     updated_at = NOW()
 WHERE workspace_id = sqlc.arg('workspace_id')
@@ -236,6 +259,7 @@ RETURNING *;
 UPDATE tracker_project_bindings
 SET
     last_cursor_ms = sqlc.arg('last_cursor_ms'),
+    sync_state_json = sqlc.arg('sync_state_json'),
     last_synced_at = sqlc.narg('last_synced_at'),
     last_sync_status = sqlc.arg('last_sync_status'),
     last_sync_summary_json = sqlc.arg('last_sync_summary_json'),

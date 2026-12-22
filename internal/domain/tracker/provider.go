@@ -55,6 +55,9 @@ type Client interface {
 	// GetList fetches metadata and ordered workflow statuses for an external list ID.
 	GetList(ctx context.Context, creds Credentials, listID string) (ExternalList, error)
 
+	// ListFolderLists retrieves active or archived lists/sprints contained inside an external folder.
+	ListFolderLists(ctx context.Context, creds Credentials, folderID string, archived bool) ([]ExternalList, error)
+
 	// ListTasks retrieves normalized tasks from an external list matching pagination and incremental filters.
 	ListTasks(ctx context.Context, creds Credentials, opts ListTasksOptions) ([]ExternalTask, error)
 
