@@ -131,6 +131,111 @@ func TestClickUpClient_AuthAndHierarchyAndListTasksAndMutations(t *testing.T) {
 	}
 }
 
+func TestClickUpClient_DiscoverHierarchy_GuestSharedFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	sharedFolders := []clickuptest.MockSharedFolder{
+		{
+			ID:              "sf-1",
+			Name:            "Client Backend",
+			OmitInlineLists: true,
+			Lists: []clickuptest.MockSharedList{
+				{ID: "sl-folder-1", Name: "API Backlog"},
+				{ID: "sl-folder-arch", Name: "Old Sprint", Archived: true},
+			},
+		},
+		{
+			ID:       "sf-arch",
+			Name:     "Archived Folder",
+			Archived: true,
+			Lists:    []clickuptest.MockSharedList{{ID: "sl-never", Name: "Should Skip"}},
+		},
+	}
+	sharedLists := []clickuptest.MockSharedList{
+		{ID: "sl-direct-1", Name: "Direct Shared List"},
+		{ID: "sl-direct-1", Name: "Duplicate Direct Shared List"},
+		{ID: "sl-direct-arch", Name: "Archived Direct List", Archived: true},
+	}
+	sharedTaskLists := []string{"sl-task-1", "sl-direct-1"}
+
+	for _, tc := range []struct {
+		name      string
+		unwrapped bool
+	}{
+		{name: "wrapped shared payload", unwrapped: false},
+		{name: "unwrapped top-level payload", unwrapped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := clickuptest.NewServer()
+			defer srv.Close()
+			srv.SetGuestSharedHierarchy(true, tc.unwrapped, sharedFolders, sharedLists, sharedTaskLists)
+
+			client := clickup.NewClient(clickup.Config{})
+			creds := tracker.Credentials{APIToken: clickuptest.DefaultToken, BaseURL: srv.BaseURL()}
+
+			hier, err := client.DiscoverHierarchy(ctx, creds, "9001")
+			if err != nil {
+				t.Fatalf("DiscoverHierarchy: %v", err)
+			}
+			if len(hier.Teams) != 1 || len(hier.Teams[0].Spaces) != 1 {
+				t.Fatalf("expected 1 team with synthetic shared space, got %+v", hier.Teams)
+			}
+			sp := hier.Teams[0].Spaces[0]
+			if sp.ID != "__shared__" || sp.Name != "Shared with me" {
+				t.Fatalf("unexpected shared space metadata: %+v", sp)
+			}
+			if len(sp.Folders) != 1 || sp.Folders[0].ID != "sf-1" || len(sp.Folders[0].Lists) != 1 {
+				t.Fatalf("expected 1 active folder with 1 active list fetched via /folder/{id}/list, got %+v", sp.Folders)
+			}
+			if sp.Folders[0].Lists[0].ID != "sl-folder-1" || len(sp.Folders[0].Lists[0].Statuses) != 4 {
+				t.Fatalf("expected hydrated statuses on sl-folder-1, got %+v", sp.Folders[0].Lists[0])
+			}
+			if len(sp.FolderlessLists) != 2 {
+				t.Fatalf("expected 2 deduplicated folderless lists (direct + task-owned), got %+v", sp.FolderlessLists)
+			}
+			if sp.FolderlessLists[0].ID != "sl-direct-1" || len(sp.FolderlessLists[0].Statuses) != 4 {
+				t.Fatalf("expected hydrated sl-direct-1, got %+v", sp.FolderlessLists[0])
+			}
+			if sp.FolderlessLists[1].ID != "sl-task-1" || len(sp.FolderlessLists[1].Statuses) != 4 {
+				t.Fatalf("expected hydrated sl-task-1, got %+v", sp.FolderlessLists[1])
+			}
+		})
+	}
+
+	t.Run("member with existing space deduplicates shared lists", func(t *testing.T) {
+		t.Parallel()
+		srv := clickuptest.NewServer()
+		defer srv.Close()
+		srv.SetGuestSharedHierarchy(
+			false,
+			false,
+			nil,
+			[]clickuptest.MockSharedList{
+				{ID: "list-core", Name: "Already Visible In Space"},
+				{ID: "sl-extra", Name: "External Shared List"},
+			},
+			[]string{"list-triage"},
+		)
+
+		client := clickup.NewClient(clickup.Config{})
+		creds := tracker.Credentials{APIToken: clickuptest.DefaultToken, BaseURL: srv.BaseURL()}
+
+		hier, err := client.DiscoverHierarchy(ctx, creds, "9001")
+		if err != nil {
+			t.Fatalf("DiscoverHierarchy: %v", err)
+		}
+		if len(hier.Teams) != 1 || len(hier.Teams[0].Spaces) != 2 {
+			t.Fatalf("expected member space plus shared space, got %+v", hier.Teams)
+		}
+		shared := hier.Teams[0].Spaces[1]
+		if shared.ID != "__shared__" || len(shared.FolderlessLists) != 1 || shared.FolderlessLists[0].ID != "sl-extra" {
+			t.Fatalf("expected only sl-extra in Shared with me, got %+v", shared)
+		}
+	})
+}
+
 func TestClickUpClient_ErrorsRateLimitAndTokenRedaction(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

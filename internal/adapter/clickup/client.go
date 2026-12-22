@@ -40,6 +40,12 @@ const (
 	// defaultRequestTimeout bounds individual HTTP calls when no custom HTTPClient is provided.
 	defaultRequestTimeout = 30 * time.Second
 
+	// sharedSpaceID is the synthetic Space identifier grouping ClickUp Guest shared folders and lists.
+	sharedSpaceID = "__shared__"
+
+	// sharedSpaceName is the display name shown for ClickUp Guest shared hierarchy entries.
+	sharedSpaceName = "Shared with me"
+
 	// defaultMaxRateLimitRetries limits automatic retries on HTTP 429 rate-limit responses.
 	defaultMaxRateLimitRetries = 3
 
@@ -162,6 +168,8 @@ func (c *Client) DiscoverHierarchy(ctx context.Context, creds tracker.Credential
 			return tracker.ExternalHierarchy{}, err
 		}
 		tm.Spaces = make([]tracker.ExternalSpace, 0, len(spacesResp.Spaces))
+		seenFolderIDs := make(map[string]struct{})
+		seenListIDs := make(map[string]struct{})
 		for _, sp := range spacesResp.Spaces {
 			extSpace := tracker.ExternalSpace{
 				ID:   sp.ID.String(),
@@ -174,12 +182,21 @@ func (c *Client) DiscoverHierarchy(ctx context.Context, creds tracker.Credential
 			}
 			extSpace.Folders = make([]tracker.ExternalFolder, 0, len(foldersResp.Folders))
 			for _, f := range foldersResp.Folders {
+				fid := strings.TrimSpace(f.ID.String())
+				if fid != "" {
+					seenFolderIDs[fid] = struct{}{}
+				}
 				lists, lErr := c.hydrateLists(ctx, creds, f.Lists)
 				if lErr != nil {
 					return tracker.ExternalHierarchy{}, lErr
 				}
+				for _, l := range lists {
+					if lid := strings.TrimSpace(l.ID); lid != "" {
+						seenListIDs[lid] = struct{}{}
+					}
+				}
 				extSpace.Folders = append(extSpace.Folders, tracker.ExternalFolder{
-					ID:    f.ID.String(),
+					ID:    fid,
 					Name:  f.Name,
 					Lists: lists,
 				})
@@ -194,8 +211,18 @@ func (c *Client) DiscoverHierarchy(ctx context.Context, creds tracker.Credential
 			if lErr != nil {
 				return tracker.ExternalHierarchy{}, lErr
 			}
+			for _, l := range folderless {
+				if lid := strings.TrimSpace(l.ID); lid != "" {
+					seenListIDs[lid] = struct{}{}
+				}
+			}
 			extSpace.FolderlessLists = folderless
 			tm.Spaces = append(tm.Spaces, extSpace)
+		}
+		if sharedSpace, hasShared, sErr := c.discoverSharedSpace(ctx, creds, tm.ID, len(tm.Spaces) > 0, seenFolderIDs, seenListIDs); sErr != nil {
+			return tracker.ExternalHierarchy{}, sErr
+		} else if hasShared {
+			tm.Spaces = append(tm.Spaces, sharedSpace)
 		}
 		outTeams = append(outTeams, tm)
 	}
@@ -203,6 +230,168 @@ func (c *Client) DiscoverHierarchy(ctx context.Context, creds tracker.Credential
 		User:  user,
 		Teams: outTeams,
 	}, nil
+}
+
+// discoverSharedSpace queries `GET /team/{team_id}/shared` to surface folders,
+// lists, and task-owning lists shared directly with Guest or limited-access
+// accounts that receive zero Spaces from `GET /team/{team_id}/space`.
+func (c *Client) discoverSharedSpace(
+	ctx context.Context,
+	creds tracker.Credentials,
+	teamID string,
+	hasExistingSpaces bool,
+	seenFolderIDs map[string]struct{},
+	seenListIDs map[string]struct{},
+) (tracker.ExternalSpace, bool, error) {
+	const op = "clickup.Client.discoverSharedSpace"
+	var sharedResp cuSharedHierarchyResponse
+	sharedPath := fmt.Sprintf("/team/%s/shared", url.PathEscape(teamID))
+	if err := c.doJSON(ctx, op, creds, http.MethodGet, sharedPath, nil, &sharedResp); err != nil {
+		if ctx.Err() != nil {
+			return tracker.ExternalSpace{}, false, ctx.Err()
+		}
+		if hasExistingSpaces || errors.Is(err, errs.ErrNotFound) || errors.Is(err, errs.ErrPermissionDenied) {
+			return tracker.ExternalSpace{}, false, nil
+		}
+		return tracker.ExternalSpace{}, false, err
+	}
+
+	payload := sharedResp.payload()
+	var sharedFolders []tracker.ExternalFolder
+	var sharedLists []tracker.ExternalList
+
+	for _, f := range payload.Folders {
+		fid := strings.TrimSpace(f.ID.String())
+		if f.Archived || fid == "" {
+			continue
+		}
+		if _, dup := seenFolderIDs[fid]; dup {
+			continue
+		}
+		seenFolderIDs[fid] = struct{}{}
+
+		rawLists := f.Lists
+		if len(rawLists) == 0 {
+			var folderListsResp cuListsResponse
+			folderListsPath := fmt.Sprintf("/folder/%s/list?archived=false", url.PathEscape(fid))
+			if err := c.doJSON(ctx, op, creds, http.MethodGet, folderListsPath, nil, &folderListsResp); err != nil {
+				if ctx.Err() != nil {
+					return tracker.ExternalSpace{}, false, ctx.Err()
+				}
+				if !errors.Is(err, errs.ErrNotFound) && !errors.Is(err, errs.ErrPermissionDenied) {
+					return tracker.ExternalSpace{}, false, err
+				}
+			} else {
+				rawLists = folderListsResp.Lists
+			}
+		}
+
+		filtered := filterUnseenActiveLists(rawLists, seenListIDs)
+		lists, lErr := c.hydrateListsBestEffort(ctx, creds, filtered)
+		if lErr != nil {
+			return tracker.ExternalSpace{}, false, lErr
+		}
+		for _, l := range lists {
+			if lid := strings.TrimSpace(l.ID); lid != "" {
+				seenListIDs[lid] = struct{}{}
+			}
+		}
+		sharedFolders = append(sharedFolders, tracker.ExternalFolder{
+			ID:    fid,
+			Name:  f.Name,
+			Lists: lists,
+		})
+	}
+
+	filteredStandalone := filterUnseenActiveLists(payload.Lists, seenListIDs)
+	standalone, lErr := c.hydrateListsBestEffort(ctx, creds, filteredStandalone)
+	if lErr != nil {
+		return tracker.ExternalSpace{}, false, lErr
+	}
+	for _, l := range standalone {
+		if lid := strings.TrimSpace(l.ID); lid != "" {
+			seenListIDs[lid] = struct{}{}
+		}
+		sharedLists = append(sharedLists, l)
+	}
+
+	for _, t := range payload.Tasks {
+		lid := strings.TrimSpace(t.List.ID.String())
+		if lid == "" {
+			continue
+		}
+		if _, dup := seenListIDs[lid]; dup {
+			continue
+		}
+		full, gErr := c.GetList(ctx, creds, lid)
+		if gErr != nil {
+			if ctx.Err() != nil {
+				return tracker.ExternalSpace{}, false, ctx.Err()
+			}
+			if errors.Is(gErr, errs.ErrNotFound) || errors.Is(gErr, errs.ErrPermissionDenied) {
+				seenListIDs[lid] = struct{}{}
+				continue
+			}
+			return tracker.ExternalSpace{}, false, gErr
+		}
+		seenListIDs[lid] = struct{}{}
+		sharedLists = append(sharedLists, full)
+	}
+
+	if len(sharedFolders) == 0 && len(sharedLists) == 0 {
+		return tracker.ExternalSpace{}, false, nil
+	}
+	return tracker.ExternalSpace{
+		ID:              sharedSpaceID,
+		Name:            sharedSpaceName,
+		Folders:         sharedFolders,
+		FolderlessLists: sharedLists,
+	}, true, nil
+}
+
+// filterUnseenActiveLists excludes archived, empty-ID, or already-seen ClickUp lists.
+func filterUnseenActiveLists(raw []cuList, seenListIDs map[string]struct{}) []cuList {
+	out := make([]cuList, 0, len(raw))
+	localSeen := make(map[string]struct{}, len(raw))
+	for _, l := range raw {
+		lid := strings.TrimSpace(l.ID.String())
+		if l.Archived || lid == "" {
+			continue
+		}
+		if _, dup := seenListIDs[lid]; dup {
+			continue
+		}
+		if _, dup := localSeen[lid]; dup {
+			continue
+		}
+		localSeen[lid] = struct{}{}
+		out = append(out, l)
+	}
+	return out
+}
+
+// hydrateListsBestEffort converts shared ClickUp list payloads and hydrates missing
+// statuses via `GET /list/{id}`, degrading gracefully when a Guest lacks detail permission.
+func (c *Client) hydrateListsBestEffort(ctx context.Context, creds tracker.Credentials, raw []cuList) ([]tracker.ExternalList, error) {
+	out := make([]tracker.ExternalList, 0, len(raw))
+	for _, l := range raw {
+		converted := convertCUList(l)
+		if len(converted.Statuses) == 0 && strings.TrimSpace(converted.ID) != "" {
+			full, err := c.GetList(ctx, creds, converted.ID)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if !errors.Is(err, errs.ErrNotFound) && !errors.Is(err, errs.ErrPermissionDenied) {
+					return nil, err
+				}
+			} else {
+				converted = full
+			}
+		}
+		out = append(out, converted)
+	}
+	return out, nil
 }
 
 // hydrateLists converts ClickUp list payloads into domain ExternalList entries, falling back to
@@ -898,9 +1087,10 @@ type cuFoldersResponse struct {
 }
 
 type cuFolder struct {
-	ID    cuFlexID `json:"id"`
-	Name  string   `json:"name"`
-	Lists []cuList `json:"lists"`
+	ID       cuFlexID `json:"id"`
+	Name     string   `json:"name"`
+	Archived bool     `json:"archived"`
+	Lists    []cuList `json:"lists"`
 }
 
 type cuListsResponse struct {
@@ -910,7 +1100,36 @@ type cuListsResponse struct {
 type cuList struct {
 	ID       cuFlexID   `json:"id"`
 	Name     string     `json:"name"`
+	Archived bool       `json:"archived"`
 	Statuses []cuStatus `json:"statuses"`
+}
+
+// cuSharedPayload models the shared tasks, lists, and folders returned by
+// ClickUp's `GET /team/{team_id}/shared` endpoint.
+type cuSharedPayload struct {
+	Tasks   []cuTask   `json:"tasks"`
+	Lists   []cuList   `json:"lists"`
+	Folders []cuFolder `json:"folders"`
+}
+
+// cuSharedHierarchyResponse supports both ClickUp's wrapped `{"shared": {...}}`
+// payload shape and unwrapped top-level `{"tasks": ..., "lists": ..., "folders": ...}` replies.
+type cuSharedHierarchyResponse struct {
+	Shared  *cuSharedPayload `json:"shared"`
+	Tasks   []cuTask         `json:"tasks"`
+	Lists   []cuList         `json:"lists"`
+	Folders []cuFolder       `json:"folders"`
+}
+
+func (r cuSharedHierarchyResponse) payload() cuSharedPayload {
+	if r.Shared != nil {
+		return *r.Shared
+	}
+	return cuSharedPayload{
+		Tasks:   r.Tasks,
+		Lists:   r.Lists,
+		Folders: r.Folders,
+	}
 }
 
 type cuStatus struct {

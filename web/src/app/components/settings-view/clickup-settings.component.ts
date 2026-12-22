@@ -68,7 +68,7 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
               </span>
             </h2>
             <p class="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400 max-w-2xl">
-              Add one or more Personal API Tokens (<span class="font-medium text-zinc-700 dark:text-zinc-300">ClickUp → Settings → Apps → API Token</span>).
+              Add one or more Personal API Tokens (<span class="font-medium text-zinc-700 dark:text-zinc-300">ClickUp → Personal Avatar (top-right) → Settings → Apps → API Token</span>).
               Tokens are write-only and never returned over RPC or stored in browser storage.
             </p>
           </div>
@@ -442,55 +442,93 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
                   </select>
                 </div>
 
-                <div>
-                  <label class="block text-[11px] text-zinc-500 mb-1">ClickUp Space</label>
-                  <select
-                    [ngModel]="selectedSpaceId()"
-                    (ngModelChange)="onSpaceChange($event)"
-                    class="w-full px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
-                  >
-                    <option value="">Select Space...</option>
-                    @for (sp of availableSpaces(); track sp.id) {
-                      <option [value]="sp.id">{{ sp.name }}</option>
-                    }
-                  </select>
-                </div>
+                @if (availableSpaces().length > 0 && !manualListIdMode()) {
+                  <div>
+                    <label class="block text-[11px] text-zinc-500 mb-1">ClickUp Space</label>
+                    <select
+                      [ngModel]="selectedSpaceId()"
+                      (ngModelChange)="onSpaceChange($event)"
+                      class="w-full px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
+                    >
+                      <option value="">Select Space...</option>
+                      @for (sp of availableSpaces(); track sp.id) {
+                        <option [value]="sp.id">{{ sp.name }}</option>
+                      }
+                    </select>
+                  </div>
 
-                <div>
-                  <label class="block text-[11px] text-zinc-500 mb-1">Folder / Group</label>
-                  <select
-                    [ngModel]="selectedFolderKey()"
-                    (ngModelChange)="onFolderChange($event)"
-                    class="w-full px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
-                  >
-                    <option value="__folderless__">Folderless Lists</option>
-                    @for (f of availableFolders(); track f.id) {
-                      <option [value]="f.id">{{ f.name }}</option>
-                    }
-                  </select>
-                </div>
+                  <div>
+                    <label class="block text-[11px] text-zinc-500 mb-1">Folder / Group</label>
+                    <select
+                      [ngModel]="selectedFolderKey()"
+                      (ngModelChange)="onFolderChange($event)"
+                      class="w-full px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
+                    >
+                      <option value="__folderless__">Folderless Lists</option>
+                      @for (f of availableFolders(); track f.id) {
+                        <option [value]="f.id">{{ f.name }}</option>
+                      }
+                    </select>
+                  </div>
 
-                <div>
-                  <label class="block text-[11px] text-zinc-500 mb-1">ClickUp List</label>
-                  <select
-                    [ngModel]="selectedListId()"
-                    (ngModelChange)="onListChange($event)"
-                    class="w-full px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
-                  >
-                    <option value="">Select List...</option>
-                    @for (l of availableLists(); track l.id) {
-                      <option [value]="l.id">{{ l.name }}</option>
+                  <div>
+                    <div class="flex items-center justify-between gap-2 mb-1">
+                      <label class="block text-[11px] text-zinc-500">ClickUp List</label>
+                      <button
+                        type="button"
+                        (click)="manualListIdMode.set(true)"
+                        class="text-[10px] text-sky-600 dark:text-sky-400 hover:underline"
+                      >
+                        Or enter List ID / URL manually
+                      </button>
+                    </div>
+                    <select
+                      [ngModel]="selectedListId()"
+                      (ngModelChange)="onListChange($event)"
+                      class="w-full px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
+                    >
+                      <option value="">Select List...</option>
+                      @for (l of availableLists(); track l.id) {
+                        <option [value]="l.id">{{ l.name }}</option>
+                      }
+                    </select>
+                  </div>
+                } @else {
+                  <div class="md:col-span-2">
+                    <div class="flex items-center justify-between gap-2 mb-1">
+                      <label class="block text-[11px] text-zinc-500">ClickUp List ID or URL</label>
+                      @if (availableSpaces().length > 0) {
+                        <button
+                          type="button"
+                          (click)="manualListIdMode.set(false)"
+                          class="text-[10px] text-sky-600 dark:text-sky-400 hover:underline"
+                        >
+                          Pick from discovered Lists
+                        </button>
+                      }
+                    </div>
+                    <input
+                      type="text"
+                      [ngModel]="selectedListId()"
+                      (ngModelChange)="onManualListIdChange($event)"
+                      placeholder="90123456 or https://app.clickup.com/.../v/li/90123456"
+                      class="w-full px-2.5 py-1.5 rounded-md text-xs font-mono bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
+                    />
+                    @if (availableSpaces().length === 0) {
+                      <p class="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                        No Spaces or shared Lists found in this Workspace — paste a ClickUp List ID or List URL directly.
+                      </p>
                     }
-                  </select>
-                </div>
+                  </div>
+                }
               } @else {
                 <div>
-                  <label class="block text-[11px] text-zinc-500 mb-1">ClickUp List ID (or click Discover Lists)</label>
+                  <label class="block text-[11px] text-zinc-500 mb-1">ClickUp List ID or URL</label>
                   <input
                     type="text"
                     [ngModel]="selectedListId()"
-                    (ngModelChange)="selectedListId.set($event)"
-                    placeholder="90123456"
+                    (ngModelChange)="onManualListIdChange($event)"
+                    placeholder="90123456 or https://app.clickup.com/.../v/li/90123456"
                     class="w-full px-2.5 py-1.5 rounded-md text-xs font-mono bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
                   />
                 </div>
@@ -839,6 +877,7 @@ export class ClickUpSettingsComponent {
   readonly selectedFolderName = signal<string>('');
   readonly selectedListId = signal<string>('');
   readonly selectedListName = signal<string>('');
+  readonly manualListIdMode = signal<boolean>(false);
   readonly syncDirection = signal<TrackerSyncDirection>('TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS');
   readonly onlyAssignedToMe = signal<boolean>(false);
   readonly includeClosed = signal<boolean>(false);
@@ -1129,11 +1168,18 @@ export class ClickUpSettingsComponent {
     this.store.discoverTrackerHierarchy({
       payload: { connectionId },
       onSuccess: (hier) => {
+        if (hier.teams.some((tm) => tm.spaces.length > 0)) {
+          this.manualListIdMode.set(false);
+        }
         if (!this.editingBindingId() && !this.selectedTeamId() && hier.teams.length > 0) {
           this.onTeamChange(hier.teams[0].id);
         }
       },
     });
+  }
+
+  onManualListIdChange(raw: string): void {
+    this.selectedListId.set(extractClickUpListID(raw));
   }
 
   onConnectionChange(connectionId: string): void {
@@ -1145,6 +1191,7 @@ export class ClickUpSettingsComponent {
     this.selectedFolderName.set('');
     this.selectedListId.set('');
     this.selectedListName.set('');
+    this.manualListIdMode.set(false);
     this.pullMapDraft.set({});
     this.pushMapDraft.set({});
     const conn = this.clickUpConnections().find((c) => c.id === connectionId);
@@ -1252,7 +1299,7 @@ export class ClickUpSettingsComponent {
 
   saveBinding(): void {
     const pid = this.selectedProjectId();
-    const lid = this.selectedListId().trim();
+    const lid = extractClickUpListID(this.selectedListId());
     if (!pid || !lid) {
       return;
     }
@@ -1325,6 +1372,7 @@ export class ClickUpSettingsComponent {
     this.selectedFolderName.set('');
     this.selectedListId.set('');
     this.selectedListName.set('');
+    this.manualListIdMode.set(false);
     this.onlyAssignedToMe.set(false);
     this.includeClosed.set(false);
     this.bindingEnabled.set(true);
@@ -1407,4 +1455,17 @@ function suggestPullStatus(name: string, type: string): TaskStatus {
   if (normType === 'closed' || normType === 'done') return 'done';
   if (normType === 'custom') return 'in_progress';
   return 'ready';
+}
+
+function extractClickUpListID(raw: string): string {
+  const trimmed = raw.trim();
+  const liMatch = /\/li\/([a-zA-Z0-9_-]+)/i.exec(trimmed);
+  if (liMatch?.[1]) {
+    return liMatch[1];
+  }
+  const sixMatch = /\/6-([0-9]+)-[0-9]+/i.exec(trimmed);
+  if (sixMatch?.[1]) {
+    return sixMatch[1];
+  }
+  return trimmed;
 }

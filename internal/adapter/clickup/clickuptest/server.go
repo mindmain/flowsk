@@ -114,9 +114,14 @@ type Server struct {
 	spaceName       string
 	folderID        string
 	folderName      string
-	lists           map[string]mockList
-	tasks           map[string]*MockTask
-	pageSize        int
+	lists             map[string]mockList
+	tasks             map[string]*MockTask
+	guestNoSpaces     bool
+	sharedUnwrapped   bool
+	sharedFolders     []MockSharedFolder
+	sharedLists       []MockSharedList
+	sharedTaskListIDs []string
+	pageSize          int
 	rateLimitBursts int
 	retryAfterSec   int
 	authHeaders     []string
@@ -130,7 +135,35 @@ type mockList struct {
 	id         string
 	name       string
 	folderless bool
+	sharedOnly bool
 	statuses   []MockStatus
+}
+
+// MockSharedList models a shared ClickUp list returned by `GET /team/{id}/shared`
+// or `GET /folder/{id}/list` for Guest/limited-access accounts.
+type MockSharedList struct {
+	// ID is the unique ClickUp list identifier.
+	ID string
+	// Name is the display name of the shared list.
+	Name string
+	// Statuses lists workflow statuses served by `GET /list/{id}` (and inline when omitted).
+	Statuses []MockStatus
+	// Archived marks archived lists that discovery must skip.
+	Archived bool
+}
+
+// MockSharedFolder models a shared ClickUp folder returned by `GET /team/{id}/shared`.
+type MockSharedFolder struct {
+	// ID is the unique ClickUp folder identifier.
+	ID string
+	// Name is the display name of the shared folder.
+	Name string
+	// Lists holds child lists inside the shared folder.
+	Lists []MockSharedList
+	// OmitInlineLists omits `lists` in `/team/{id}/shared` so callers must fetch `/folder/{id}/list`.
+	OmitInlineLists bool
+	// Archived marks archived folders that discovery must skip.
+	Archived bool
 }
 
 // DefaultToken is the default valid Personal API Token recognized by a new mock Server.
@@ -228,6 +261,80 @@ func (s *Server) SetToken(token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expectedToken = token
+}
+
+// SetGuestSharedHierarchy configures the mock server to emulate ClickUp Guest
+// visibility on `GET /team/{id}/space`, `GET /team/{id}/shared`, and `GET /folder/{id}/list`.
+// Every non-empty shared list is also registered in `s.lists` so `GET /list/{id}` and
+// `ListTasks` resolve it cleanly.
+func (s *Server) SetGuestSharedHierarchy(
+	noSpaces bool,
+	unwrapped bool,
+	folders []MockSharedFolder,
+	lists []MockSharedList,
+	taskListIDs []string,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.guestNoSpaces = noSpaces
+	s.sharedUnwrapped = unwrapped
+	s.sharedFolders = slices.Clone(folders)
+	for i := range s.sharedFolders {
+		s.sharedFolders[i].Lists = slices.Clone(folders[i].Lists)
+		for _, l := range s.sharedFolders[i].Lists {
+			if l.ID == "" {
+				continue
+			}
+			if _, exists := s.lists[l.ID]; exists {
+				continue
+			}
+			statuses := slices.Clone(l.Statuses)
+			if len(statuses) == 0 {
+				statuses = defaultMockStatuses()
+			}
+			s.lists[l.ID] = mockList{
+				id:         l.ID,
+				name:       l.Name,
+				sharedOnly: true,
+				statuses:   statuses,
+			}
+		}
+	}
+	s.sharedLists = slices.Clone(lists)
+	for _, l := range s.sharedLists {
+		if l.ID == "" {
+			continue
+		}
+		if _, exists := s.lists[l.ID]; exists {
+			continue
+		}
+		statuses := slices.Clone(l.Statuses)
+		if len(statuses) == 0 {
+			statuses = defaultMockStatuses()
+		}
+		s.lists[l.ID] = mockList{
+			id:         l.ID,
+			name:       l.Name,
+			folderless: true,
+			sharedOnly: true,
+			statuses:   statuses,
+		}
+	}
+	s.sharedTaskListIDs = slices.Clone(taskListIDs)
+	for _, lid := range s.sharedTaskListIDs {
+		if lid == "" {
+			continue
+		}
+		if _, exists := s.lists[lid]; !exists {
+			s.lists[lid] = mockList{
+				id:         lid,
+				name:       "Shared Task List " + lid,
+				folderless: true,
+				sharedOnly: true,
+				statuses:   defaultMockStatuses(),
+			}
+		}
+	}
 }
 
 // SetPageSize overrides the maximum number of tasks returned per `GET /list/{id}/task` page.
@@ -354,9 +461,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/team/") && strings.HasSuffix(path, "/space"):
 		teamID := strings.TrimSuffix(strings.TrimPrefix(path, "/team/"), "/space")
 		s.handleSpaces(w, teamID)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/team/") && strings.HasSuffix(path, "/shared"):
+		teamID := strings.TrimSuffix(strings.TrimPrefix(path, "/team/"), "/shared")
+		s.handleSharedHierarchy(w, teamID)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/space/") && strings.HasSuffix(path, "/folder"):
 		spaceID := strings.TrimSuffix(strings.TrimPrefix(path, "/space/"), "/folder")
 		s.handleFolders(w, spaceID)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/folder/") && strings.HasSuffix(path, "/list"):
+		folderID := strings.TrimSuffix(strings.TrimPrefix(path, "/folder/"), "/list")
+		s.handleFolderLists(w, folderID)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/space/") && strings.HasSuffix(path, "/list"):
 		spaceID := strings.TrimSuffix(strings.TrimPrefix(path, "/space/"), "/list")
 		s.handleFolderlessLists(w, spaceID)
@@ -411,11 +524,90 @@ func (s *Server) handleSpaces(w http.ResponseWriter, teamID string) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"err": "Team not found"})
 		return
 	}
+	if s.guestNoSpaces {
+		writeJSON(w, http.StatusOK, map[string]any{"spaces": []map[string]any{}})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"spaces": []map[string]any{
 			{"id": s.spaceID, "name": s.spaceName},
 		},
 	})
+}
+
+func (s *Server) handleSharedHierarchy(w http.ResponseWriter, teamID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if teamID != s.teamID {
+		writeJSON(w, http.StatusNotFound, map[string]any{"err": "Team not found"})
+		return
+	}
+	folders := make([]map[string]any, 0, len(s.sharedFolders))
+	for _, f := range s.sharedFolders {
+		entry := map[string]any{
+			"id":       f.ID,
+			"name":     f.Name,
+			"archived": f.Archived,
+		}
+		if !f.OmitInlineLists {
+			fLists := make([]map[string]any, 0, len(f.Lists))
+			for _, l := range f.Lists {
+				fLists = append(fLists, map[string]any{
+					"id":       l.ID,
+					"name":     l.Name,
+					"archived": l.Archived,
+				})
+			}
+			entry["lists"] = fLists
+		}
+		folders = append(folders, entry)
+	}
+	lists := make([]map[string]any, 0, len(s.sharedLists))
+	for _, l := range s.sharedLists {
+		lists = append(lists, map[string]any{
+			"id":       l.ID,
+			"name":     l.Name,
+			"archived": l.Archived,
+		})
+	}
+	tasks := make([]map[string]any, 0, len(s.sharedTaskListIDs))
+	for i, lid := range s.sharedTaskListIDs {
+		tasks = append(tasks, map[string]any{
+			"id":   fmt.Sprintf("shared-task-%d", i+1),
+			"name": "Shared Task",
+			"list": map[string]any{"id": lid},
+		})
+	}
+	body := map[string]any{
+		"folders": folders,
+		"lists":   lists,
+		"tasks":   tasks,
+	}
+	if s.sharedUnwrapped {
+		writeJSON(w, http.StatusOK, body)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"shared": body})
+}
+
+func (s *Server) handleFolderLists(w http.ResponseWriter, folderID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.sharedFolders {
+		if f.ID == folderID {
+			out := make([]map[string]any, 0, len(f.Lists))
+			for _, l := range f.Lists {
+				out = append(out, map[string]any{
+					"id":       l.ID,
+					"name":     l.Name,
+					"archived": l.Archived,
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"lists": out})
+			return
+		}
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{"err": "Folder not found"})
 }
 
 func (s *Server) handleFolders(w http.ResponseWriter, spaceID string) {
@@ -427,7 +619,7 @@ func (s *Server) handleFolders(w http.ResponseWriter, spaceID string) {
 	}
 	var folderLists []map[string]any
 	for _, l := range s.lists {
-		if !l.folderless {
+		if !l.folderless && !l.sharedOnly {
 			folderLists = append(folderLists, map[string]any{
 				"id":       l.id,
 				"name":     l.name,
@@ -458,7 +650,7 @@ func (s *Server) handleFolderlessLists(w http.ResponseWriter, spaceID string) {
 	}
 	var out []map[string]any
 	for _, l := range s.lists {
-		if l.folderless {
+		if l.folderless && !l.sharedOnly {
 			out = append(out, map[string]any{
 				"id":       l.id,
 				"name":     l.name,
