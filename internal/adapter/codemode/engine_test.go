@@ -92,6 +92,7 @@ func setupCodeModeTestEnv(t *testing.T) (*codemode.Engine, *sqlite.Adapter, cont
 		ObjectiveRepo: adapter.ObjectiveRepository(),
 		TaskRepo:      adapter.TaskRepository(),
 		QuestionRepo:  adapter.QuestionRepository(),
+		WebhookRepo:   adapter.WebhookRepository(),
 	})
 	return eng, adapter, authCtx, wsID, proj.ID
 }
@@ -2445,6 +2446,112 @@ func TestCodeModeEngine_BranchScopingAndBundles(t *testing.T) {
 			Script:           badScript,
 		}); !errors.Is(badErr, errs.ErrValidation) {
 			t.Fatalf("expected ErrValidation (TypeError) for %q, got %v", badScript, badErr)
+		}
+	}
+}
+
+func TestCodeModeEngine_WebhooksCRUDConfigAndDryRun(t *testing.T) {
+	t.Parallel()
+	eng, _, ctx, wsID, projID := setupCodeModeTestEnv(t)
+
+	// 1. Dry-run create MUST return signingToken and roll back completely.
+	dryRes, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		DryRun:           true,
+		Script: `
+			const cfg = flowsk.webhooks.config();
+			const created = flowsk.webhooks.create({
+				name: "Dry Hook",
+				targetUrl: "https://hooks.internal.example/dry",
+				events: ["plan.completed", "question.all_answered"]
+			});
+			return { cfgToken: cfg.signingToken, hookToken: created.signingToken, enabled: created.enabled, id: created.id };
+		`,
+	})
+	if err != nil {
+		t.Fatalf("DryRun create failed: %v", err)
+	}
+	dm := dryRes.Value.(map[string]any)
+	if dm["cfgToken"] == "" || dm["cfgToken"] != dm["hookToken"] || dm["enabled"] != true {
+		t.Fatalf("unexpected dry-run webhook create result: %+v", dm)
+	}
+	afterDry, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script:           `return flowsk.webhooks.list();`,
+	})
+	if err != nil {
+		t.Fatalf("list after DryRun failed: %v", err)
+	}
+	if items, ok := afterDry.Value.([]map[string]any); ok {
+		if len(items) != 0 {
+			t.Fatalf("expected 0 webhooks after DryRun rollback, got %+v", items)
+		}
+	} else if itemsAny, ok := afterDry.Value.([]any); !ok || len(itemsAny) != 0 {
+		t.Fatalf("expected 0 webhooks after DryRun rollback, got %#v", afterDry.Value)
+	}
+
+	// 2. Live CRUD cycle: create -> get -> list (no signingToken) -> update -> delete.
+	liveRes, err := eng.Execute(ctx, codemode.ExecuteInput{
+		WorkspaceID:      wsID,
+		DefaultProjectID: &projID,
+		Script: `
+			const created = flowsk.webhooks.create({
+				name: "Agent Hook",
+				targetUrl: "https://hooks.internal.example/live",
+				events: ["plan.completed"]
+			});
+			const fetched = flowsk.webhooks.get(created.id);
+			const listed = flowsk.webhooks.list();
+			const updated = flowsk.webhooks.update(created.id, {
+				name: "Agent Hook Updated",
+				url: "https://hooks.internal.example/v2",
+				events: ["question.all_answered"],
+				enabled: false
+			});
+			const del = flowsk.webhooks.delete(created.id);
+			const afterDel = flowsk.webhooks.list();
+			return {
+				createdToken: created.signingToken,
+				hasTokenInList: Object.prototype.hasOwnProperty.call(listed[0], "signingToken"),
+				fetchedName: fetched.name,
+				updatedName: updated.name,
+				updatedUrl: updated.targetUrl,
+				updatedEnabled: updated.enabled,
+				updatedEvents: updated.events,
+				deleted: del.deleted,
+				remaining: afterDel.length
+			};
+		`,
+	})
+	if err != nil {
+		t.Fatalf("live CRUD failed: %v", err)
+	}
+	lm := liveRes.Value.(map[string]any)
+	if lm["createdToken"] == "" || lm["hasTokenInList"] != false {
+		t.Fatalf("unexpected token visibility: %+v", lm)
+	}
+	if lm["fetchedName"] != "Agent Hook" || lm["updatedName"] != "Agent Hook Updated" ||
+		lm["updatedUrl"] != "https://hooks.internal.example/v2" || lm["updatedEnabled"] != false ||
+		lm["deleted"] != true || lm["remaining"] != int64(0) {
+		t.Fatalf("unexpected CRUD results: %+v", lm)
+	}
+
+	// 3. Invalid URL/event and sandbox absence of test/rotateToken.
+	for _, badScript := range []string{
+		`return flowsk.webhooks.create({ name: "Bad", targetUrl: "ftp://invalid", events: ["*"] });`,
+		`return flowsk.webhooks.create({ name: "Bad", targetUrl: "https://example.com/h", events: [] });`,
+		`return flowsk.webhooks.create({ name: "Bad", targetUrl: "https://example.com/h", events: ["*"], enabled: "yes" });`,
+		`return typeof flowsk.webhooks.test === "undefined" && typeof flowsk.webhooks.rotateToken === "undefined" ? (() => { throw new Error("ok-absent"); })() : null;`,
+	} {
+		_, bErr := eng.Execute(ctx, codemode.ExecuteInput{
+			WorkspaceID:      wsID,
+			DefaultProjectID: &projID,
+			Script:           badScript,
+		})
+		if bErr == nil {
+			t.Fatalf("expected error for %q", badScript)
 		}
 	}
 }

@@ -367,3 +367,27 @@ func TestSearchCodeModeSDK_IntegrationsDiscovery(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchCodeModeSDK_WebhooksCRUDDiscovery(t *testing.T) {
+	t.Parallel()
+
+	hits := language.SearchCodeModeSDK("flowsk.webhooks")
+	hitNames := make(map[string]bool, len(hits))
+	for _, h := range hits {
+		hitNames[h.Name] = true
+	}
+	for _, want := range []string{
+		"flowsk.webhooks.events",
+		"flowsk.webhooks.config",
+		"flowsk.webhooks.list",
+		"flowsk.webhooks.get",
+		"flowsk.webhooks.create",
+		"flowsk.webhooks.update",
+		"flowsk.webhooks.delete",
+		"flowsk.webhooks.deliveries",
+	} {
+		if !hitNames[want] {
+			t.Errorf("SearchCodeModeSDK(\"flowsk.webhooks\") missing %q", want)
+		}
+	}
+}

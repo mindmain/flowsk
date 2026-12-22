@@ -299,6 +299,16 @@ declare const flowsk: {
     status(opts?: { provider?: "clickup"; project?: string }): { provider: string; connection: TrackerConnection | null; bindings: TrackerProjectBinding[] };
     sync(opts?: { provider?: "clickup"; project?: string; bindingId?: string; dryRun?: boolean }): { provider: string; summary: TrackerSyncRunSummary; bindings: TrackerSyncRunSummary[] };
   };
+  webhooks: { // zero outbound HTTP egress (no test/rotateToken in sandbox); config() & create() return visible project signingToken
+    events(): WebhookEventDescriptor[];
+    config(opts?: string | { project?: string }): { projectId: string; workspaceId: string; signingToken: string; createdAt: string; updatedAt: string };
+    list(opts?: string | { project?: string }): ProjectWebhook[];
+    get(webhookId: string): ProjectWebhook;
+    create(in: { project?: string; name?: string; targetUrl?: string; url?: string; events: string[]; enabled?: boolean }): ProjectWebhook & { signingToken: string };
+    update(webhookId: string, patch: { name?: string; targetUrl?: string; url?: string; events?: string[]; enabled?: boolean }): ProjectWebhook;
+    delete(webhookId: string): { id: string; deleted: boolean };
+    deliveries(opts?: { project?: string; webhookId?: string; limit?: number }): WebhookDelivery[];
+  };
   snapshots: {
     create(label?: string): Snapshot;
     list(): Snapshot[];
@@ -307,6 +317,7 @@ declare const flowsk: {
     prune(keepLatest?: number): { kept: number; removed: number; dryRun: boolean };
   };
 };
+// TrackerConnection returns redacted metadata only (hasApiToken, apiTokenHint) and NEVER exposes raw API tokens; outer dry_run: true forces flowsk.integrations.sync({ dryRun: true }). TrackerProjectBinding exposes scopeKind ("list" | "folder") and autoArchiveUpstream; TrackerSyncRunSummary exposes archived.
 // Task & TaskDetail expose gitBranch, externalId, externalProvider, externalUrl, externalStatus, externalUpdatedAt, lastSyncedAt, externalUpstreamDrifted, markdown (when hasMarkdownDoc is true), and questions (linked non-dismissed Question[] on TaskDetail).
 // Goal exposes gitBranch; Question exposes gitBranch alongside id, key, identifier, sequenceNumber, project, projectId, objective, objectiveId, task, taskId, tasks, taskIds, title, context, status ("open" | "submitted" | "answered" | "dismissed"), priority (0..4), mode ("text" | "single_select" | "multi_select"), options, allowCustom, selectedOptionIds, answer, submittedAt, submittedNote, externalProvider, externalTaskId, externalCommentId, externalCommentUrl, externalReplies (read-only synced thread replies: {id, authorId, authorName, body, createdAt, isSelf}[]), externalLastSyncedAt, askedByActorId, answeredByActorId, answeredAt, createdAt, updatedAt.
 // Snapshot exposes id, filename, sizeBytes, checksumSha256, createdAt (zero host filesystem paths).`
@@ -705,21 +716,56 @@ func CodeModeSDKCatalog() []SDKMethodDoc {
 			Name:      "flowsk.webhooks.events",
 			Category:  "webhooks",
 			Signature: "flowsk.webhooks.events(): WebhookEventDescriptor[]",
-			Summary:   "Lists all supported outbound webhook event types (read-only; zero network egress).",
+			Summary:   "Lists all supported outbound webhook event types (zero network egress).",
 			Example:   `return flowsk.webhooks.events();`,
+		},
+		{
+			Name:      "flowsk.webhooks.config",
+			Category:  "webhooks",
+			Signature: "flowsk.webhooks.config(opts?: string | { project? }): { projectId, workspaceId, signingToken, createdAt, updatedAt }",
+			Summary:   "Returns (lazily creating if absent) the project's shared visible webhook signingToken configuration.",
+			Example:   `return flowsk.webhooks.config({ project: "CORE" });`,
 		},
 		{
 			Name:      "flowsk.webhooks.list",
 			Category:  "webhooks",
 			Signature: "flowsk.webhooks.list(opts?: string | { project? }): ProjectWebhook[]",
-			Summary:   "Lists active outbound webhook subscriptions without exposing signing tokens (read-only).",
+			Summary:   "Lists active outbound webhook subscriptions for the workspace or one project (without repeating signingToken).",
 			Example:   `return flowsk.webhooks.list({ project: "CORE" });`,
+		},
+		{
+			Name:      "flowsk.webhooks.get",
+			Category:  "webhooks",
+			Signature: "flowsk.webhooks.get(webhookId: string): ProjectWebhook",
+			Summary:   "Retrieves a single active outbound webhook subscription by UUID.",
+			Example:   `return flowsk.webhooks.get("019...");`,
+		},
+		{
+			Name:      "flowsk.webhooks.create",
+			Category:  "webhooks",
+			Signature: "flowsk.webhooks.create({ project?, name?, targetUrl, events, enabled? }): ProjectWebhook & { signingToken: string }",
+			Summary:   "Creates an outbound HTTP POST webhook subscription atomically (honoring dryRun) and returns it alongside the project's visible signingToken.",
+			Example:   `return flowsk.webhooks.create({ name: "CI Trigger", targetUrl: "https://hooks.internal/flowsk", events: ["plan.completed", "question.all_answered"] });`,
+		},
+		{
+			Name:      "flowsk.webhooks.update",
+			Category:  "webhooks",
+			Signature: "flowsk.webhooks.update(webhookId: string, { name?, targetUrl?, events?, enabled? }): ProjectWebhook",
+			Summary:   "Updates mutable fields (name, targetUrl, events, enabled) of an active webhook subscription atomically.",
+			Example:   `return flowsk.webhooks.update("019...", { enabled: false });`,
+		},
+		{
+			Name:      "flowsk.webhooks.delete",
+			Category:  "webhooks",
+			Signature: "flowsk.webhooks.delete(webhookId: string): { id: string, deleted: boolean }",
+			Summary:   "Soft-deletes an active outbound webhook subscription atomically inside the active transaction.",
+			Example:   `return flowsk.webhooks.delete("019...");`,
 		},
 		{
 			Name:      "flowsk.webhooks.deliveries",
 			Category:  "webhooks",
 			Signature: "flowsk.webhooks.deliveries(opts?: { project?, webhookId?, limit? }): WebhookDelivery[]",
-			Summary:   "Lists recent outbound webhook deliveries for a project (read-only; zero signing token exposure).",
+			Summary:   "Lists recent outbound webhook delivery log entries for a project (zero signingToken exposure).",
 			Example:   `return flowsk.webhooks.deliveries({ project: "CORE", limit: 20 });`,
 		},
 		{

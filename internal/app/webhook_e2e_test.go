@@ -180,18 +180,57 @@ func TestAppWebhook_EndToEndLiveDeliveryRetryAndDryRun(t *testing.T) {
 		t.Fatalf("TransitionTask failed: %v", err)
 	}
 
-	// Verify read-only Code Mode flowsk.webhooks.* never leaks signingToken!
+	// Verify Code Mode flowsk.webhooks.{config,create,get,list,update,delete,deliveries}:
+	// config() and create() expose the project's visible signingToken, while list()/deliveries() omit it.
 	cmRes, err := eng.codeMode.Execute(authCtx, codemode.ExecuteInput{
 		WorkspaceID:      ws.ID,
 		DefaultProjectID: &proj.ID,
-		Script:           `return { events: flowsk.webhooks.events().length, hooks: flowsk.webhooks.list(), dels: flowsk.webhooks.deliveries({ limit: 5 }).length };`,
+		Script:           `return { cfgToken: flowsk.webhooks.config().signingToken, events: flowsk.webhooks.events().length, hooks: flowsk.webhooks.list(), dels: flowsk.webhooks.deliveries({ limit: 5 }) };`,
 	})
 	if err != nil {
 		t.Fatalf("codemode webhooks read failed: %v", err)
 	}
-	rawCM, _ := json.Marshal(cmRes.Value)
-	if string(rawCM) == "" || bytesContainsString(rawCM, cfg.SigningToken) {
-		t.Fatalf("codemode webhooks MUST NOT expose signingToken; got %s", string(rawCM))
+	cmMap := cmRes.Value.(map[string]any)
+	if cmMap["cfgToken"] != cfg.SigningToken {
+		t.Fatalf("codemode webhooks.config() token mismatch: got %v want %s", cmMap["cfgToken"], cfg.SigningToken)
+	}
+	listJSON, _ := json.Marshal(map[string]any{"hooks": cmMap["hooks"], "dels": cmMap["dels"]})
+	if bytesContainsString(listJSON, cfg.SigningToken) {
+		t.Fatalf("codemode webhooks.list/deliveries should not repeat signingToken; got %s", string(listJSON))
+	}
+
+	// Verify a webhook created by an agent via Code Mode receives live signed HTTP POST events!
+	agentRecvCalls := 0
+	agentRecv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Flowsk-Token") == cfg.SigningToken && r.Header.Get("X-Flowsk-Event") == "task.created" {
+			mu.Lock()
+			agentRecvCalls++
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer agentRecv.Close()
+	if _, err := eng.codeMode.Execute(authCtx, codemode.ExecuteInput{
+		WorkspaceID:      ws.ID,
+		DefaultProjectID: &proj.ID,
+		Script:           `return flowsk.webhooks.create({ name: "Agent Live", targetUrl: ` + mustQuoteJSON(agentRecv.URL) + `, events: ["task.created"] });`,
+	}); err != nil {
+		t.Fatalf("codemode webhooks.create live failed: %v", err)
+	}
+	if _, err := eng.taskSvc.CreateTask(authCtx, task.CreateTaskInput{
+		WorkspaceID: ws.ID,
+		ProjectID:   proj.ID,
+		ObjectiveID: &obj.ID,
+		Title:       "Trigger agent-created webhook",
+		Status:      task.StatusReady,
+	}); err != nil {
+		t.Fatalf("CreateTask for agent webhook failed: %v", err)
+	}
+	mu.Lock()
+	gotAgentCalls := agentRecvCalls
+	mu.Unlock()
+	if gotAgentCalls != 1 {
+		t.Fatalf("expected agent-created webhook to receive 1 task.created POST, got %d", gotAgentCalls)
 	}
 
 	// Wait briefly and force retry dispatch for the 500 -> 200 task.status_changed delivery.
@@ -242,6 +281,11 @@ func TestAppWebhook_EndToEndLiveDeliveryRetryAndDryRun(t *testing.T) {
 	}
 	// Suppress unused import warning on uuid if needed.
 	_ = uuid.Nil
+}
+
+func mustQuoteJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 func bytesContainsString(b []byte, needle string) bool {

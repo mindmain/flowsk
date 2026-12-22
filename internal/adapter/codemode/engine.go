@@ -2770,7 +2770,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		if syncErr != nil {
 			s.throwErr(vm, syncErr)
 		}
-		if !effectiveDryRun && (res.Summary.Created > 0 || res.Summary.Updated > 0 || res.Summary.Pushed > 0 || res.Summary.Drifted > 0 || res.Summary.QuestionRepliesSynced > 0) {
+		if !effectiveDryRun && (res.Summary.Created > 0 || res.Summary.Updated > 0 || res.Summary.Pushed > 0 || res.Summary.Drifted > 0 || res.Summary.Archived > 0 || res.Summary.QuestionRepliesSynced > 0) {
 			s.mutations++
 		}
 		bindingMaps := make([]map[string]any, 0, len(res.Bindings))
@@ -2799,6 +2799,44 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		}
 		return vm.ToValue(out)
 	}))
+	_ = webhooksObj.Set("config", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.webhooks.config"
+		if s.webhookSvc == nil {
+			s.throwErr(vm, errs.New(errs.ErrNotImplemented, op, "webhook service is not configured in this sandbox"))
+		}
+		projRef := ""
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			if m, ok := exportJSValue(call.Arguments[0]).(map[string]any); ok {
+				projRef = strField(m, "project", "projectId", "project_id")
+			} else {
+				projRef = strings.TrimSpace(optArgString(call, 0))
+			}
+		}
+		p, err := s.resolveProject(projRef)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		cfg, err := s.webhookSvc.GetProjectConfig(s.ctx, s.wsID, p.ID)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		return vm.ToValue(webhookConfigMap(cfg))
+	}))
+	_ = webhooksObj.Set("get", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.webhooks.get"
+		if s.webhookSvc == nil {
+			s.throwErr(vm, errs.New(errs.ErrNotImplemented, op, "webhook service is not configured in this sandbox"))
+		}
+		whID, err := uuid.Parse(strings.TrimSpace(optArgString(call, 0)))
+		if err != nil || whID == uuid.Nil {
+			s.throwErr(vm, errs.Validation(op, "webhookId must be a valid non-nil UUID"))
+		}
+		w, err := s.webhookSvc.GetWebhook(s.ctx, s.wsID, whID)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		return vm.ToValue(webhookMap(w))
+	}))
 	_ = webhooksObj.Set("list", s.hostFn(func(call goja.FunctionCall) goja.Value {
 		if s.webhookSvc == nil {
 			return vm.ToValue([]map[string]any{})
@@ -2806,7 +2844,7 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		var projID *uuid.UUID
 		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
 			if m, ok := exportJSValue(call.Arguments[0]).(map[string]any); ok {
-				if ref := strField(m, "project"); ref != "" {
+				if ref := strField(m, "project", "projectId", "project_id"); ref != "" {
 					p, err := s.resolveProject(ref)
 					if err != nil {
 						s.throwErr(vm, err)
@@ -2829,23 +2867,110 @@ func (s *scriptSession) bindGlobals(vm *goja.Runtime) error {
 		}
 		out := make([]map[string]any, len(items))
 		for i, w := range items {
-			entry := map[string]any{
-				"id":                 w.ID.String(),
-				"projectId":          w.ProjectID.String(),
-				"name":               w.Name,
-				"targetUrl":          w.TargetURL,
-				"events":             append([]string(nil), w.Events...),
-				"enabled":            w.Enabled,
-				"lastDeliveryStatus": w.LastDeliveryStatus,
-				"lastHttpStatus":     w.LastHTTPStatus,
-				"lastError":          w.LastError,
-			}
-			if w.LastDeliveredAt != nil {
-				entry["lastDeliveredAt"] = w.LastDeliveredAt.UTC().Format(time.RFC3339Nano)
-			}
-			out[i] = entry
+			out[i] = webhookMap(w)
 		}
 		return vm.ToValue(out)
+	}))
+	_ = webhooksObj.Set("create", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.webhooks.create"
+		if s.webhookSvc == nil {
+			s.throwErr(vm, errs.New(errs.ErrNotImplemented, op, "webhook service is not configured in this sandbox"))
+		}
+		_, m := argPlainObject(vm, call, 0, op)
+		p, err := s.resolveProject(strField(m, "project", "projectId", "project_id"))
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		enabled := true
+		if rawEnabled, hasEnabled := m["enabled"]; hasEnabled && rawEnabled != nil {
+			b, ok := rawEnabled.(bool)
+			if !ok {
+				s.throwErr(vm, errs.Validation(op, "enabled must be a boolean"))
+			}
+			enabled = b
+		}
+		created, cfg, err := s.webhookSvc.CreateWebhook(s.ctx, webhook.CreateWebhookInput{
+			WorkspaceID: s.wsID,
+			ProjectID:   p.ID,
+			Name:        strField(m, "name"),
+			TargetURL:   strField(m, "targetUrl", "target_url", "url"),
+			Events:      strSliceField(m, "events"),
+			Enabled:     enabled,
+		})
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		out := webhookMap(created)
+		out["signingToken"] = cfg.SigningToken
+		return vm.ToValue(out)
+	}))
+	_ = webhooksObj.Set("update", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.webhooks.update"
+		if s.webhookSvc == nil {
+			s.throwErr(vm, errs.New(errs.ErrNotImplemented, op, "webhook service is not configured in this sandbox"))
+		}
+		whID, err := uuid.Parse(strings.TrimSpace(optArgString(call, 0)))
+		if err != nil || whID == uuid.Nil {
+			s.throwErr(vm, errs.Validation(op, "webhookId must be a valid non-nil UUID"))
+		}
+		_, m := argPlainObject(vm, call, 1, op)
+		in := webhook.UpdateWebhookInput{
+			WorkspaceID: s.wsID,
+			WebhookID:   whID,
+		}
+		if rawName, hasName := m["name"]; hasName && rawName != nil {
+			v, ok := rawName.(string)
+			if !ok {
+				s.throwErr(vm, errs.Validation(op, "name must be a string"))
+			}
+			in.Name = &v
+		}
+		for _, k := range []string{"targetUrl", "target_url", "url"} {
+			if rawURL, hasURL := m[k]; hasURL && rawURL != nil {
+				v, ok := rawURL.(string)
+				if !ok {
+					s.throwErr(vm, errs.Validation(op, fmt.Sprintf("%s must be a string", k)))
+				}
+				in.TargetURL = &v
+				break
+			}
+		}
+		if evts, hasEvents := optStrSliceField(m, "events"); hasEvents {
+			in.ReplaceEvents = true
+			in.Events = evts
+		}
+		if rawEnabled, hasEnabled := m["enabled"]; hasEnabled && rawEnabled != nil {
+			b, ok := rawEnabled.(bool)
+			if !ok {
+				s.throwErr(vm, errs.Validation(op, "enabled must be a boolean"))
+			}
+			in.Enabled = &b
+		}
+		updated, err := s.webhookSvc.UpdateWebhook(s.ctx, in)
+		if err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(webhookMap(updated))
+	}))
+	_ = webhooksObj.Set("delete", s.hostFn(func(call goja.FunctionCall) goja.Value {
+		const op = "flowsk.webhooks.delete"
+		if s.webhookSvc == nil {
+			s.throwErr(vm, errs.New(errs.ErrNotImplemented, op, "webhook service is not configured in this sandbox"))
+		}
+		whID, err := uuid.Parse(strings.TrimSpace(optArgString(call, 0)))
+		if err != nil || whID == uuid.Nil {
+			s.throwErr(vm, errs.Validation(op, "webhookId must be a valid non-nil UUID"))
+		}
+		if err := s.webhookSvc.DeleteWebhook(s.ctx, s.wsID, whID); err != nil {
+			s.throwErr(vm, err)
+		}
+		s.mutations++
+		return vm.ToValue(map[string]any{
+			"id":      whID.String(),
+			"deleted": true,
+		})
 	}))
 	_ = webhooksObj.Set("deliveries", s.hostFn(func(call goja.FunctionCall) goja.Value {
 		if s.webhookSvc == nil {
@@ -4814,27 +4939,63 @@ func trackerConnectionSummaryMap(c tracker.ConnectionSummary) map[string]any {
 	}
 }
 
+func webhookMap(w webhook.Webhook) map[string]any {
+	entry := map[string]any{
+		"id":                 w.ID.String(),
+		"projectId":          w.ProjectID.String(),
+		"name":               w.Name,
+		"targetUrl":          w.TargetURL,
+		"events":             append([]string(nil), w.Events...),
+		"enabled":            w.Enabled,
+		"lastDeliveryStatus": w.LastDeliveryStatus,
+		"lastHttpStatus":     w.LastHTTPStatus,
+		"lastError":          w.LastError,
+		"createdAt":          w.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"updatedAt":          w.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}
+	if w.LastDeliveredAt != nil {
+		entry["lastDeliveredAt"] = w.LastDeliveredAt.UTC().Format(time.RFC3339Nano)
+	}
+	return entry
+}
+
+func webhookConfigMap(c webhook.ProjectConfig) map[string]any {
+	return map[string]any{
+		"projectId":    c.ProjectID.String(),
+		"workspaceId":  c.WorkspaceID.String(),
+		"signingToken": c.SigningToken,
+		"createdAt":    c.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"updatedAt":    c.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}
+}
+
 func trackerBindingMap(b tracker.ProjectBinding) map[string]any {
 	var lastSummary any
 	if b.LastSyncSummary != nil {
 		lastSummary = syncRunSummaryMap(*b.LastSyncSummary)
 	}
+	scope := b.ScopeKind
+	if !scope.IsValid() {
+		scope = tracker.BindingScopeList
+	}
 	return map[string]any{
-		"id":                 b.ID.String(),
-		"workspaceId":        b.WorkspaceID.String(),
-		"projectId":          b.ProjectID.String(),
-		"connectionId":       b.ConnectionID.String(),
-		"provider":           string(b.Provider),
-		"externalTeamId":     b.ExternalTeamID,
-		"externalSpaceId":    b.ExternalSpaceID,
-		"externalSpaceName":  b.ExternalSpaceName,
-		"externalFolderId":   b.ExternalFolderID,
-		"externalFolderName": b.ExternalFolderName,
-		"externalListId":     b.ExternalListID,
-		"externalListName":   b.ExternalListName,
-		"syncDirection":      string(b.SyncDirection),
-		"onlyAssignedToMe":   b.OnlyAssignedToMe,
-		"includeClosed":      b.IncludeClosed,
+		"id":                  b.ID.String(),
+		"workspaceId":         b.WorkspaceID.String(),
+		"projectId":           b.ProjectID.String(),
+		"connectionId":        b.ConnectionID.String(),
+		"provider":            string(b.Provider),
+		"scopeKind":           string(scope),
+		"externalTeamId":      b.ExternalTeamID,
+		"externalSpaceId":     b.ExternalSpaceID,
+		"externalSpaceName":   b.ExternalSpaceName,
+		"externalFolderId":    b.ExternalFolderID,
+		"externalFolderName":  b.ExternalFolderName,
+		"externalListId":      b.ExternalListID,
+		"externalListName":    b.ExternalListName,
+		"syncDirection":       string(b.SyncDirection),
+		"onlyAssignedToMe":    b.OnlyAssignedToMe,
+		"includeClosed":       b.IncludeClosed,
+		"autoArchiveUpstream": b.AutoArchiveUpstream,
 		"statusMapping": map[string]any{
 			"pullMap": b.StatusMapping.Clone().PullMap,
 			"pushMap": b.StatusMapping.Clone().PushMap,
@@ -4875,6 +5036,7 @@ func syncRunSummaryMap(s tracker.SyncRunSummary) map[string]any {
 		"skipped":               s.Skipped,
 		"errors":                s.Errors,
 		"questionRepliesSynced": s.QuestionRepliesSynced,
+		"archived":              s.Archived,
 		"startedAt":             s.StartedAt.UTC().Format(time.RFC3339Nano),
 		"completedAt": s.CompletedAt.UTC().Format(time.RFC3339Nano),
 		"items":       items,

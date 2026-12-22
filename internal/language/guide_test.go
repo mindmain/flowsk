@@ -118,7 +118,7 @@ func TestExtractGuideSection(t *testing.T) {
 	sections := map[string]string{
 		"overview": "Core Guarantees",
 		"filters":  "Search Qualifiers",
-		"syntax":   "questions: {",
+		"syntax":   "webhooks: {",
 		"verbs":    "upsertExternal",
 		"examples": "flowsk.questions.answer",
 	}
