@@ -20,6 +20,7 @@ import {
   ProjectTaskCounts,
   ProjectWebhookConfigModel,
   ProjectWebhookModel,
+  TrackerBindingScope,
   TrackerConnectionModel,
   TrackerHierarchyModel,
   TrackerProjectBindingModel,
@@ -3209,6 +3210,7 @@ export const FlowskStore = signalStore(
           bindingId?: string;
           connectionId?: string;
           projectId: string;
+          scopeKind?: TrackerBindingScope;
           externalTeamId: string;
           externalSpaceId: string;
           externalSpaceName: string;
@@ -3219,6 +3221,7 @@ export const FlowskStore = signalStore(
           syncDirection: TrackerSyncDirection;
           onlyAssignedToMe: boolean;
           includeClosed: boolean;
+          autoArchiveUpstream?: boolean;
           statusMapping: TrackerStatusMappingModel;
           enabled: boolean;
         },
@@ -3244,7 +3247,10 @@ export const FlowskStore = signalStore(
                   patchState(store, {
                     trackerSaving: false,
                     trackerBindings: bindings,
-                    toastMessage: `Bound list "${binding.externalListName || binding.externalListId}"`,
+                    toastMessage:
+                      binding.scopeKind === 'TRACKER_BINDING_SCOPE_FOLDER'
+                        ? `Bound folder "${binding.externalFolderName || binding.externalFolderId}" (all sprints)`
+                        : `Bound list "${binding.externalListName || binding.externalListId}"`,
                   });
                   onSuccess?.(binding);
                 },

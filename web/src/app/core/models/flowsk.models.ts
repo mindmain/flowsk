@@ -599,6 +599,10 @@ export function questionPrioritySortOrder(priorityRank: number): number {
 
 export type TrackerProvider = 'TRACKER_PROVIDER_CLICKUP';
 
+export type TrackerBindingScope =
+  | 'TRACKER_BINDING_SCOPE_LIST'
+  | 'TRACKER_BINDING_SCOPE_FOLDER';
+
 export type TrackerSyncDirection =
   | 'TRACKER_SYNC_DIRECTION_PULL_ONLY'
   | 'TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS';
@@ -653,6 +657,7 @@ export interface TrackerSyncSummaryModel {
   readonly skipped: number;
   readonly errors: number;
   readonly questionRepliesSynced: number;
+  readonly archived: number;
   readonly startedAt: string;
   readonly completedAt: string;
   readonly items: readonly TrackerSyncItemOutcomeModel[];
@@ -678,6 +683,7 @@ export interface TrackerProjectBindingModel {
   readonly projectId: string;
   readonly connectionId: string;
   readonly provider: TrackerProvider;
+  readonly scopeKind: TrackerBindingScope;
   readonly externalTeamId: string;
   readonly externalSpaceId: string;
   readonly externalSpaceName: string;
@@ -688,6 +694,7 @@ export interface TrackerProjectBindingModel {
   readonly syncDirection: TrackerSyncDirection;
   readonly onlyAssignedToMe: boolean;
   readonly includeClosed: boolean;
+  readonly autoArchiveUpstream: boolean;
   readonly statusMapping: TrackerStatusMappingModel;
   readonly lastCursorMs: number;
   readonly lastSyncedAt?: string;

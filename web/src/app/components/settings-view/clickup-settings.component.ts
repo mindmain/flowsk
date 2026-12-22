@@ -22,6 +22,8 @@ import {
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
 
+const ALL_FOLDER_LISTS_SENTINEL = '__all_folder_lists__';
+
 interface PollIntervalOption {
   readonly label: string;
   readonly seconds: number;
@@ -488,10 +490,20 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
                       class="w-full px-2.5 py-1.5 rounded-md text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100"
                     >
                       <option value="">Select List...</option>
+                      @if (selectedFolderKey() !== '__folderless__') {
+                        <option [value]="allFolderListsSentinel">
+                          All Lists &amp; Sprints in Folder (Auto-track)
+                        </option>
+                      }
                       @for (l of availableLists(); track l.id) {
                         <option [value]="l.id">{{ l.name }}</option>
                       }
                     </select>
+                    @if (isFolderScopeSelected()) {
+                      <p class="mt-1 text-[11px] text-violet-600 dark:text-violet-400">
+                        Automatically syncs all current and future Sprints/Lists in this folder ({{ availableLists().length }} active).
+                      </p>
+                    }
                   </div>
                 } @else {
                   <div class="md:col-span-2">
@@ -563,6 +575,14 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
                   (ngModelChange)="includeClosed.set($event)"
                 />
                 <span>Include closed tasks</span>
+              </label>
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  [ngModel]="autoArchiveUpstream()"
+                  (ngModelChange)="autoArchiveUpstream.set($event)"
+                />
+                <span>Auto-archive tasks when archived on ClickUp</span>
               </label>
               <label class="inline-flex items-center gap-2 cursor-pointer">
                 <input
@@ -691,8 +711,17 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
                     </span>
                     <span class="text-zinc-400">⇄</span>
                     <span class="font-mono text-zinc-700 dark:text-zinc-300">
-                      {{ b.externalListName || b.externalListId }}
+                      @if (b.scopeKind === 'TRACKER_BINDING_SCOPE_FOLDER') {
+                        {{ b.externalFolderName || b.externalFolderId }}
+                      } @else {
+                        {{ b.externalListName || b.externalListId }}
+                      }
                     </span>
+                    @if (b.scopeKind === 'TRACKER_BINDING_SCOPE_FOLDER') {
+                      <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-violet-500/10 border border-violet-500/30 text-violet-700 dark:text-violet-300">
+                        Folder · Auto-Sprints
+                      </span>
+                    }
                     <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/10 border border-indigo-500/30 text-indigo-700 dark:text-indigo-300">
                       {{ connectionLabel(b.connectionId) }}
                     </span>
@@ -719,6 +748,11 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
                     @if (b.includeClosed) {
                       <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
                         +closed
+                      </span>
+                    }
+                    @if (b.autoArchiveUpstream) {
+                      <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-500/10 border border-slate-500/30 text-slate-600 dark:text-slate-300">
+                        auto-archive
                       </span>
                     }
                   </div>
@@ -794,6 +828,9 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
                 <span class="text-sky-600 dark:text-sky-400">updated: {{ sum.updated }}</span>
                 <span class="text-indigo-600 dark:text-indigo-400">pushed: {{ sum.pushed }}</span>
                 <span class="text-amber-600 dark:text-amber-400">drifted: {{ sum.drifted }}</span>
+                @if (sum.archived > 0) {
+                  <span class="text-slate-600 dark:text-slate-300">archived: {{ sum.archived }}</span>
+                }
                 @if (sum.questionRepliesSynced > 0) {
                   <span class="text-teal-600 dark:text-teal-400">replies: {{ sum.questionRepliesSynced }}</span>
                 }
@@ -854,6 +891,7 @@ const POLL_INTERVAL_OPTIONS: readonly PollIntervalOption[] = [
 export class ClickUpSettingsComponent {
   readonly store = inject(FlowskStore);
   readonly statusColumns = CANONICAL_STATUS_COLUMNS;
+  readonly allFolderListsSentinel = ALL_FOLDER_LISTS_SENTINEL;
   protected readonly isSafeHttpUrl = isSafeHttpUrl;
 
   readonly connFormOpen = signal<boolean>(false);
@@ -881,6 +919,7 @@ export class ClickUpSettingsComponent {
   readonly syncDirection = signal<TrackerSyncDirection>('TRACKER_SYNC_DIRECTION_TWO_WAY_STATUS');
   readonly onlyAssignedToMe = signal<boolean>(false);
   readonly includeClosed = signal<boolean>(false);
+  readonly autoArchiveUpstream = signal<boolean>(true);
   readonly bindingEnabled = signal<boolean>(true);
   readonly pullMapDraft = signal<Record<string, string>>({});
   readonly pushMapDraft = signal<Record<string, string>>({});
@@ -961,8 +1000,29 @@ export class ClickUpSettingsComponent {
     return folder?.lists ?? [];
   });
 
+  readonly isFolderScopeSelected = computed<boolean>(
+    () =>
+      !this.manualListIdMode() &&
+      this.selectedFolderKey() !== '__folderless__' &&
+      this.selectedListId() === ALL_FOLDER_LISTS_SENTINEL,
+  );
+
   readonly selectedListStatuses = computed(() => {
     const lid = this.selectedListId();
+    if (lid === ALL_FOLDER_LISTS_SENTINEL) {
+      const seen = new Set<string>();
+      const merged: { name: string; type: string; color: string; orderIndex: number }[] = [];
+      for (const l of this.availableLists()) {
+        for (const st of l.statuses) {
+          const key = st.name.trim().toLowerCase();
+          if (key && !seen.has(key)) {
+            seen.add(key);
+            merged.push(st);
+          }
+        }
+      }
+      return merged;
+    }
     const match = this.availableLists().find((l) => l.id === lid);
     return match?.statuses ?? [];
   });
@@ -1243,6 +1303,10 @@ export class ClickUpSettingsComponent {
     const folder =
       folderKey !== '__folderless__' ? this.availableFolders().find((f) => f.id === folderKey) : undefined;
     this.selectedFolderName.set(folder?.name ?? '');
+    if (folderKey !== '__folderless__' && !this.editingBindingId()) {
+      this.onListChange(ALL_FOLDER_LISTS_SENTINEL);
+      return;
+    }
     const lists = this.availableLists();
     if (lists.length > 0) {
       this.onListChange(lists[0].id);
@@ -1256,6 +1320,27 @@ export class ClickUpSettingsComponent {
 
   onListChange(listId: string): void {
     this.selectedListId.set(listId);
+    if (listId === ALL_FOLDER_LISTS_SENTINEL) {
+      this.selectedListName.set('');
+      const mergedStatuses = this.selectedListStatuses();
+      if (mergedStatuses.length > 0) {
+        const nextPull: Record<string, string> = {};
+        const nextPush: Record<string, string> = {};
+        for (const st of mergedStatuses) {
+          const mapped = suggestPullStatus(st.name, st.type);
+          nextPull[st.name] = mapped;
+          if (!nextPush[mapped]) {
+            nextPush[mapped] = st.name;
+          }
+        }
+        this.pullMapDraft.set(nextPull);
+        this.pushMapDraft.set(nextPush);
+      } else {
+        this.pullMapDraft.set({});
+        this.pushMapDraft.set({});
+      }
+      return;
+    }
     const listObj = this.availableLists().find((l) => l.id === listId);
     this.selectedListName.set(listObj?.name ?? '');
     if (listObj && listObj.statuses.length > 0) {
@@ -1299,14 +1384,18 @@ export class ClickUpSettingsComponent {
 
   saveBinding(): void {
     const pid = this.selectedProjectId();
-    const lid = extractClickUpListID(this.selectedListId());
-    if (!pid || !lid) {
+    const fKey = this.selectedFolderKey();
+    const isFolderScope =
+      !this.manualListIdMode() &&
+      fKey !== '__folderless__' &&
+      this.selectedListId() === ALL_FOLDER_LISTS_SENTINEL;
+    const lid = isFolderScope ? '' : extractClickUpListID(this.selectedListId());
+    if (!pid || (!isFolderScope && !lid)) {
       return;
     }
     const sp = this.selectedSpace();
-    const fKey = this.selectedFolderKey();
     const folder = fKey !== '__folderless__' ? this.availableFolders().find((f) => f.id === fKey) : undefined;
-    const listObj = this.availableLists().find((l) => l.id === lid);
+    const listObj = isFolderScope ? undefined : this.availableLists().find((l) => l.id === lid);
 
     const pullMap: Record<string, string> = {};
     for (const entry of this.pullMapEntries()) {
@@ -1318,16 +1407,18 @@ export class ClickUpSettingsComponent {
         bindingId: this.editingBindingId() ?? undefined,
         connectionId: this.selectedBindingConnection()?.id,
         projectId: pid,
+        scopeKind: isFolderScope ? 'TRACKER_BINDING_SCOPE_FOLDER' : 'TRACKER_BINDING_SCOPE_LIST',
         externalTeamId: this.selectedTeamId(),
         externalSpaceId: this.selectedSpaceId(),
         externalSpaceName: sp?.name ?? this.selectedSpaceName(),
         externalFolderId: folder?.id ?? (fKey !== '__folderless__' ? fKey : ''),
         externalFolderName: folder?.name ?? this.selectedFolderName(),
         externalListId: lid,
-        externalListName: listObj?.name ?? this.selectedListName(),
+        externalListName: isFolderScope ? '' : listObj?.name ?? this.selectedListName(),
         syncDirection: this.syncDirection(),
         onlyAssignedToMe: this.onlyAssignedToMe(),
         includeClosed: this.includeClosed(),
+        autoArchiveUpstream: this.autoArchiveUpstream(),
         statusMapping: {
           pullMap,
           pushMap: { ...this.pushMapDraft() },
@@ -1351,11 +1442,14 @@ export class ClickUpSettingsComponent {
     this.selectedSpaceName.set(b.externalSpaceName);
     this.selectedFolderKey.set(b.externalFolderId || '__folderless__');
     this.selectedFolderName.set(b.externalFolderName);
-    this.selectedListId.set(b.externalListId);
+    this.selectedListId.set(
+      b.scopeKind === 'TRACKER_BINDING_SCOPE_FOLDER' ? ALL_FOLDER_LISTS_SENTINEL : b.externalListId,
+    );
     this.selectedListName.set(b.externalListName);
     this.syncDirection.set(b.syncDirection);
     this.onlyAssignedToMe.set(b.onlyAssignedToMe);
     this.includeClosed.set(b.includeClosed);
+    this.autoArchiveUpstream.set(b.autoArchiveUpstream);
     this.bindingEnabled.set(b.enabled);
     this.pullMapDraft.set({ ...b.statusMapping.pullMap });
     this.pushMapDraft.set({ ...b.statusMapping.pushMap });
@@ -1375,6 +1469,7 @@ export class ClickUpSettingsComponent {
     this.manualListIdMode.set(false);
     this.onlyAssignedToMe.set(false);
     this.includeClosed.set(false);
+    this.autoArchiveUpstream.set(true);
     this.bindingEnabled.set(true);
     this.pullMapDraft.set({});
     this.pushMapDraft.set({});

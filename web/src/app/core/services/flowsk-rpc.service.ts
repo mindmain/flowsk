@@ -27,6 +27,7 @@ import {
   TaskPriority,
   TaskRelationModel,
   TaskStatus,
+  TrackerBindingScope,
   TrackerConnectionModel,
   TrackerExternalTeamModel,
   TrackerHierarchyModel,
@@ -1454,6 +1455,7 @@ export class FlowskRpcService {
     connectionId?: string;
     projectId: string;
     provider?: TrackerProvider;
+    scopeKind?: TrackerBindingScope;
     externalTeamId: string;
     externalSpaceId: string;
     externalSpaceName: string;
@@ -1464,6 +1466,7 @@ export class FlowskRpcService {
     syncDirection: TrackerSyncDirection;
     onlyAssignedToMe: boolean;
     includeClosed: boolean;
+    autoArchiveUpstream?: boolean;
     statusMapping: TrackerStatusMappingModel;
     enabled: boolean;
   }): Observable<TrackerProjectBindingModel> {
@@ -1472,6 +1475,7 @@ export class FlowskRpcService {
         workspaceId: requireUuid('workspaceId', params.workspaceId),
         projectId: requireUuid('projectId', params.projectId),
         provider: params.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+        scopeKind: params.scopeKind ?? 'TRACKER_BINDING_SCOPE_LIST',
         externalTeamId: params.externalTeamId.trim(),
         externalSpaceId: params.externalSpaceId.trim(),
         externalSpaceName: params.externalSpaceName.trim(),
@@ -1488,6 +1492,9 @@ export class FlowskRpcService {
         },
         enabled: Boolean(params.enabled),
       };
+      if (params.autoArchiveUpstream !== undefined) {
+        body['autoArchiveUpstream'] = Boolean(params.autoArchiveUpstream);
+      }
       const bid = optionalUuid('bindingId', params.bindingId);
       if (bid) {
         body['bindingId'] = bid;
@@ -2378,6 +2385,7 @@ interface RawTrackerSyncSummaryDto {
   skipped?: number;
   errors?: number;
   questionRepliesSynced?: number;
+  archived?: number;
   startedAt?: string;
   completedAt?: string;
   items?: RawTrackerSyncItemOutcomeDto[];
@@ -2389,6 +2397,7 @@ interface RawTrackerBindingDto {
   projectId?: string;
   connectionId?: string;
   provider?: TrackerProvider;
+  scopeKind?: TrackerBindingScope;
   externalTeamId?: string;
   externalSpaceId?: string;
   externalSpaceName?: string;
@@ -2399,6 +2408,7 @@ interface RawTrackerBindingDto {
   syncDirection?: TrackerSyncDirection;
   onlyAssignedToMe?: boolean;
   includeClosed?: boolean;
+  autoArchiveUpstream?: boolean;
   statusMapping?: {
     pullMap?: Record<string, string>;
     pushMap?: Record<string, string>;
@@ -2497,6 +2507,7 @@ function mapTrackerSyncSummary(raw?: RawTrackerSyncSummaryDto): TrackerSyncSumma
     skipped: Number(raw?.skipped ?? 0),
     errors: Number(raw?.errors ?? 0),
     questionRepliesSynced: Number(raw?.questionRepliesSynced ?? 0),
+    archived: Number(raw?.archived ?? 0),
     startedAt: raw?.startedAt ?? '',
     completedAt: raw?.completedAt ?? '',
     items: (raw?.items ?? []).map(mapTrackerSyncOutcome),
@@ -2510,6 +2521,10 @@ function mapTrackerBinding(raw?: RawTrackerBindingDto): TrackerProjectBindingMod
     projectId: raw?.projectId ?? '',
     connectionId: raw?.connectionId ?? '',
     provider: raw?.provider ?? 'TRACKER_PROVIDER_CLICKUP',
+    scopeKind:
+      raw?.scopeKind === 'TRACKER_BINDING_SCOPE_FOLDER'
+        ? 'TRACKER_BINDING_SCOPE_FOLDER'
+        : 'TRACKER_BINDING_SCOPE_LIST',
     externalTeamId: raw?.externalTeamId ?? '',
     externalSpaceId: raw?.externalSpaceId ?? '',
     externalSpaceName: raw?.externalSpaceName ?? '',
@@ -2520,6 +2535,7 @@ function mapTrackerBinding(raw?: RawTrackerBindingDto): TrackerProjectBindingMod
     syncDirection: raw?.syncDirection ?? 'TRACKER_SYNC_DIRECTION_PULL_ONLY',
     onlyAssignedToMe: Boolean(raw?.onlyAssignedToMe),
     includeClosed: Boolean(raw?.includeClosed),
+    autoArchiveUpstream: Boolean(raw?.autoArchiveUpstream),
     statusMapping: {
       pullMap: { ...(raw?.statusMapping?.pullMap ?? {}) },
       pushMap: { ...(raw?.statusMapping?.pushMap ?? {}) },
