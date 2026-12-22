@@ -1093,6 +1093,21 @@ func (s *fakeTaskService) ListRelations(ctx context.Context, workspaceID, taskID
 	return out, nil
 }
 
+func (s *fakeTaskService) ListWorkspaceRelations(ctx context.Context, workspaceID uuid.UUID) ([]task.TaskRelation, error) {
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []task.TaskRelation
+	for _, r := range s.relations {
+		if r.WorkspaceID == workspaceID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
 func (s *fakeTaskService) AddComment(ctx context.Context, in task.AddCommentInput) (task.TaskComment, error) {
 	id, err := authctx.RequireWorkspaceOwnership(ctx, in.WorkspaceID)
 	if err != nil {
@@ -3688,5 +3703,98 @@ func TestBranchScopedRPC_RoundTripAndValidation(t *testing.T) {
 	exec.mu.Unlock()
 	if gotDefaultBranch != "feat/alpha" {
 		t.Fatalf("ExecuteScript forwarded DefaultBranch=%q, want %q", gotDefaultBranch, "feat/alpha")
+	}
+}
+
+func TestListTasksReturnsActiveRelations(t *testing.T) {
+	t.Parallel()
+	wsID := uuid.New()
+	actorID := uuid.New()
+	projID := uuid.New()
+
+	taskSvc := newFakeTaskService()
+	svcs := &fakeServiceContainer{taskSvc: taskSvc}
+	mux := connectrpc.NewMux(
+		connectrpc.HandlerSet{
+			Task: taskhandler.New(nil, svcs),
+		},
+		connect.WithInterceptors(connectrpc.NewAuthContextInterceptor(nil)),
+	)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	ctx := context.Background()
+	taskClient := flowsk_task_pbconnect.NewTaskServiceClient(srv.Client(), srv.URL)
+	createTask := func(title string) string {
+		t.Helper()
+		resp, err := taskClient.CreateTask(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.CreateTaskRequest{
+			WorkspaceId: wsID.String(),
+			ActorId:     actorID.String(),
+			ProjectId:   projID.String(),
+			Kind:        flowsk_task_pb.TaskKind_TASK_KIND_TASK,
+			Priority:    flowsk_task_pb.TaskPriority_TASK_PRIORITY_HIGH,
+			Title:       title,
+		}), wsID, actorID, "agent-1"))
+		if err != nil {
+			t.Fatalf("CreateTask(%q): %v", title, err)
+		}
+		return resp.Msg.GetTask().GetId()
+	}
+
+	taskA := createTask("Task A")
+	taskB := createTask("Task B")
+	taskC := createTask("Task C")
+
+	if _, err := taskClient.AddTaskRelation(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.AddTaskRelationRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		SourceTaskId: taskA,
+		TargetTaskId: taskB,
+		RelationType: flowsk_task_pb.TaskRelationType_TASK_RELATION_TYPE_BLOCKS,
+	}), wsID, actorID, "agent-1")); err != nil {
+		t.Fatalf("AddTaskRelation(A->B): %v", err)
+	}
+	if _, err := taskClient.AddTaskRelation(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.AddTaskRelationRequest{
+		WorkspaceId:  wsID.String(),
+		ActorId:      actorID.String(),
+		SourceTaskId: taskB,
+		TargetTaskId: taskC,
+		RelationType: flowsk_task_pb.TaskRelationType_TASK_RELATION_TYPE_RELATES_TO,
+	}), wsID, actorID, "agent-1")); err != nil {
+		t.Fatalf("AddTaskRelation(B->C): %v", err)
+	}
+
+	// Unfiltered ListTasks returns all active workspace relations touching returned tasks.
+	allResp, err := taskClient.ListTasks(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.ListTasksRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		PageSize:    50,
+	}), wsID, actorID, "agent-1"))
+	if err != nil {
+		t.Fatalf("ListTasks(all): %v", err)
+	}
+	if len(allResp.Msg.GetRelations()) != 2 {
+		t.Fatalf("ListTasks(all) relations len=%d, want 2", len(allResp.Msg.GetRelations()))
+	}
+
+	// Filtered ListTasks only returns relations touching tasks present in the page.
+	filteredResp, err := taskClient.ListTasks(ctx, attachAuth(connect.NewRequest(&flowsk_task_pb.ListTasksRequest{
+		WorkspaceId: wsID.String(),
+		ActorId:     actorID.String(),
+		SearchQuery: "Task A",
+		PageSize:    50,
+	}), wsID, actorID, "agent-1"))
+	if err != nil {
+		t.Fatalf("ListTasks(Task A): %v", err)
+	}
+	if len(filteredResp.Msg.GetTasks()) != 1 || filteredResp.Msg.GetTasks()[0].GetId() != taskA {
+		t.Fatalf("ListTasks(Task A) returned unexpected tasks: %+v", filteredResp.Msg.GetTasks())
+	}
+	if len(filteredResp.Msg.GetRelations()) != 1 {
+		t.Fatalf("ListTasks(Task A) relations len=%d, want 1", len(filteredResp.Msg.GetRelations()))
+	}
+	rel := filteredResp.Msg.GetRelations()[0]
+	if rel.GetSourceTaskId() != taskA || rel.GetTargetTaskId() != taskB {
+		t.Fatalf("unexpected relation on filtered ListTasks: %+v", rel)
 	}
 }

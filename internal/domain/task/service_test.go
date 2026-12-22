@@ -622,6 +622,19 @@ func (r *memTaskRepo) ListRelationsForTask(_ context.Context, workspaceID, taskI
 	return out, err
 }
 
+func (r *memTaskRepo) ListRelationsForWorkspace(_ context.Context, workspaceID uuid.UUID) ([]task.TaskRelation, error) {
+	var out []task.TaskRelation
+	err := r.readState(func(st *memTaskState) error {
+		for _, rel := range st.relations {
+			if rel.WorkspaceID == workspaceID {
+				out = append(out, rel)
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
 func (r *memTaskRepo) CreateComment(_ context.Context, c task.TaskComment) error {
 	return r.writeState("task.Repo.CreateComment", func(st *memTaskState) error {
 		st.comments[c.TaskID] = append(st.comments[c.TaskID], c)

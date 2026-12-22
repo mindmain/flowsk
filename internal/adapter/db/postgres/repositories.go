@@ -2604,6 +2604,27 @@ func (r *TaskRepository) ListRelationsForTask(ctx context.Context, workspaceID, 
 	if err != nil {
 		return nil, db.MapSQLDriverError(op, err)
 	}
+	return hydratePostgresTaskRelations(ctx, q, workspaceID, rows), nil
+}
+
+// ListRelationsForWorkspace returns all active TaskRelation edges within workspaceID where both endpoints remain active.
+func (r *TaskRepository) ListRelationsForWorkspace(ctx context.Context, workspaceID uuid.UUID) ([]task.TaskRelation, error) {
+	const op = "postgres.TaskRepository.ListRelationsForWorkspace"
+	q, err := resolvePostgresQuerier(ctx, op, r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.ListWorkspaceTaskRelations(ctx, workspaceID)
+	if err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	return hydratePostgresTaskRelations(ctx, q, workspaceID, rows), nil
+}
+
+func hydratePostgresTaskRelations(ctx context.Context, q sqlcgen.Querier, workspaceID uuid.UUID, rows []sqlcgen.TaskRelation) []task.TaskRelation {
+	if len(rows) == 0 {
+		return nil
+	}
 	actorMap := buildPostgresActorLookup(ctx, q, workspaceID)
 	out := make([]task.TaskRelation, 0, len(rows))
 	for _, row := range rows {
@@ -2633,7 +2654,7 @@ func (r *TaskRepository) ListRelationsForTask(ctx context.Context, workspaceID, 
 			CreatedAt:    row.CreatedAt.UTC(),
 		})
 	}
-	return out, nil
+	return out
 }
 
 // CreateComment appends an immutable TaskComment to (c.WorkspaceID, c.TaskID).

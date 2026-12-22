@@ -687,6 +687,22 @@ func TestRepositoriesLosslessRoundTripIsolationAndSoftDelete(t *testing.T) {
 		t.Fatalf("TaskRelation lossless round-trip failed: %+v", rels)
 	}
 
+	// Verify workspace-wide relation listing returns active edges and enforces workspace isolation.
+	wsRels, err := taskRepo.ListRelationsForWorkspace(ctx, wsA.ID)
+	if err != nil {
+		t.Fatalf("ListRelationsForWorkspace(wsA): %v", err)
+	}
+	if len(wsRels) != 2 {
+		t.Fatalf("len(ListRelationsForWorkspace(wsA)) = %d, want 2", len(wsRels))
+	}
+	otherRels, err := taskRepo.ListRelationsForWorkspace(ctx, uuid.New())
+	if err != nil {
+		t.Fatalf("ListRelationsForWorkspace(other): %v", err)
+	}
+	if len(otherRels) != 0 {
+		t.Fatalf("len(ListRelationsForWorkspace(other)) = %d, want 0", len(otherRels))
+	}
+
 	// Verify TaskComment lossless round-tripping across all CommentKinds.
 	for _, kind := range []task.CommentKind{
 		task.CommentKindProgress,

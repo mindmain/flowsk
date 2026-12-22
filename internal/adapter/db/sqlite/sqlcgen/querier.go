@@ -252,6 +252,8 @@ type Querier interface {
 	ListWebhookDeliveriesByWebhook(ctx context.Context, arg ListWebhookDeliveriesByWebhookParams) ([]WebhookDelivery, error)
 	// ListWorkflowStatesByProject returns all active workflow states for a project ordered by board position.
 	ListWorkflowStatesByProject(ctx context.Context, arg ListWorkflowStatesByProjectParams) ([]WorkflowState, error)
+	// ListWorkspaceTaskRelations returns all active task relation edges in a workspace where both endpoints remain active.
+	ListWorkspaceTaskRelations(ctx context.Context, workspaceID string) ([]TaskRelation, error)
 	// ListWorkspaces returns all non-deleted workspaces ordered deterministically by creation time.
 	ListWorkspaces(ctx context.Context) ([]Workspace, error)
 	// MarkWebhookDeliveryFailed records either a scheduled retry (pending) or terminal failure (failed).

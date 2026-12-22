@@ -3069,7 +3069,30 @@ func (r *TaskRepository) ListRelationsForTask(ctx context.Context, workspaceID, 
 	if err != nil {
 		return nil, db.MapSQLDriverError(op, err)
 	}
+	return hydrateSQLiteTaskRelations(ctx, q, workspaceID, rows), nil
+}
 
+// ListRelationsForWorkspace returns all active TaskRelation edges within workspaceID where both endpoints remain active.
+func (r *TaskRepository) ListRelationsForWorkspace(ctx context.Context, workspaceID uuid.UUID) ([]task.TaskRelation, error) {
+	const op = "sqlite.TaskRepository.ListRelationsForWorkspace"
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	q, err := resolveReadQuerier(r.adapter, r.scoped, r.scope)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.ListWorkspaceTaskRelations(ctx, workspaceID.String())
+	if err != nil {
+		return nil, db.MapSQLDriverError(op, err)
+	}
+	return hydrateSQLiteTaskRelations(ctx, q, workspaceID, rows), nil
+}
+
+func hydrateSQLiteTaskRelations(ctx context.Context, q sqlcgen.Querier, workspaceID uuid.UUID, rows []sqlcgen.TaskRelation) []task.TaskRelation {
+	if len(rows) == 0 {
+		return nil
+	}
 	actorMap := buildSQLiteActorLookup(ctx, q, workspaceID)
 	out := make([]task.TaskRelation, 0, len(rows))
 	for _, row := range rows {
@@ -3104,7 +3127,7 @@ func (r *TaskRepository) ListRelationsForTask(ctx context.Context, workspaceID, 
 			CreatedAt:    db.ParseSQLiteTime(row.CreatedAt),
 		})
 	}
-	return out, nil
+	return out
 }
 
 // CreateComment appends an immutable TaskComment to (c.WorkspaceID, c.TaskID).

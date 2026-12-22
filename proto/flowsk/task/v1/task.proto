@@ -555,6 +555,8 @@ message ListTasksResponse {
   repeated Task tasks = 1;
   // Opaque pagination cursor for the next page, or empty when exhausted.
   string next_page_token = 2;
+  // Active directed task relations (BLOCKS, DUPLICATES, RELATES_TO) involving any task returned in this page.
+  repeated TaskRelation relations = 3;
 }
 
 // UpdateTaskRequest applies partial modifications to an existing Task.

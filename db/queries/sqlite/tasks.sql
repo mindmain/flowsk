@@ -383,6 +383,21 @@ WHERE tr.workspace_id = sqlc.arg('workspace_id')
   AND (tr.source_task_id = sqlc.arg('task_id') OR tr.target_task_id = sqlc.arg('task_id'))
 ORDER BY tr.created_at ASC, tr.id ASC;
 
+-- ListWorkspaceTaskRelations returns all active task relation edges in a workspace where both endpoints remain active.
+-- name: ListWorkspaceTaskRelations :many
+SELECT tr.*
+FROM task_relations tr
+JOIN tasks src
+    ON src.id = tr.source_task_id
+   AND src.workspace_id = tr.workspace_id
+   AND src.deleted_at IS NULL
+JOIN tasks tgt
+    ON tgt.id = tr.target_task_id
+   AND tgt.workspace_id = tr.workspace_id
+   AND tgt.deleted_at IS NULL
+WHERE tr.workspace_id = sqlc.arg('workspace_id')
+ORDER BY tr.created_at ASC, tr.id ASC;
+
 -- CreateTaskComment appends a structured comment, blocker report, handoff note, or resolution summary to a task.
 -- name: CreateTaskComment :one
 INSERT INTO task_comments (

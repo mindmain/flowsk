@@ -109,6 +109,9 @@ type Service interface {
 	// ListRelations returns defensive copies of all inbound and outbound relations for taskID.
 	ListRelations(ctx context.Context, workspaceID, taskID uuid.UUID) ([]TaskRelation, error)
 
+	// ListWorkspaceRelations returns defensive copies of all active relations within workspaceID.
+	ListWorkspaceRelations(ctx context.Context, workspaceID uuid.UUID) ([]TaskRelation, error)
+
 	// AddComment appends a structured TaskComment inside an atomic audited transaction.
 	AddComment(ctx context.Context, in AddCommentInput) (TaskComment, error)
 
@@ -1924,6 +1927,28 @@ func (s *ServiceSkeleton) ListRelations(ctx context.Context, workspaceID, taskID
 	}
 
 	rels, err := s.repo.ListRelationsForTask(ctx, workspaceID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TaskRelation, len(rels))
+	copy(out, rels)
+	return out, nil
+}
+
+// ListWorkspaceRelations returns defensive copies of all active task relations within workspaceID.
+func (s *ServiceSkeleton) ListWorkspaceRelations(ctx context.Context, workspaceID uuid.UUID) ([]TaskRelation, error) {
+	const op = "task.Service.ListWorkspaceRelations"
+	if err := checkContext(ctx, op); err != nil {
+		return nil, err
+	}
+	if _, err := authctx.RequireWorkspaceOwnership(ctx, workspaceID); err != nil {
+		return nil, err
+	}
+	if err := s.ensureReadReady(op); err != nil {
+		return nil, err
+	}
+
+	rels, err := s.repo.ListRelationsForWorkspace(ctx, workspaceID)
 	if err != nil {
 		return nil, err
 	}

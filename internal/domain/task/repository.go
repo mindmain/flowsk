@@ -92,6 +92,10 @@ type Repository interface {
 	// within workspaceID.
 	ListRelationsForTask(ctx context.Context, workspaceID, taskID uuid.UUID) ([]TaskRelation, error)
 
+	// ListRelationsForWorkspace returns all active TaskRelation edges within workspaceID where
+	// both source and target tasks remain active.
+	ListRelationsForWorkspace(ctx context.Context, workspaceID uuid.UUID) ([]TaskRelation, error)
+
 	// CreateComment appends an immutable TaskComment to (c.WorkspaceID, c.TaskID).
 	CreateComment(ctx context.Context, c TaskComment) error
 

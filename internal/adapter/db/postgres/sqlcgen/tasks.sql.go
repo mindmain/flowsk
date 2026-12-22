@@ -1225,6 +1225,50 @@ func (q *Queries) ListTasksByWorkspace(ctx context.Context, workspaceID uuid.UUI
 	return items, nil
 }
 
+const listWorkspaceTaskRelations = `-- name: ListWorkspaceTaskRelations :many
+SELECT tr.id, tr.workspace_id, tr.source_task_id, tr.target_task_id, tr.relation_type, tr.created_by_actor_id, tr.created_at
+FROM task_relations tr
+JOIN tasks src
+    ON src.id = tr.source_task_id
+   AND src.workspace_id = tr.workspace_id
+   AND src.deleted_at IS NULL
+JOIN tasks tgt
+    ON tgt.id = tr.target_task_id
+   AND tgt.workspace_id = tr.workspace_id
+   AND tgt.deleted_at IS NULL
+WHERE tr.workspace_id = $1
+ORDER BY tr.created_at ASC, tr.id ASC
+`
+
+// ListWorkspaceTaskRelations returns all active task relation edges in a workspace where both endpoints remain active.
+func (q *Queries) ListWorkspaceTaskRelations(ctx context.Context, workspaceID uuid.UUID) ([]TaskRelation, error) {
+	rows, err := q.db.Query(ctx, listWorkspaceTaskRelations, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TaskRelation{}
+	for rows.Next() {
+		var i TaskRelation
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.SourceTaskID,
+			&i.TargetTaskID,
+			&i.RelationType,
+			&i.CreatedByActorID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const releaseTaskLease = `-- name: ReleaseTaskLease :execrows
 UPDATE tasks
 SET

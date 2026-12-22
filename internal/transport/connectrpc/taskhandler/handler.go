@@ -526,12 +526,31 @@ func (h *Handler) ListTasks(
 
 	page, nextToken := connectrpc.PaginateSlice(matched, limit, offset)
 	out := make([]*flowsk_task_pb.Task, 0, len(page))
+	pageIDs := make(map[uuid.UUID]struct{}, len(page))
 	for i := range page {
 		out = append(out, enrichTaskProto(&page[i]))
+		pageIDs[page[i].ID] = struct{}{}
+	}
+	var pageRels []task.TaskRelation
+	if len(page) > 0 {
+		allRels, rErr := h.svc.ListWorkspaceRelations(hydrateCtx, workspaceID)
+		if rErr != nil && !errors.Is(rErr, errs.ErrNotImplemented) {
+			return nil, connectrpc.MapDomainError(rErr)
+		}
+		for i := range allRels {
+			if _, okSrc := pageIDs[allRels[i].SourceTaskID]; okSrc {
+				pageRels = append(pageRels, allRels[i])
+				continue
+			}
+			if _, okTgt := pageIDs[allRels[i].TargetTaskID]; okTgt {
+				pageRels = append(pageRels, allRels[i])
+			}
+		}
 	}
 	return connect.NewResponse(&flowsk_task_pb.ListTasksResponse{
 		Tasks:         out,
 		NextPageToken: nextToken,
+		Relations:     relationsToProto(pageRels),
 	}), nil
 }
 
