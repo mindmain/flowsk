@@ -317,8 +317,8 @@ Flowsk separates human project-management trackers from agent-owned engineering 
 
 ### Web UI Workflow (**Settings -> Integrations -> ClickUp**)
 
-1. Open **Settings** from the Web UI sidebar (`flowsk ui` or `flowsk serve --ui`), enter your ClickUp Personal API Token (`pk_...`), set an optional polling interval (`0` = manual only, or `>= 60` seconds), and click **Save Settings** and **Test Connection**.
-2. Inspect discovered ClickUp **Teams / Spaces / Folders / Lists** and bind each Flowsk project to a ClickUp List (`Pull Only` or `Two-Way Status`, optional `--mine` / `include closed` filters, and custom pull/push status mapping).
+1. Open **Settings → ClickUp** from the Web UI sidebar (`flowsk ui` or `flowsk serve --ui`), generate a Personal API Token (`pk_...`) from **ClickUp → Personal Avatar (top-right) → Settings → Apps → API Token** *(not the Workspace menu on the top-left, which is for OAuth apps)*, set an optional polling interval (`0` = manual only, or `>= 60` seconds), and click **Create Connection** / **Test Connection**.
+2. Click **Discover Lists** to browse ClickUp **Workspaces / Spaces / Folders / Lists** — Guest or limited-access accounts automatically surface shared Folders and Lists under **`Shared with me`** (`GET /v2/team/{team_id}/shared`). If needed, switch to or use the manual **ClickUp List ID or URL** input (pasting `/v/li/<id>` or `/6-<id>-...` extracts the List ID automatically). Bind each Flowsk project to a ClickUp List (`Pull Only` or `Two-Way Status`, optional `--mine` / `include closed` filters, and custom pull/push status mapping).
 3. Run **Dry Run** or **Sync Now** directly from Settings — open Kanban/Grid boards refresh live via SSE, cards link safely to ClickUp (`https://app.clickup.com/...`), and any upstream title/description change surfaces an **Upstream Drifted -> Acknowledge** banner inside `TaskDrawer` without clobbering local agent specs.
 
 ### Headless CLI (`flowsk integration clickup`)
