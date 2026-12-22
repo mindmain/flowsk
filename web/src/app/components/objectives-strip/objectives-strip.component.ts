@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, inject, output, signal } from '@angular/core';
 import { FlowskStore } from '../../core/store/flowsk.store';
+import { EntityOpenQuestionsSummary } from '../../core/utils/question-dependencies';
 
 @Component({
   selector: 'app-objectives-strip',
@@ -83,8 +84,10 @@ import { FlowskStore } from '../../core/store/flowsk.store';
         @if (expanded() && store.openObjectivesWithProgress().length > 0) {
           <div class="mt-2 flex gap-2.5 overflow-x-auto pb-1">
             @for (obj of store.openObjectivesWithProgress(); track obj.id) {
+              @let qSummary = store.objectiveQuestionsSummary(obj.id);
               <div
-                class="min-w-[225px] max-w-[270px] p-2.5 rounded-lg border transition-colors cursor-pointer"
+                class="goal-card min-w-[225px] max-w-[270px] p-2.5 rounded-lg border transition-colors cursor-pointer"
+                [class.goal-question-glow]="store.hasObjectivePulsingQuestions(obj)"
                 [class]="
                   store.objectiveFilterId() === obj.id
                     ? 'border-zinc-900 dark:border-zinc-300 bg-white dark:bg-zinc-900'
@@ -153,6 +156,20 @@ import { FlowskStore } from '../../core/store/flowsk.store';
                   <span class="text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
                     {{ obj.doneCount }}/{{ obj.totalCount }}
                   </span>
+                  @if (qSummary.totalUnresolvedCount > 0) {
+                    <button
+                      type="button"
+                      (click)="$event.stopPropagation(); store.openQuestionsForObjective(obj.id)"
+                      [title]="goalQuestionTooltip(qSummary)"
+                      class="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/45 hover:bg-amber-500/25 transition-colors shrink-0"
+                    >
+                      <span class="relative flex h-1.5 w-1.5 shrink-0">
+                        <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                        <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                      </span>
+                      <span>? {{ qSummary.totalUnresolvedCount }}</span>
+                    </button>
+                  }
                 </div>
               </div>
             }
@@ -174,5 +191,16 @@ export class ObjectivesStripComponent {
 
   markDone(objectiveId: string): void {
     this.store.closeObjective({ payload: { objectiveId, achieved: true } });
+  }
+
+  goalQuestionTooltip(summary: EntityOpenQuestionsSummary): string {
+    const direct = summary.directUnresolvedCount;
+    const goalTasks = summary.entries.filter((e) => e.origin === 'goal_task').length;
+    const codep = summary.totalUnresolvedCount - direct - goalTasks;
+    const details = summary.entries
+      .slice(0, 5)
+      .map((e) => `${e.question.identifier} (${e.reasonLabel})`)
+      .join('\n');
+    return `${summary.totalUnresolvedCount} open/submitted question(s): ${direct} direct, ${goalTasks} task-linked, ${codep} co-dependent\n${details}`;
   }
 }

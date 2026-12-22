@@ -573,8 +573,12 @@ export class FlowskRpcService {
       .pipe(map((res) => mapObjective(res.objective)));
   }
 
-  listTasks(workspaceId: string, actorId: string, projectId?: string): Observable<TaskModel[]> {
-    return collectPaginatedPages((pageToken) => {
+  listTasksWithRelations(
+    workspaceId: string,
+    actorId: string,
+    projectId?: string,
+  ): Observable<{ tasks: TaskModel[]; relations: TaskRelationModel[] }> {
+    const fetchPage = (pageToken: string) => {
       const body: Record<string, unknown> = {
         workspaceId,
         actorId,
@@ -587,17 +591,58 @@ export class FlowskRpcService {
         body['pageToken'] = pageToken;
       }
       return this.http
-        .post<{ tasks?: RawTaskDto[]; nextPageToken?: string }>(
-          '/flowsk.task.v1.TaskService/ListTasks',
-          body,
-        )
+        .post<{
+          tasks?: RawTaskDto[];
+          nextPageToken?: string;
+          relations?: Array<{ id?: string; sourceTaskId?: string; targetTaskId?: string; relationType?: string }>;
+        }>('/flowsk.task.v1.TaskService/ListTasks', body)
         .pipe(
           map((res) => ({
-            items: (res.tasks ?? []).map(mapTask),
+            tasks: (res.tasks ?? []).map(mapTask),
+            relations: (res.relations ?? []).map((r) => ({
+              id: r.id ?? '',
+              sourceTaskId: r.sourceTaskId ?? '',
+              targetTaskId: r.targetTaskId ?? '',
+              relationType: r.relationType ?? '',
+            })),
             nextPageToken: res.nextPageToken ?? '',
           })),
         );
+    };
+    return defer(() => {
+      const seenTokens = new Set<string>();
+      const seenRelKeys = new Set<string>();
+      return fetchPage('').pipe(
+        expand((page, pageIndex) => {
+          const nextToken = page.nextPageToken.trim();
+          if (!nextToken || pageIndex + 1 >= MAX_PAGINATED_PAGES || seenTokens.has(nextToken)) {
+            return EMPTY;
+          }
+          seenTokens.add(nextToken);
+          return fetchPage(nextToken);
+        }),
+        reduce(
+          (acc, page) => {
+            acc.tasks.push(...page.tasks);
+            for (const rel of page.relations) {
+              const key = rel.id || `${rel.sourceTaskId}|${rel.targetTaskId}|${rel.relationType}`;
+              if (!seenRelKeys.has(key)) {
+                seenRelKeys.add(key);
+                acc.relations.push(rel);
+              }
+            }
+            return acc;
+          },
+          { tasks: [] as TaskModel[], relations: [] as TaskRelationModel[] },
+        ),
+      );
     });
+  }
+
+  listTasks(workspaceId: string, actorId: string, projectId?: string): Observable<TaskModel[]> {
+    return this.listTasksWithRelations(workspaceId, actorId, projectId).pipe(
+      map((res) => res.tasks),
+    );
   }
 
   getTaskDetail(

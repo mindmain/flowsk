@@ -24,6 +24,7 @@ import {
   questionPrioritySortOrder,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
+import { EntityOpenQuestionsSummary, LinkedQuestionEntry } from '../../core/utils/question-dependencies';
 import { MarkdownViewerComponent } from '../markdown-viewer/markdown-viewer.component';
 import { QuestionCardComponent } from '../question-card/question-card.component';
 
@@ -128,6 +129,20 @@ interface ResolvedTaskRelationView {
                   <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
                   <span>@{{ actorHandle(holderId) }}</span>
                 </span>
+              }
+              @if (taskQuestionsSummary().totalUnresolvedCount > 0) {
+                <button
+                  type="button"
+                  (click)="activeTab.set('questions')"
+                  class="inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/45 hover:bg-amber-500/25 transition-colors"
+                  [title]="drawerQuestionTooltip()"
+                >
+                  <span class="relative flex h-1.5 w-1.5 shrink-0">
+                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                    <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                  </span>
+                  <span>? {{ taskQuestionsSummary().totalUnresolvedCount }} open</span>
+                </button>
               }
             </div>
 
@@ -247,12 +262,16 @@ interface ResolvedTaskRelationView {
                   : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-300'
               "
             >
-              <span>Questions ({{ taskQuestions().length }})</span>
+              <span>Questions ({{ totalQuestionsTabCount() }})</span>
               @if (openTaskQuestionsCount() > 0) {
                 <span
-                  class="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35"
+                  class="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/45"
                 >
-                  {{ openTaskQuestionsCount() }}
+                  <span class="relative flex h-1.5 w-1.5 shrink-0">
+                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                    <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                  </span>
+                  <span>{{ openTaskQuestionsCount() }}</span>
                 </span>
               }
             </button>
@@ -261,6 +280,31 @@ interface ResolvedTaskRelationView {
           <!-- Drawer Body -->
           <div class="p-5 flex-1 overflow-y-auto space-y-4">
             @if (activeTab() === 'details') {
+              @if (taskQuestionsSummary().totalUnresolvedCount > 0) {
+                <div class="p-3 rounded-lg border border-amber-500/45 bg-amber-500/10 text-amber-900 dark:text-amber-100 text-xs flex flex-wrap items-center justify-between gap-3">
+                  <div class="flex items-start gap-2 min-w-0 flex-1">
+                    <span class="relative flex h-2 w-2 shrink-0 mt-1">
+                      <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                      <span class="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                    </span>
+                    <div class="space-y-0.5 min-w-0">
+                      <div class="font-semibold">
+                        {{ taskQuestionsSummary().totalUnresolvedCount }} unresolved question(s) affect this task
+                      </div>
+                      <div class="text-[11px] opacity-90">
+                        {{ taskQuestionsSummary().directUnresolvedCount }} direct · {{ taskQuestionsSummary().inheritedUnresolvedCount }} co-dependent / goal
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    (click)="activeTab.set('questions')"
+                    class="px-2.5 py-1 rounded-md border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-medium shrink-0 transition-colors"
+                  >
+                    Review Questions →
+                  </button>
+                </div>
+              }
               @if (task.externalUpstreamDrifted) {
                 <div class="p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3">
                   <div class="space-y-0.5 min-w-0">
@@ -469,9 +513,23 @@ interface ResolvedTaskRelationView {
                             {{ rel.otherTitle }}
                           </span>
                         </div>
-                        <span class="text-[10px] font-mono text-zinc-400 shrink-0">
-                          {{ rel.otherStatusLabel }}
-                        </span>
+                        <div class="flex items-center gap-2 shrink-0">
+                          @if (relatedTaskUnresolvedCount(rel.otherTaskId); as relOpen) {
+                            <span
+                              class="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/45"
+                              title="Linked task has {{ relOpen }} unresolved question(s)"
+                            >
+                              <span class="relative flex h-1.5 w-1.5 shrink-0">
+                                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                                <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                              </span>
+                              <span>? {{ relOpen }}</span>
+                            </span>
+                          }
+                          <span class="text-[10px] font-mono text-zinc-400">
+                            {{ rel.otherStatusLabel }}
+                          </span>
+                        </div>
                       </button>
                     }
                   </div>
@@ -677,20 +735,81 @@ interface ResolvedTaskRelationView {
 
             @if (activeTab() === 'questions') {
               <div class="space-y-4">
-                @if (taskQuestions().length > 0) {
-                  <div class="space-y-3">
-                    @for (q of taskQuestions(); track q.id) {
-                      <app-question-card
-                        [question]="q"
-                        [compact]="true"
-                        [showTaskChip]="false"
-                        (goalClick)="jumpToGoalQuestions($event)"
-                      />
-                    }
+                <div class="space-y-2.5">
+                  <div class="text-[11px] font-medium uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    Direct Questions on {{ task.identifier }} ({{ taskQuestions().length }})
                   </div>
-                } @else {
-                  <div class="py-6 rounded-lg border border-dashed border-zinc-200 dark:border-zinc-800 text-center text-xs text-zinc-400">
-                    No questions linked to {{ task.identifier }} yet.
+                  @if (taskQuestions().length > 0) {
+                    <div class="space-y-3">
+                      @for (q of taskQuestions(); track q.id) {
+                        <app-question-card
+                          [question]="q"
+                          [compact]="true"
+                          [showTaskChip]="true"
+                          (taskClick)="inspectRelatedTask($event, 'questions')"
+                          (goalClick)="jumpToGoalQuestions($event)"
+                        />
+                      }
+                    </div>
+                  } @else {
+                    <div class="py-5 rounded-lg border border-dashed border-zinc-200 dark:border-zinc-800 text-center text-xs text-zinc-400">
+                      No questions linked directly to {{ task.identifier }} yet.
+                    </div>
+                  }
+                </div>
+
+                @if (coDependentEntries().length > 0) {
+                  <div class="space-y-2.5 pt-2 border-t border-amber-500/30">
+                    <div class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-200">
+                      <span class="relative flex h-2 w-2 shrink-0">
+                        <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                        <span class="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                      </span>
+                      <span>Co-Dependent &amp; Goal Questions ({{ coDependentEntries().length }})</span>
+                    </div>
+                    <div class="space-y-3">
+                      @for (entry of coDependentEntries(); track entry.question.id) {
+                        <div class="rounded-xl border border-amber-500/40 bg-amber-500/5 overflow-hidden">
+                          <div class="px-3 py-2 border-b border-amber-500/25 flex flex-wrap items-center gap-1.5 text-[10px]">
+                            <span class="relative flex h-1.5 w-1.5 shrink-0">
+                              <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                              <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                            </span>
+                            <span class="font-mono font-semibold text-amber-800 dark:text-amber-200">
+                              {{ entry.reasonLabel }}
+                            </span>
+                            @for (st of entry.sourceTasks; track st.id) {
+                              <button
+                                type="button"
+                                (click)="inspectRelatedTask(st.id, 'questions')"
+                                class="font-mono px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/30 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 transition-colors"
+                              >
+                                {{ st.identifier }}
+                              </button>
+                            }
+                            @if (entry.sourceGoal; as sg) {
+                              <button
+                                type="button"
+                                (click)="jumpToGoalQuestions(sg.id)"
+                                class="px-1.5 py-0.5 rounded border border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 transition-colors truncate max-w-[200px]"
+                              >
+                                ◎ {{ sg.title }}
+                              </button>
+                            }
+                          </div>
+                          <div class="p-2.5">
+                            <app-question-card
+                              [question]="entry.question"
+                              [compact]="true"
+                              [showTaskChip]="true"
+                              [showGoalChip]="true"
+                              (taskClick)="inspectRelatedTask($event, 'questions')"
+                              (goalClick)="jumpToGoalQuestions($event)"
+                            />
+                          </div>
+                        </div>
+                      }
+                    </div>
                   </div>
                 }
 
@@ -805,6 +924,7 @@ export class TaskDrawerComponent {
   readonly markdownDirty = signal<boolean>(false);
 
   private hydratedTaskId: string | null = null;
+  private hydratedTabNonce = -1;
 
   readonly projectObjectives = computed(() => {
     const task = this.store.selectedTask();
@@ -865,22 +985,44 @@ export class TaskDrawerComponent {
       });
   });
 
-  readonly openTaskQuestionsCount = computed<number>(() => {
+  readonly taskQuestionsSummary = computed<EntityOpenQuestionsSummary>(() => {
     const task = this.store.selectedTask();
     if (!task) {
-      return 0;
+      return {
+        totalUnresolvedCount: 0,
+        openCount: 0,
+        submittedCount: 0,
+        directUnresolvedCount: 0,
+        inheritedUnresolvedCount: 0,
+        entries: [],
+      };
     }
-    return this.store.openQuestionCountByTaskId()[task.id] ?? 0;
+    return this.store.taskQuestionsSummary(task.id);
   });
+
+  readonly coDependentEntries = computed<readonly LinkedQuestionEntry[]>(() =>
+    this.taskQuestionsSummary().entries.filter((e) => e.origin !== 'direct'),
+  );
+
+  readonly totalQuestionsTabCount = computed<number>(
+    () => this.taskQuestions().length + this.coDependentEntries().length,
+  );
+
+  readonly openTaskQuestionsCount = computed<number>(
+    () => this.taskQuestionsSummary().totalUnresolvedCount,
+  );
 
   constructor() {
     effect(() => {
       const t = this.store.selectedTask();
       const md = this.store.selectedTaskMarkdown();
       const mdLoading = this.store.selectedTaskMarkdownLoading();
+      const initialTab = this.store.selectedTaskInitialTab();
+      const tabNonce = this.store.selectedTaskTabNonce();
 
       if (!t) {
         this.hydratedTaskId = null;
+        this.hydratedTabNonce = -1;
         this.markdownModeChosen = false;
         this.detailsDirty.set(false);
         this.markdownDirty.set(false);
@@ -889,8 +1031,9 @@ export class TaskDrawerComponent {
 
       if (this.hydratedTaskId !== t.id) {
         this.hydratedTaskId = t.id;
+        this.hydratedTabNonce = tabNonce;
         this.markdownModeChosen = false;
-        this.activeTab.set('details');
+        this.activeTab.set(initialTab);
         this.markdownViewMode.set(t.hasMarkdownDoc || md.trim().length > 0 ? 'preview' : 'edit');
         this.detailsDirty.set(false);
         this.markdownDirty.set(false);
@@ -910,6 +1053,11 @@ export class TaskDrawerComponent {
         this.draftGitBranch.set(t.gitBranch ?? '');
         this.draftMarkdown.set(md);
         return;
+      }
+
+      if (this.hydratedTabNonce !== tabNonce) {
+        this.hydratedTabNonce = tabNonce;
+        this.activeTab.set(initialTab);
       }
 
       if (!untracked(() => this.detailsDirty())) {
@@ -1054,9 +1202,26 @@ export class TaskDrawerComponent {
     return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
   }
 
-  inspectRelatedTask(otherTaskId: string): void {
+  inspectRelatedTask(
+    otherTaskId: string,
+    initialTab?: 'details' | 'markdown' | 'comments' | 'questions',
+  ): void {
     if (!otherTaskId) return;
-    this.store.loadTaskInspector({ taskId: otherTaskId });
+    this.store.loadTaskInspector({ taskId: otherTaskId, initialTab });
+  }
+
+  relatedTaskUnresolvedCount(otherTaskId: string): number {
+    if (!otherTaskId) return 0;
+    return this.store.taskQuestionsSummary(otherTaskId).totalUnresolvedCount;
+  }
+
+  drawerQuestionTooltip(): string {
+    const summary = this.taskQuestionsSummary();
+    const lines = summary.entries.map((e) => {
+      const goalRef = e.sourceGoal ? ` · Goal: ${e.sourceGoal.title}` : '';
+      return `${e.question.identifier} (${e.question.status}) — ${e.reasonLabel}${goalRef}`;
+    });
+    return `${summary.totalUnresolvedCount} unresolved question(s):\n${lines.join('\n')}`;
   }
 
   claimUnleasedTask(taskId: string): void {

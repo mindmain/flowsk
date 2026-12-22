@@ -95,14 +95,20 @@ import { FlowskStore } from '../../core/store/flowsk.store';
             <span class="truncate">Questions</span>
           </span>
           <span
-            class="text-[11px] tabular-nums"
+            class="inline-flex items-center gap-1.5 text-[11px] tabular-nums"
             [class]="
               store.openQuestionsCount() > 0
                 ? 'px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 font-mono font-medium'
                 : 'opacity-70'
             "
           >
-            {{ store.openQuestionsCount() }}
+            @if (store.openQuestionsCount() > 0) {
+              <span class="relative flex h-1.5 w-1.5 shrink-0">
+                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+              </span>
+            }
+            <span>{{ store.openQuestionsCount() }}</span>
           </span>
         </button>
 

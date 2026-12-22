@@ -14,6 +14,8 @@ import {
   isObjectiveOpen,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
+import { EntityOpenQuestionsSummary, LinkedQuestionEntry } from '../../core/utils/question-dependencies';
+import { QuestionCardComponent } from '../question-card/question-card.component';
 
 type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
 
@@ -25,7 +27,7 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
 @Component({
   selector: 'app-goals-view',
   standalone: true,
-  imports: [FormsModule],
+  imports: [FormsModule, QuestionCardComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="h-full overflow-y-auto px-6 py-5">
@@ -254,8 +256,10 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
         <!-- Structured Goal / Milestone Cards -->
         <div class="space-y-4">
           @for (obj of visibleObjectives(); track obj.id) {
+            @let qSummary = store.objectiveQuestionsSummary(obj.id);
             <section
-              class="rounded-xl bg-white dark:bg-zinc-900/65 border border-zinc-200 dark:border-zinc-800/90 overflow-hidden shadow-2xs"
+              [class.goal-question-glow]="store.hasObjectivePulsingQuestions(obj)"
+              class="goal-card rounded-xl bg-white dark:bg-zinc-900/65 border border-zinc-200 dark:border-zinc-800/90 overflow-hidden shadow-2xs"
             >
               <!-- Card Header -->
               <div class="p-4 sm:px-5 space-y-3">
@@ -322,14 +326,18 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
                         </span>
                       }
 
-                      @if (openQuestionsForObjective(obj.id); as openQuestions) {
+                      @if (qSummary.totalUnresolvedCount > 0) {
                         <button
                           type="button"
                           (click)="$event.stopPropagation(); store.openQuestionsForObjective(obj.id)"
-                          class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40 hover:bg-amber-500/25 transition-colors cursor-pointer"
-                          title="View open questions for this goal"
+                          class="inline-flex items-center gap-1.5 text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/45 hover:bg-amber-500/25 transition-colors cursor-pointer"
+                          [title]="goalQuestionTooltip(qSummary)"
                         >
-                          {{ openQuestions }} open question(s)
+                          <span class="relative flex h-1.5 w-1.5 shrink-0">
+                            <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                            <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                          </span>
+                          <span>{{ qSummary.totalUnresolvedCount }} open question(s)</span>
                         </button>
                       }
                     </div>
@@ -489,13 +497,128 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
                     </div>
                   }
 
+                  <!-- Open & Co-Dependent Questions Panel -->
+                  @if (qSummary.totalUnresolvedCount > 0) {
+                    <div class="px-5 py-3 border-b border-amber-500/30 bg-amber-500/5 space-y-2">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center gap-2 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+                          <span class="relative flex h-2 w-2 shrink-0">
+                            <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                            <span class="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                          </span>
+                          <span>Open Questions ({{ qSummary.totalUnresolvedCount }})</span>
+                        </div>
+                        <button
+                          type="button"
+                          (click)="store.openQuestionsForObjective(obj.id)"
+                          class="text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:underline"
+                        >
+                          View in Questions →
+                        </button>
+                      </div>
+
+                      <div class="space-y-2">
+                        @for (entry of qSummary.entries; track entry.question.id) {
+                          @let expandedKey = obj.id + ':' + entry.question.id;
+                          <div class="rounded-lg border border-amber-500/30 bg-white dark:bg-zinc-950/75 overflow-hidden">
+                            <div class="px-3 py-2 flex flex-wrap items-start justify-between gap-2">
+                              <div class="space-y-1 min-w-0 flex-1">
+                                <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                  <span class="relative flex h-1.5 w-1.5 shrink-0">
+                                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                                    <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                                  </span>
+                                  <span class="font-mono font-semibold text-amber-800 dark:text-amber-200">
+                                    {{ entry.question.identifier }}
+                                  </span>
+                                  @if (entry.question.priorityRank >= 1 && entry.question.priorityRank <= 4) {
+                                    <span class="font-mono text-[10px] px-1 rounded border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300">
+                                      P{{ entry.question.priorityRank }}
+                                    </span>
+                                  }
+                                  <span
+                                    class="font-mono uppercase text-[10px] px-1.5 py-0.5 rounded border"
+                                    [class]="
+                                      entry.question.status === 'submitted'
+                                        ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                                        : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                    "
+                                  >
+                                    {{ entry.question.status }}
+                                  </span>
+                                  <span class="font-medium text-zinc-900 dark:text-zinc-100">
+                                    {{ entry.question.title }}
+                                  </span>
+                                </div>
+
+                                <div class="flex flex-wrap items-center gap-1.5 text-[10px] pl-3">
+                                  <span class="font-mono px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200">
+                                    {{ entry.reasonLabel }}
+                                  </span>
+                                  @for (st of entry.sourceTasks; track st.id) {
+                                    <button
+                                      type="button"
+                                      (click)="openTaskQuestions(st.id)"
+                                      class="font-mono px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/30 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 transition-colors"
+                                      [title]="'Open questions for ' + st.identifier"
+                                    >
+                                      {{ st.identifier }}
+                                    </button>
+                                  }
+                                  @if (entry.sourceGoal; as sg) {
+                                    <button
+                                      type="button"
+                                      (click)="store.openQuestionsForObjective(sg.id)"
+                                      class="px-1.5 py-0.5 rounded border transition-colors truncate max-w-[200px]"
+                                      [class]="
+                                        sg.id !== obj.id
+                                          ? 'bg-rose-500/10 border-rose-500/35 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20'
+                                          : 'bg-violet-500/10 border-violet-500/30 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20'
+                                      "
+                                      [title]="sg.id !== obj.id ? 'Cross-goal source: ' + sg.title : 'Goal: ' + sg.title"
+                                    >
+                                      ◎ {{ sg.title }}
+                                    </button>
+                                  }
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                (click)="toggleExpandedQuestion(expandedKey)"
+                                class="px-2 py-1 rounded text-[11px] border border-amber-500/40 text-amber-800 dark:text-amber-200 hover:bg-amber-500/15 transition-colors shrink-0"
+                              >
+                                {{ isQuestionExpanded(expandedKey) ? 'Hide' : 'Answer' }}
+                              </button>
+                            </div>
+
+                            @if (isQuestionExpanded(expandedKey)) {
+                              <div class="px-3 pb-3 pt-1 border-t border-amber-500/20 bg-zinc-50/40 dark:bg-zinc-900/40">
+                                <app-question-card
+                                  [question]="entry.question"
+                                  [compact]="true"
+                                  [showTaskChip]="true"
+                                  [showGoalChip]="true"
+                                  (taskClick)="openTaskQuestions($event)"
+                                  (goalClick)="store.openQuestionsForObjective($event)"
+                                />
+                              </div>
+                            }
+                          </div>
+                        }
+                      </div>
+                    </div>
+                  }
+
                   <!-- Linked Tasks List -->
                   @if (obj.tasks.length > 0) {
                     <div class="divide-y divide-zinc-200/70 dark:divide-zinc-800/70">
                       @for (task of obj.tasks; track task.id) {
+                        @let taskQSummary = store.taskQuestionsSummary(task.id);
                         <div
                           (click)="store.loadTaskInspector({ taskId: task.id })"
                           [class.task-signal-row-glow]="store.isTaskGlowing(task)"
+                          [class.task-question-row-glow]="store.hasTaskPulsingQuestions(task)"
                           class="px-5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 hover:bg-zinc-100/70 dark:hover:bg-zinc-900/70 cursor-pointer transition-colors text-xs"
                         >
                           <div class="flex items-center gap-2.5 min-w-0 flex-1">
@@ -548,6 +671,20 @@ type GoalStatusFilter = 'all' | 'open' | 'at_risk' | 'achieved' | 'dropped';
                               >
                                 .md
                               </span>
+                            }
+                            @if (taskQSummary.totalUnresolvedCount > 0) {
+                              <button
+                                type="button"
+                                (click)="$event.stopPropagation(); openTaskQuestions(task.id)"
+                                [title]="taskQuestionTooltip(taskQSummary)"
+                                class="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/45 hover:bg-amber-500/25 transition-colors shrink-0"
+                              >
+                                <span class="relative flex h-1.5 w-1.5 shrink-0">
+                                  <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                                  <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                                </span>
+                                <span>? {{ taskQSummary.totalUnresolvedCount }}</span>
+                              </button>
                             }
                             <span class="text-[11px] text-zinc-400 dark:text-zinc-500 hidden md:inline shrink-0">
                               {{ taskKindLabel(task) }}
@@ -636,6 +773,7 @@ export class GoalsViewComponent {
   readonly kindFilter = signal<ObjectiveKind | 'all'>('all');
   readonly query = signal<string>('');
   private readonly collapsedIds = signal<ReadonlySet<string>>(new Set<string>());
+  private readonly expandedQuestionKeys = signal<ReadonlySet<string>>(new Set<string>());
 
   readonly summary = computed(() => {
     const all = this.store.objectivesWithProgress();
@@ -795,6 +933,40 @@ export class GoalsViewComponent {
 
   openQuestionsForObjective(objectiveId: string): number {
     return this.store.openQuestionCountByObjectiveId()[objectiveId] ?? 0;
+  }
+
+  openTaskQuestions(taskId: string): void {
+    this.store.loadTaskInspector({ taskId, initialTab: 'questions' });
+  }
+
+  isQuestionExpanded(key: string): boolean {
+    return this.expandedQuestionKeys().has(key);
+  }
+
+  toggleExpandedQuestion(key: string): void {
+    const next = new Set(this.expandedQuestionKeys());
+    if (next.has(key)) {
+      next.delete(key);
+    } else {
+      next.add(key);
+    }
+    this.expandedQuestionKeys.set(next);
+  }
+
+  goalQuestionTooltip(summary: EntityOpenQuestionsSummary): string {
+    const direct = summary.directUnresolvedCount;
+    const goalTasks = summary.entries.filter((e: LinkedQuestionEntry) => e.origin === 'goal_task').length;
+    const codep = summary.totalUnresolvedCount - direct - goalTasks;
+    const lines = summary.entries.map((e: LinkedQuestionEntry) => `${e.question.identifier} (${e.question.status}) — ${e.reasonLabel}`);
+    return `${summary.totalUnresolvedCount} unresolved: ${direct} direct, ${goalTasks} task-linked, ${codep} co-dependent\n${lines.join('\n')}`;
+  }
+
+  taskQuestionTooltip(summary: EntityOpenQuestionsSummary): string {
+    const lines = summary.entries.map((e: LinkedQuestionEntry) => {
+      const goalRef = e.sourceGoal ? ` · Goal: ${e.sourceGoal.title}` : '';
+      return `${e.question.identifier} (${e.question.status}) — ${e.reasonLabel}${goalRef}`;
+    });
+    return `${summary.totalUnresolvedCount} unresolved question(s):\n${lines.join('\n')}`;
   }
 
   markPlanReady(obj: ObjectiveModel): void {

@@ -61,6 +61,12 @@ import {
 import { FlowskHeaderContextService } from '../services/flowsk-header-context.service';
 import { FlowskRpcService } from '../services/flowsk-rpc.service';
 import { FlowskStreamService } from '../services/flowsk-stream.service';
+import {
+  EMPTY_OPEN_QUESTIONS_SUMMARY,
+  EntityOpenQuestionsSummary,
+  buildOpenQuestionsGraph,
+  isTaskActiveForQuestionGlow,
+} from '../utils/question-dependencies';
 
 /**
  * Standard UI action wrapper supporting completion and error callbacks for modals and drawers.
@@ -111,6 +117,7 @@ export interface FlowskState {
   readonly workflowStates: readonly WorkflowStateModel[];
   readonly objectives: readonly ObjectiveModel[];
   readonly workspaceTasks: readonly TaskModel[];
+  readonly workspaceTaskRelations: readonly TaskRelationModel[];
   readonly questions: readonly QuestionModel[];
 
   readonly viewMode: ViewMode;
@@ -126,6 +133,8 @@ export interface FlowskState {
   readonly showArchivedProjects: boolean;
 
   readonly selectedTaskId: string | null;
+  readonly selectedTaskInitialTab: 'details' | 'markdown' | 'comments' | 'questions';
+  readonly selectedTaskTabNonce: number;
   readonly selectedTaskRelations: readonly TaskRelationModel[];
   readonly selectedTaskComments: readonly TaskCommentModel[];
   readonly selectedTaskMarkdown: string;
@@ -208,6 +217,7 @@ const INITIAL_STATE: FlowskState = {
   workflowStates: [],
   objectives: [],
   workspaceTasks: [],
+  workspaceTaskRelations: [],
   questions: [],
 
   viewMode: 'kanban',
@@ -223,6 +233,8 @@ const INITIAL_STATE: FlowskState = {
   showArchivedProjects: false,
 
   selectedTaskId: null,
+  selectedTaskInitialTab: 'details',
+  selectedTaskTabNonce: 0,
   selectedTaskRelations: [],
   selectedTaskComments: [],
   selectedTaskMarkdown: '',
@@ -424,26 +436,54 @@ export const FlowskStore = signalStore(
       () => scopedQuestions().filter((q) => q.status === 'open').length,
     );
 
+    const allTaskRelations = computed<readonly TaskRelationModel[]>(() => {
+      const merged: TaskRelationModel[] = [];
+      const seen = new Set<string>();
+      const pushUnique = (rel: TaskRelationModel): void => {
+        const key = rel.id || `${rel.sourceTaskId}|${rel.targetTaskId}|${rel.relationType}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push(rel);
+        }
+      };
+      for (const rel of store.workspaceTaskRelations()) {
+        pushUnique(rel);
+      }
+      for (const rel of store.selectedTaskRelations()) {
+        pushUnique(rel);
+      }
+      return merged;
+    });
+
+    const openQuestionsGraph = computed(() =>
+      buildOpenQuestionsGraph({
+        tasks: store.workspaceTasks(),
+        relations: allTaskRelations(),
+        objectives: store.objectives(),
+        questions: store.questions(),
+      }),
+    );
+
+    const taskOpenQuestionsMap = computed(() => openQuestionsGraph().byTaskId);
+    const objectiveOpenQuestionsMap = computed(() => openQuestionsGraph().byObjectiveId);
+    const objectiveMatchingQuestionIdsMap = computed(
+      () => openQuestionsGraph().allQuestionIdsByObjectiveId,
+    );
+
     const openQuestionCountByObjectiveId = computed(() => {
       const counts: Record<string, number> = {};
-      for (const q of store.questions()) {
-        if (q.status === 'open' && q.objectiveId) {
-          counts[q.objectiveId] = (counts[q.objectiveId] ?? 0) + 1;
-        }
+      const byObj = objectiveOpenQuestionsMap();
+      for (const objId of Object.keys(byObj)) {
+        counts[objId] = byObj[objId].totalUnresolvedCount;
       }
       return counts;
     });
 
     const openQuestionCountByTaskId = computed(() => {
       const counts: Record<string, number> = {};
-      for (const q of store.questions()) {
-        if (q.status !== 'open') {
-          continue;
-        }
-        const tids = q.taskIds.length > 0 ? q.taskIds : q.taskId ? [q.taskId] : [];
-        for (const tid of tids) {
-          counts[tid] = (counts[tid] ?? 0) + 1;
-        }
+      const byTask = taskOpenQuestionsMap();
+      for (const taskId of Object.keys(byTask)) {
+        counts[taskId] = byTask[taskId].totalUnresolvedCount;
       }
       return counts;
     });
@@ -569,6 +609,7 @@ export const FlowskStore = signalStore(
       const showClosedPhases = store.showClosedPhasesOnBoard();
       const actors = actorMapById();
       const objs = objectiveMapById();
+      const taskQMap = taskOpenQuestionsMap();
       const currentNowMs = store.nowMs();
 
       return projectScopedTasks()
@@ -605,7 +646,7 @@ export const FlowskStore = signalStore(
           }
 
           if (query.length > 0) {
-            return matchesSearchExpression(t, query, actors, objs, currentNowMs);
+            return matchesSearchExpression(t, query, actors, objs, taskQMap, currentNowMs);
           }
           return true;
         })
@@ -921,6 +962,11 @@ export const FlowskStore = signalStore(
       rawScopedQuestions,
       scopedQuestions,
       openQuestionsCount,
+      allTaskRelations,
+      openQuestionsGraph,
+      taskOpenQuestionsMap,
+      objectiveOpenQuestionsMap,
+      objectiveMatchingQuestionIdsMap,
       openQuestionCountByObjectiveId,
       openQuestionCountByTaskId,
       availableBranches,
@@ -997,6 +1043,7 @@ export const FlowskStore = signalStore(
       profileSwitchingEnabled: false,
       questions: [],
       questionObjectiveFilterId: 'all',
+      workspaceTaskRelations: [],
       trackerConnection: null,
       trackerConnections: [],
       trackerBindings: [],
@@ -1116,7 +1163,7 @@ export const FlowskStore = signalStore(
             projects: rpc.listProjects(wsId, actorId),
             bindings: rpc.listProjectBindings(wsId, actorId),
             objectives: rpc.listObjectives(wsId, actorId),
-            tasks: rpc.listTasks(wsId, actorId),
+            taskData: rpc.listTasksWithRelations(wsId, actorId),
             questions: listQuestionsSafely(wsId, actorId),
             orphans: rpc.inspectOrphanResources(wsId, actorId),
             states: projectId
@@ -1151,7 +1198,8 @@ export const FlowskStore = signalStore(
                   projects: bundle.projects,
                   projectBindings: bundle.bindings,
                   objectives: bundle.objectives,
-                  workspaceTasks: bundle.tasks,
+                  workspaceTasks: bundle.taskData.tasks,
+                  workspaceTaskRelations: bundle.taskData.relations,
                   questions: bundle.questions,
                   orphanReport: bundle.orphans,
                   workflowStates: bundle.states,
@@ -1205,7 +1253,7 @@ export const FlowskStore = signalStore(
           const actors$ = rpc.listActors(wsId, actorId);
           const projects$ = rpc.listProjects(wsId, actorId);
           const bindings$ = rpc.listProjectBindings(wsId, actorId);
-          const tasks$ = rpc.listTasks(wsId, actorId);
+          const taskData$ = rpc.listTasksWithRelations(wsId, actorId);
           const orphans$ = rpc.inspectOrphanResources(wsId, actorId);
           const states$ = projectId ? rpc.listWorkflowStates(wsId, actorId, projectId) : of([] as WorkflowStateModel[]);
           const objs$ = rpc.listObjectives(wsId, actorId);
@@ -1215,7 +1263,7 @@ export const FlowskStore = signalStore(
             actors: actors$,
             projects: projects$,
             bindings: bindings$,
-            tasks: tasks$,
+            taskData: taskData$,
             orphans: orphans$,
             states: states$,
             objectives: objs$,
@@ -1228,7 +1276,8 @@ export const FlowskStore = signalStore(
                   actors: bundle.actors,
                   projects: bundle.projects,
                   projectBindings: bundle.bindings,
-                  workspaceTasks: bundle.tasks,
+                  workspaceTasks: bundle.taskData.tasks,
+                  workspaceTaskRelations: bundle.taskData.relations,
                   orphanReport: bundle.orphans,
                   workflowStates: bundle.states,
                   objectives: bundle.objectives,
@@ -1319,7 +1368,7 @@ export const FlowskStore = signalStore(
                         projects: rpc.listProjects(wsId, actorId),
                         bindings: rpc.listProjectBindings(wsId, actorId),
                         objectives: rpc.listObjectives(wsId, actorId),
-                        tasks: rpc.listTasks(wsId, actorId),
+                        taskData: rpc.listTasksWithRelations(wsId, actorId),
                         questions: listQuestionsSafely(wsId, actorId),
                         orphans: rpc.inspectOrphanResources(wsId, actorId),
                       });
@@ -1387,7 +1436,8 @@ export const FlowskStore = signalStore(
                   branchFilter: nextBranchFilter,
                   workflowStates: res.states,
                   objectives: res.objectives,
-                  workspaceTasks: res.tasks,
+                  workspaceTasks: res.taskData.tasks,
+                  workspaceTaskRelations: res.taskData.relations,
                   questions: res.questions,
                   orphanReport: res.orphans,
                 });
@@ -1506,6 +1556,7 @@ export const FlowskStore = signalStore(
                   workflowStates: [],
                   objectives: [],
                   workspaceTasks: [],
+                  workspaceTaskRelations: [],
                   questions: [],
                   liveEvents: [],
                   updateStatus: null,
@@ -1587,15 +1638,24 @@ export const FlowskStore = signalStore(
       ),
     );
 
-    const loadTaskInspector = rxMethod<{ taskId: string }>(
+    const loadTaskInspector = rxMethod<{
+      taskId: string;
+      initialTab?: 'details' | 'markdown' | 'comments' | 'questions';
+    }>(
       pipe(
-        switchMap(({ taskId }) => {
+        switchMap(({ taskId, initialTab }) => {
           const wsId = store.workspaceId();
           const actorId = store.actorId();
           if (!wsId || !actorId) return of(null);
           const isDifferentTask = store.selectedTaskId() !== taskId;
+          const nextTab = initialTab ?? 'details';
+          const bumpTabNonce = isDifferentTask || initialTab !== undefined;
           patchState(store, {
             selectedTaskId: taskId,
+            selectedTaskInitialTab: nextTab,
+            selectedTaskTabNonce: bumpTabNonce
+              ? store.selectedTaskTabNonce() + 1
+              : store.selectedTaskTabNonce(),
             selectedTaskMarkdownLoading: true,
             ...(isDifferentTask
               ? {
@@ -2568,16 +2628,17 @@ export const FlowskStore = signalStore(
               forkJoin({
                 pruneRes: of(pruneRes),
                 orphans: rpc.inspectOrphanResources(store.workspaceId(), store.actorId()),
-                tasks: rpc.listTasks(store.workspaceId(), store.actorId()),
+                taskData: rpc.listTasksWithRelations(store.workspaceId(), store.actorId()),
               }),
             ),
             tapResponse({
-              next: ({ pruneRes, orphans, tasks }) => {
+              next: ({ pruneRes, orphans, taskData }) => {
                 patchState(store, {
                   saving: false,
                   lastPruneResult: pruneRes,
                   orphanReport: orphans,
-                  workspaceTasks: tasks,
+                  workspaceTasks: taskData.tasks,
+                  workspaceTaskRelations: taskData.relations,
                   toastMessage: pruneRes.dryRun
                     ? `Dry-run: ${pruneRes.totalCleaned} orphan item(s) would be cleaned`
                     : `Pruned ${pruneRes.totalCleaned} orphan resource(s)`,
@@ -3319,9 +3380,14 @@ export const FlowskStore = signalStore(
                   bindings: rpc
                     .listTrackerBindings(store.workspaceId())
                     .pipe(catchError(() => of([...store.trackerBindings()]))),
-                  tasks:
-                    !summary.dryRun && (summary.created > 0 || summary.updated > 0 || summary.pushed > 0 || summary.drifted > 0)
-                      ? rpc.listTasks(store.workspaceId(), store.actorId()).pipe(catchError(() => of(null)))
+                  taskData:
+                    !summary.dryRun &&
+                    (summary.created > 0 ||
+                      summary.updated > 0 ||
+                      summary.archived > 0 ||
+                      summary.pushed > 0 ||
+                      summary.drifted > 0)
+                      ? rpc.listTasksWithRelations(store.workspaceId(), store.actorId()).pipe(catchError(() => of(null)))
                       : of(null),
                   questions:
                     !summary.dryRun && summary.questionRepliesSynced > 0
@@ -3330,7 +3396,7 @@ export const FlowskStore = signalStore(
                 }),
               ),
               tapResponse({
-                next: ({ summary, bindings, tasks, questions }) => {
+                next: ({ summary, bindings, taskData, questions }) => {
                   const repliesSuffix =
                     summary.questionRepliesSynced > 0
                       ? ` · ${summary.questionRepliesSynced} replies`
@@ -3339,7 +3405,12 @@ export const FlowskStore = signalStore(
                     trackerSyncing: false,
                     trackerBindings: bindings,
                     lastTrackerSyncResult: summary,
-                    ...(tasks ? { workspaceTasks: tasks } : {}),
+                    ...(taskData
+                      ? {
+                          workspaceTasks: taskData.tasks,
+                          workspaceTaskRelations: taskData.relations,
+                        }
+                      : {}),
                     ...(questions ? { questions } : {}),
                     toastMessage: summary.dryRun
                       ? `Dry run: ${summary.created} create · ${summary.updated} update · ${summary.pushed} push · ${summary.drifted} drift`
@@ -3936,6 +4007,28 @@ export const FlowskStore = signalStore(
         return isTaskSignalGlowing(task, store.nowMs());
       },
 
+      taskQuestionsSummary(taskId: string): EntityOpenQuestionsSummary {
+        return store.taskOpenQuestionsMap()[taskId] ?? EMPTY_OPEN_QUESTIONS_SUMMARY;
+      },
+
+      objectiveQuestionsSummary(objectiveId: string): EntityOpenQuestionsSummary {
+        return store.objectiveOpenQuestionsMap()[objectiveId] ?? EMPTY_OPEN_QUESTIONS_SUMMARY;
+      },
+
+      hasTaskPulsingQuestions(task: TaskModel): boolean {
+        if (!isTaskActiveForQuestionGlow(task)) {
+          return false;
+        }
+        return (store.taskOpenQuestionsMap()[task.id]?.totalUnresolvedCount ?? 0) > 0;
+      },
+
+      hasObjectivePulsingQuestions(obj: ObjectiveModel): boolean {
+        if (!isObjectiveOpen(obj)) {
+          return false;
+        }
+        return (store.objectiveOpenQuestionsMap()[obj.id]?.totalUnresolvedCount ?? 0) > 0;
+      },
+
       taskSignalAgeLabel(task: TaskModel): string {
         return formatSignalAge(task.lastSignalAt, store.nowMs());
       },
@@ -4330,6 +4423,7 @@ function matchesSearchExpression(
   rawQuery: string,
   actors: Record<string, ActorModel>,
   objectives: Record<string, ObjectiveModel>,
+  taskQuestions: Readonly<Record<string, EntityOpenQuestionsSummary>>,
   nowMs: number,
 ): boolean {
   const tokens = rawQuery.split(/\s+/).filter(Boolean);
@@ -4393,6 +4487,10 @@ function matchesSearchExpression(
     }
     if (tok === 'is:glowing' || tok === 'is:signal') {
       if (!isTaskSignalGlowing(task, nowMs)) return false;
+      continue;
+    }
+    if (tok === 'is:questions' || tok === 'has:questions') {
+      if ((taskQuestions[task.id]?.totalUnresolvedCount ?? 0) === 0) return false;
       continue;
     }
     if (tok.startsWith('@') && tok.length > 1) {

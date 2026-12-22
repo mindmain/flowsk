@@ -278,12 +278,23 @@ type QuestionStatusFilter = 'all' | QuestionStatus;
         <!-- Question Cards -->
         <div class="space-y-3.5">
           @for (q of visibleQuestions(); track q.id) {
-            <app-question-card
-              [question]="q"
-              [showProjectBadge]="!store.activeProjectId()"
-              (goalClick)="onGoalBadgeClick($event)"
-              (taskClick)="openTaskDrawer($event)"
-            />
+            <div class="space-y-1">
+              @if (goalContextLabel(q); as ctxLabel) {
+                <div class="flex items-center gap-1.5 px-2 text-[10px] font-mono text-amber-700 dark:text-amber-300">
+                  <span class="relative flex h-1.5 w-1.5 shrink-0">
+                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                    <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                  </span>
+                  <span>{{ ctxLabel }}</span>
+                </div>
+              }
+              <app-question-card
+                [question]="q"
+                [showProjectBadge]="!store.activeProjectId()"
+                (goalClick)="onGoalBadgeClick($event)"
+                (taskClick)="openTaskDrawer($event)"
+              />
+            </div>
           }
         </div>
       </div>
@@ -356,6 +367,8 @@ export class QuestionsViewComponent {
   readonly visibleQuestions = computed<readonly QuestionModel[]>(() => {
     const sf = this.statusFilter();
     const objFilter = this.store.questionObjectiveFilterId();
+    const objQuestionIds =
+      objFilter !== 'all' ? this.store.objectiveMatchingQuestionIdsMap()[objFilter] : undefined;
     const tokens = this.query()
       .trim()
       .toLowerCase()
@@ -369,8 +382,11 @@ export class QuestionsViewComponent {
         if (sf !== 'all' && item.status !== sf) {
           return false;
         }
-        if (objFilter !== 'all' && item.objectiveId !== objFilter) {
-          return false;
+        if (objFilter !== 'all') {
+          const matchesGraph = objQuestionIds ? objQuestionIds.has(item.id) : false;
+          if (item.objectiveId !== objFilter && !matchesGraph) {
+            return false;
+          }
         }
         if (tokens.length > 0) {
           const optText = item.options.map((o) => `${o.label} ${o.description}`).join(' ');
@@ -406,7 +422,31 @@ export class QuestionsViewComponent {
   }
 
   openTaskDrawer(taskId: string): void {
-    this.store.loadTaskInspector({ taskId });
+    this.store.loadTaskInspector({ taskId, initialTab: 'questions' });
+  }
+
+  goalContextLabel(q: QuestionModel): string {
+    const objFilter = this.store.questionObjectiveFilterId();
+    if (objFilter === 'all' || q.objectiveId === objFilter) {
+      return '';
+    }
+    const objSummary = this.store.objectiveQuestionsSummary(objFilter);
+    const matched = objSummary.entries.find((e) => e.question.id === q.id);
+    if (matched) {
+      return matched.origin === 'goal_task'
+        ? `Linked to this goal · ${matched.reasonLabel}`
+        : `Co-dependent · ${matched.reasonLabel}`;
+    }
+    const tids = q.taskIds.length > 0 ? q.taskIds : q.taskId ? [q.taskId] : [];
+    const tasksById = this.store.taskMapById();
+    const matchedKeys = tids
+      .map((tid) => tasksById[tid])
+      .filter((t): t is NonNullable<typeof t> => Boolean(t && t.objectiveId === objFilter))
+      .map((t) => t.identifier);
+    if (matchedKeys.length > 0) {
+      return `Linked via task ${matchedKeys.join(', ')}`;
+    }
+    return '';
   }
 
   syncClickUpReplies(): void {

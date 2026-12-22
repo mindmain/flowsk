@@ -8,6 +8,7 @@ import {
   formatShortPriority,
 } from '../../core/models/flowsk.models';
 import { FlowskStore } from '../../core/store/flowsk.store';
+import { EntityOpenQuestionsSummary, LinkedQuestionEntry } from '../../core/utils/question-dependencies';
 
 @Component({
   selector: 'app-task-grid',
@@ -37,9 +38,11 @@ import { FlowskStore } from '../../core/store/flowsk.store';
           </thead>
           <tbody class="divide-y divide-zinc-200/70 dark:divide-zinc-800/70 text-xs">
             @for (task of store.filteredTasks(); track task.id) {
+              @let qSummary = store.taskQuestionsSummary(task.id);
               <tr
                 (click)="store.loadTaskInspector({ taskId: task.id })"
                 [class.task-signal-row-glow]="store.isTaskGlowing(task)"
+                [class.task-question-row-glow]="store.hasTaskPulsingQuestions(task)"
                 class="hover:bg-zinc-50 dark:hover:bg-zinc-900/50 cursor-pointer transition-colors"
               >
                 <td class="py-2.5 px-3 font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
@@ -68,6 +71,23 @@ import { FlowskStore } from '../../core/store/flowsk.store';
                       >
                         .md
                       </span>
+                    }
+                    @if (qSummary.totalUnresolvedCount > 0) {
+                      <button
+                        type="button"
+                        (click)="$event.stopPropagation(); openTaskQuestions(task.id)"
+                        [title]="questionSummaryTooltip(qSummary)"
+                        class="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/45 hover:bg-amber-500/25 transition-colors shrink-0 max-w-[200px]"
+                      >
+                        <span class="relative flex h-1.5 w-1.5 shrink-0">
+                          <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                          <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-500"></span>
+                        </span>
+                        <span>? {{ qSummary.totalUnresolvedCount }}</span>
+                        @if (primaryInheritedHint(qSummary); as hint) {
+                          <span class="font-normal opacity-90 truncate">{{ hint }}</span>
+                        }
+                      </button>
                     }
                   </div>
                 </td>
@@ -175,5 +195,32 @@ export class TaskGridComponent {
 
   kindLabel(task: TaskModel): string {
     return formatKindLabel(task.kind);
+  }
+
+  openTaskQuestions(taskId: string): void {
+    this.store.loadTaskInspector({ taskId, initialTab: 'questions' });
+  }
+
+  primaryInheritedHint(summary: EntityOpenQuestionsSummary): string {
+    if (summary.directUnresolvedCount > 0) {
+      return '';
+    }
+    const first: LinkedQuestionEntry | undefined = summary.entries[0];
+    if (!first) {
+      return '';
+    }
+    if (first.origin === 'goal') {
+      return '◎ Goal';
+    }
+    const viaKey = first.sourceTasks[0]?.identifier ?? first.viaTasks[0]?.identifier;
+    return viaKey ? `via ${viaKey}` : '';
+  }
+
+  questionSummaryTooltip(summary: EntityOpenQuestionsSummary): string {
+    const lines = summary.entries.map((entry) => {
+      const goalRef = entry.sourceGoal ? ` · Goal: ${entry.sourceGoal.title}` : '';
+      return `${entry.question.identifier} (${entry.question.status}) — ${entry.reasonLabel}${goalRef}`;
+    });
+    return `${summary.totalUnresolvedCount} unresolved question(s):\n${lines.join('\n')}`;
   }
 }
